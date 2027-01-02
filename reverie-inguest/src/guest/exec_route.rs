@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use reverie::ExecHandoffSite;
 use reverie::FilterInstallAnswer;
 use reverie::Pid;
+use reverie::provider::exec::StringRoom;
 use reverie::provider::exec::follow_script_lines;
 use reverie::syscalls::Errno;
 
@@ -91,14 +92,6 @@ pub(crate) static HANDOFF: SpinMutex<Option<Vec<u8>>> = SpinMutex::new(None);
 /// undeclared.
 pub(crate) static FILTER_INSTALL_ANSWER: SpinMutex<Option<FilterInstallAnswer>> =
     SpinMutex::new(None);
-
-/// The most environment entries the route rewrites. Linux takes more, up to a
-/// quarter of the stack limit in bytes, so an exec past this is refused by
-/// name: executed as it is, the new image would start without the runtime.
-const MAX_ENVIRONMENT_ENTRIES: usize = 1 << 16;
-/// Linux's bound on one environment entry, its NUL included
-/// (`MAX_ARG_STRLEN`, 32 pages); it fails the exec past it.
-const MAX_ENTRY_BYTES: usize = 32 * 4096;
 
 /// Arm the route for this process image, once, after the coordinator
 /// connection exists: from the successor record when this image has one,
@@ -606,6 +599,8 @@ enum Rewrite {
 fn environment_with_runtime(envp: u64, runtime: &Path) -> Rewrite {
     const PRELOAD: &[u8] = b"LD_PRELOAD=";
     let runtime = runtime.as_os_str().as_bytes();
+    // Past this many, the pointers alone leave no room for any string.
+    let most = StringRoom::total(u64::MAX) / 8;
     let mut pointers = Vec::new();
     let mut strings = Vec::new();
     let mut seen_preload = false;
@@ -622,11 +617,8 @@ fn environment_with_runtime(envp: u64, runtime: &Path) -> Rewrite {
             if entry == 0 {
                 break;
             }
-            if pointers.len() == MAX_ENVIRONMENT_ENTRIES {
-                return Rewrite::Refused(
-                    "the environment has more than 65536 entries, too many to put the runtime \
-                     in, and without it the new image would run outside the runtime",
-                );
+            if pointers.len() == most {
+                return Rewrite::KernelFails;
             }
             let mut prefix = [0_u8; PRELOAD.len()];
             if crate::r#unsafe::read_own_memory(entry, &mut prefix) == prefix.len()
@@ -637,7 +629,7 @@ fn environment_with_runtime(envp: u64, runtime: &Path) -> Rewrite {
                     return Rewrite::KernelFails;
                 };
                 if let Some(merged) = preload_with_runtime_first(&own[PRELOAD.len()..], runtime) {
-                    if merged.len() > MAX_ENTRY_BYTES {
+                    if merged.len() > StringRoom::LONGEST {
                         return Rewrite::Refused(
                             "LD_PRELOAD has no room left for the runtime within the kernel's \
                              limit on one entry",
@@ -685,11 +677,11 @@ fn preload_with_runtime_first(value: &[u8], runtime: &[u8]) -> Option<Vec<u8>> {
 
 /// The NUL-terminated environment entry at `address`, without its NUL; `None`
 /// where the kernel fails an exec given it: part of it can't be read, or it is
-/// longer than [`MAX_ENTRY_BYTES`].
+/// longer than [`StringRoom::LONGEST`].
 fn read_entry(address: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 256];
-    while bytes.len() < MAX_ENTRY_BYTES {
+    while bytes.len() < StringRoom::LONGEST {
         let at = address.checked_add(bytes.len() as u64)?;
         let read = crate::r#unsafe::read_own_memory(at, &mut chunk);
         if read == 0 {
@@ -697,7 +689,7 @@ fn read_entry(address: u64) -> Option<Vec<u8>> {
         }
         if let Some(end) = chunk[..read].iter().position(|b| *b == 0) {
             bytes.extend_from_slice(&chunk[..end]);
-            return (bytes.len() < MAX_ENTRY_BYTES).then_some(bytes);
+            return (bytes.len() < StringRoom::LONGEST).then_some(bytes);
         }
         bytes.extend_from_slice(&chunk[..read]);
     }
@@ -833,11 +825,21 @@ mod environment_tests {
 
     #[test]
     fn an_environment_past_the_route_is_refused_and_past_the_kernel_is_not_ours() {
-        let entry: &[u8] = b"A=1";
-        let most = vec![entry; MAX_ENVIRONMENT_ENTRIES];
-        assert_eq!(rewrite(&most).unwrap().len(), MAX_ENVIRONMENT_ENTRIES + 1);
-        let more = vec![entry; MAX_ENVIRONMENT_ENTRIES + 1];
-        assert!(rewrite(&more).unwrap_err().contains("65536 entries"));
+        // 6 MiB of pointers leave no room for a string, whatever the stack.
+        let most = 6 << 17;
+        let entry = c"A=1".as_ptr() as u64;
+        for (entries, fits) in [(most - 1, true), (most, true), (most + 1, false)] {
+            let mut envp = vec![entry; entries];
+            envp.push(0);
+            match environment_with_runtime(envp.as_ptr() as u64, Path::new(RUNTIME)) {
+                Rewrite::Done(environment) => {
+                    assert!(fits);
+                    assert_eq!(environment.pointers.len(), entries + 2);
+                }
+                Rewrite::KernelFails => assert!(!fits),
+                Rewrite::Refused(reason) => panic!("{entries}: {reason}"),
+            }
+        }
 
         let preload = |bytes: usize| {
             let mut entry = b"LD_PRELOAD=/g".to_vec();
@@ -846,16 +848,16 @@ mod environment_tests {
         };
         let added = RUNTIME.len() + 1;
         // With its NUL, each bound is the last length that fits.
-        let fits = preload(MAX_ENTRY_BYTES - 1 - added);
-        assert_eq!(rewrite(&[&fits]).unwrap()[0].len(), MAX_ENTRY_BYTES - 1);
-        for bytes in [MAX_ENTRY_BYTES - added, MAX_ENTRY_BYTES - 1] {
+        let fits = preload(StringRoom::LONGEST - 1 - added);
+        assert_eq!(rewrite(&[&fits]).unwrap()[0].len(), StringRoom::LONGEST - 1);
+        for bytes in [StringRoom::LONGEST - added, StringRoom::LONGEST - 1] {
             assert!(
                 rewrite(&[&preload(bytes)])
                     .unwrap_err()
                     .contains("no room left")
             );
         }
-        assert_eq!(rewrite(&[&preload(MAX_ENTRY_BYTES)]), Err("the kernel"));
+        assert_eq!(rewrite(&[&preload(StringRoom::LONGEST)]), Err("the kernel"));
         let unreadable = environment_with_runtime(8, Path::new(RUNTIME));
         assert!(matches!(unreadable, Rewrite::KernelFails));
     }

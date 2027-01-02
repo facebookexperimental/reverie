@@ -17,11 +17,12 @@ mod exec_rules;
 use exec_rules::ExecTool;
 use exec_rules::Mode;
 use exec_rules::Programs;
+use exec_rules::Start;
 use reverie::ExitStatus;
 
 #[test]
 fn a_traced_guest_keeps_and_loses_over_an_exec_what_linux_says() {
-    let programs = Programs::new("ptrace");
+    let programs = Programs::new("ptrace", Start::Kernel);
     let arguments = programs.arguments();
     let arguments = arguments.each_ref().map(String::as_str);
     for (index, mode) in Mode::ALL.into_iter().enumerate() {

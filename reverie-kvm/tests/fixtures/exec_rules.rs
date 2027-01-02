@@ -102,6 +102,16 @@ pub struct Gap {
     pub why: &'static str,
 }
 
+/// What starts the guest.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code, reason = "each backend's test uses one")]
+pub enum Start {
+    /// Linux: the guest is static.
+    Kernel,
+    /// The system's loader, as an in-guest backend needs to load its runtime.
+    Loader,
+}
+
 /// The guest and the files that its failing execs name, in a directory that
 /// is removed on drop.
 pub struct Programs {
@@ -112,7 +122,7 @@ pub struct Programs {
 impl Programs {
     /// Builds them and runs the guest natively. `backend` keeps the directories
     /// of two backends' tests apart.
-    pub fn new(backend: &str) -> Self {
+    pub fn new(backend: &str, start: Start) -> Self {
         let name = format!("reverie-exec-rules-{backend}-{}", std::process::id());
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir(&directory).unwrap();
@@ -122,7 +132,7 @@ impl Programs {
             directory,
             linux: Answers::new(),
         };
-        programs.build();
+        programs.build(start);
         let native = std::process::Command::new(programs.guest())
             .args(&programs.arguments()[1..])
             .env_clear()
@@ -139,7 +149,7 @@ impl Programs {
         programs
     }
 
-    fn build(&self) {
+    fn build(&self, start: Start) {
         let at = |name: &str| self.directory.join(name);
         let source = at("exec_rules.c");
         std::fs::write(&source, include_str!("exec_rules.c")).unwrap();
@@ -158,7 +168,11 @@ impl Programs {
             let errors = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "cc for {name}: {errors}");
         };
-        compile("exec_rules_guest", &["-static", "-no-pie"]);
+        let kind = match start {
+            Start::Kernel => ["-static", "-no-pie"],
+            Start::Loader => ["-fPIE", "-pie"],
+        };
+        compile("exec_rules_guest", &kind);
         let loader = format!("-Wl,--dynamic-linker={}", at("missing").display());
         compile("lost-loader", &["-fPIE", "-pie", &loader]);
         let loader = format!("-Wl,--dynamic-linker={}", at("forbidden").display());

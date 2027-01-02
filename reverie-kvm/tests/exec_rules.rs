@@ -18,6 +18,7 @@ use exec_rules::ExecTool;
 use exec_rules::Gap;
 use exec_rules::Mode;
 use exec_rules::Programs;
+use exec_rules::Start;
 use reverie_kvm::KvmBackend;
 
 const TIMERS: &str = "the executor has no interval or POSIX timers";
@@ -102,7 +103,7 @@ const GAPS: &[Gap] = &[
 #[test]
 fn a_kvm_guest_keeps_and_loses_over_an_exec_what_linux_says() {
     kvm_ioctls::Kvm::new().expect("the exec rules test requires usable /dev/kvm");
-    let programs = Programs::new("kvm");
+    let programs = Programs::new("kvm", Start::Kernel);
     let arguments = programs.arguments();
     let arguments = arguments.each_ref().map(String::as_str);
     for (index, mode) in Mode::ALL.into_iter().enumerate() {

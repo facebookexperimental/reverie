@@ -119,6 +119,19 @@ name = "strace_minimal"
 required-features = ["runtime"]
 path = "strace_minimal_launcher.rs"
 
+# The library that tests/exec_rules.rs preloads into its guest. Without the
+# fixed gates the in-guest runtime refuses every exec.
+[[example]]
+name = "exec_rules_preload"
+path = "tests/fixtures/exec_rules_preload.rs"
+crate-type = ["cdylib"]
+required-features = ["runtime", "reverie-liteinst/fixed-syscall-gates"]
+
+[[test]]
+name = "exec_rules"
+path = "tests/exec_rules.rs"
+required-features = ["runtime", "reverie-liteinst/fixed-syscall-gates"]
+
 [dependencies]
 anyhow = "1.0.103"
 clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }

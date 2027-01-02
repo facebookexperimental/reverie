@@ -691,13 +691,16 @@ _PTRACE_TESTS = [
     )
 ]
 
+# The exec rules and their guest, which the tests of reverie-kvm,
+# reverie-ptrace and reverie-examples share.
+_EXEC_RULES_SRCS = [
+    "reverie-kvm/tests/fixtures/exec_rules.c",
+    "reverie-kvm/tests/fixtures/exec_rules.rs",
+]
+
 # Sources outside reverie-ptrace/tests that a test includes.
 _PTRACE_TEST_EXTRA_SRCS = {
-    # The exec rules and their guest, shared with reverie-kvm's test.
-    "exec_rules": [
-        "reverie-kvm/tests/fixtures/exec_rules.c",
-        "reverie-kvm/tests/fixtures/exec_rules.rs",
-    ],
+    "exec_rules": _EXEC_RULES_SRCS,
     # link_path.rs include_str!s reverie-kvm's guest source.
     "link_path": ["reverie-kvm/tests/fixtures/link_path.c"],
 }
@@ -4361,7 +4364,15 @@ buck_filegroup(
 # CARGO_MANIFEST_DIR holding e2e/. Cargo runs them with the workspace tests.
 _EXAMPLES_TESTS = [
     f.removeprefix("reverie-examples/tests/").removesuffix(".rs")
-    for f in glob(["reverie-examples/tests/*.rs"], exclude = ["reverie-examples/tests/e2e_compare_coverage.rs", "reverie-examples/tests/e2e_run_ledger.rs"])
+    for f in glob(
+        ["reverie-examples/tests/*.rs"],
+        exclude = [
+            "reverie-examples/tests/e2e_compare_coverage.rs",
+            "reverie-examples/tests/e2e_run_ledger.rs",
+            # Has a target of its own, :reverie-examples-exec-rules-test.
+            "reverie-examples/tests/exec_rules.rs",
+        ],
+    )
 ]
 
 # Tests that find libreverie_examples.so beside their own executable (the
@@ -4453,3 +4464,70 @@ _EXAMPLES_TEST_PATHS = dict(
     for test in _EXAMPLES_TESTS
     if test not in _EXAMPLES_COPIED_TESTS
 ]
+
+# The library that tests/exec_rules.rs preloads into its guest: the in-guest
+# runtime with the test's own tool, which is Cargo's [[example]]
+# exec_rules_preload. Request its [cdylib], as of :reverie-liteinst-preload,
+# and it links as that one does, but with the fixed gates, without which the
+# runtime refuses an exec.
+rust_library(
+    name = "reverie-examples-exec-rules-preload",
+    srcs = ["reverie-examples/tests/fixtures/exec_rules_preload.rs"] + _EXEC_RULES_SRCS,
+    autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
+    crate = "exec_rules_preload",
+    crate_root = "reverie-examples/tests/fixtures/exec_rules_preload.rs",
+    doctests = False,
+    linker_flags = ["-Wl,-u,_Unwind_RaiseException"],
+    preferred_linkage = "any",
+    rustc_flags = ["-lstatic:-bundle=gcc_eh"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie",
+        ":reverie-liteinst-sitepatch-fixed-gates",  # @manual name:reverie_liteinst
+    ],
+)
+
+_EXEC_RULES_ENV = {
+    "REVERIE_EXEC_RULES_PRELOAD": "$(location :reverie-examples-exec-rules-preload[cdylib])",
+}
+
+# reverie-examples' tests/exec_rules.rs: the exec rules on the in-guest
+# backends. It uses none of the crate's own targets.
+rust_unittest(
+    name = "reverie-examples-exec-rules-test",
+    srcs = ["reverie-examples/tests/exec_rules.rs"] + _EXEC_RULES_SRCS,
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "exec_rules",
+    crate_root = "reverie-examples/tests/exec_rules.rs",
+    labels = run_gated_only(),
+    # As reverie-liteinst's own tests are linked.
+    link_style = "static",
+    linker_flags = ["-Wl,--no-export-dynamic"],
+    resources = [":reverie-examples-exec-rules-preload[cdylib]"],
+    run_env = _EXEC_RULES_ENV,
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:tokio",
+        ":reverie",
+        ":reverie-liteinst-test-features",  # @manual name:reverie_liteinst
+    ],
+)
+
+gated_test(
+    name = "reverie-examples-exec-rules-test-gated",
+    env = _EXEC_RULES_ENV,
+    labels = ["buck2_run_from_project_root"],
+    test = "//hermetic_infra/reverie:reverie-examples-exec-rules-test",
+)

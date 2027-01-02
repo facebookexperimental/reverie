@@ -243,7 +243,7 @@ static void wait_forever(void) {
 
 /* One byte too long for an argument; from its second byte on, the longest. */
 static char long_argument[131073];
-static char *many[6001];
+static char *many[70001];
 
 /* `many`, as `count` arguments of which the first `longest` are the longest. */
 static char **arguments(int count, int longest) {
@@ -307,7 +307,8 @@ static void set_up(void) {
     step("pending-process", CALL(SYS_kill, pid, 1, 0, 0));
     step("pending-thread", CALL(SYS_tgkill, pid, pid, 15, 0));
     step("altstack", CALL(SYS_sigaltstack, &stack, 0, 0, 0));
-    r = raw(SYS_mmap, 0, 4096, 3, 0x22, -1, 0);
+    /* At an address that nothing else gets in the new image. */
+    r = raw(SYS_mmap, 0x8000000, 4096, 3, 0x32, -1, 0);
     mapped = (u64)r;
     step("mapping", r < 0 ? r : 0);
     step("name", CALL(SYS_prctl, 15, "before", 0, 0));
@@ -428,8 +429,8 @@ void entry(long *stack) {
         r = start_thread(exec_from_worker);
         if (r > 0)
             wait_forever();
-        line_of("worker-start", r);
-        CALL(SYS_exit_group, 23, 0, 0, 0);
+        /* No thread, so no exec either. */
+        report_worker(r);
     }
     if (argc == 3 && same(argv[1], "worker")) {
         pid = number(argv[2]);
@@ -470,6 +471,7 @@ void entry(long *stack) {
     failing("many-arguments", "lost-loader", arguments(6000, 0), 0);
     failing("much-argument-text", "lost-loader", arguments(6000, 12), 0);
     failing("too-much-argument-text", "lost-loader", arguments(6000, 50), 0);
+    failing("many-environment-strings", "lost-loader", 0, arguments(70000, 0));
     /* The exact limit: with a stack of 8 MiB, 2 MiB for the file name, the
      * pointers and the strings. KVM's stack is always 8 MiB, and it refuses
      * the call that says so. */

@@ -28,9 +28,11 @@
     program's and the guest's preloaded libraries run before it. The guest can
     still see the runtime in that variable, as it can in the first image.
   - Statically linked images are still refused by name, and so are an image
-    that asks for an audit library (`LD_AUDIT`, `DT_AUDIT`, `DT_DEPAUDIT`), an
-    environment of more than 65,536 entries and an exec requested once the
-    run's first process has exited and no exec is pending.
+    that asks for an audit library (`LD_AUDIT`, `DT_AUDIT`, `DT_DEPAUDIT`) and
+    an exec requested once the run's first process has exited and no exec is
+    pending.
+  - Only an exec that the tool makes with `Guest::inject` goes this way. One
+    that it tail-injects, or that it doesn't subscribe to, is refused.
   - The new image's loader, and what it runs before the runtime's constructor
     (those constructors, `ifunc` resolvers, the program's `.preinit_array`),
     make their calls straight to Linux: the tool doesn't see them.
