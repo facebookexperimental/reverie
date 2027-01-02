@@ -44,7 +44,7 @@ fn child_exit_signal_accepts_every_terminal_status_class() {
         (libc::CLD_DUMPED, libc::SIGQUIT),
         (libc::CLD_DUMPED, libc::SIGSYS),
     ] {
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let event = child_exit_test_event_with_code(executor.state.pid, 41, code, status, 0xa5);
         assert_eq!(
             executor.queue_child_exit_signal(event),
@@ -73,7 +73,7 @@ fn child_exit_signal_preserves_process_ownership_and_first_complete_siginfo() {
     use reverie::ChildExitSignalDisposition::PendingEligible;
     use reverie::ChildExitSignalOutcome::Accepted;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let first = child_exit_test_event(executor.state.pid, 41, 37, 0xa5);
     let second = child_exit_test_event(executor.state.pid, 42, 9, 0x5a);
     for (event, coalesced) in [(first, false), (second, true)] {
@@ -113,7 +113,7 @@ fn legacy_child_exit_surface_refuses_tool_controlled_runs_before_mutation() {
     use reverie::syscalls::Errno;
 
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let global = Arc::new(());
     let run = crate::failure::RunFailure::new(&global);
     executor.install_signal_control(reverie::BackendSignalControlMode::ToolControlled, &run);
@@ -146,7 +146,7 @@ fn child_exit_signal_distinguishes_explicit_ignore_blocking_and_tool_eligibility
     for handler in [libc::SIG_DFL as u64, libc::SIG_IGN as u64, 0x4321] {
         for blocked in [false, true] {
             for flags in [0, libc::SA_NOCLDWAIT as u64, libc::SA_NOCLDSTOP as u64] {
-                let mut executor = ElfExecutor::new(test_state(&root.0), false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
                 let action = KernelSigaction {
                     handler,
                     flags,
@@ -208,7 +208,7 @@ fn child_exit_signal_invalid_metadata_and_unsupported_classes_do_not_publish() {
     use reverie::ChildExitSignalOutcome::RejectedBeforeCommit;
     use reverie::syscalls::Errno;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let valid = child_exit_test_event(executor.state.pid, 41, 37, 0xa5);
     let mut cases = Vec::new();
     for code in [
@@ -337,7 +337,7 @@ fn child_exit_test_ready(executor: &ElfExecutor, fd: i32) -> bool {
 #[test]
 fn child_exit_signal_signalfd_preserves_child_fields_and_complete_output_buffer() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     memory.write(0, &[0xa5; PAGE_SIZE as usize]).unwrap();
     test_block_signal(&mut executor.state, libc::SIGCHLD);
@@ -429,7 +429,7 @@ fn child_exit_signal_distinguishes_failure_before_and_after_pending_publication(
     use reverie::syscalls::Errno;
     let root = TestDir::new();
     for coalesced in [false, true] {
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let fd = child_exit_test_signalfd(&mut executor, &mut memory);
         let first = child_exit_test_event(executor.state.pid, 41, 37, 0xa5);
@@ -466,7 +466,7 @@ fn child_exit_signal_distinguishes_failure_before_and_after_pending_publication(
         assert_eq!(executor.take_pending_signal(), None);
         assert!(executor.state.thread_signals.lock().pending.is_empty());
     }
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let fd = child_exit_test_signalfd(&mut executor, &mut memory);
     executor.state.files.remove(&fd);
@@ -496,7 +496,7 @@ fn child_exit_signal_disposition_generation_discards_old_info_without_replacing_
     use reverie::ChildExitSignalDisposition::PendingBlocked;
     use reverie::ChildExitSignalOutcome::Accepted;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     test_block_signal(&mut executor.state, libc::SIGCHLD);
     let fd = child_exit_test_signalfd(&mut executor, &mut memory);
@@ -611,7 +611,7 @@ fn child_exit_signal_lifecycle_keeps_pending_process_state_private_across_fork_a
     use reverie::ChildExitSignalOutcome::RejectedBeforeCommit;
     use reverie::syscalls::Errno;
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut sibling = leader.thread_child(7).unwrap();
     let event = child_exit_test_event(leader.state.pid, 41, 37, 0xa5);
     for executor in [&mut leader, &mut sibling] {
@@ -694,7 +694,7 @@ fn child_exit_signal_lifecycle_keeps_pending_process_state_private_across_fork_a
         .remove(leader.state.tid, old_generation);
     let mut replacement_state = test_state(&root.0);
     replacement_state.task_lifecycle = leader.state.task_lifecycle.clone();
-    let mut replacement = ElfExecutor::new(replacement_state, false);
+    let mut replacement = ElfExecutor::<GuestMemory>::new(replacement_state, false);
     assert_ne!(replacement.task_generation, old_generation);
     assert_eq!(
         leader.queue_child_exit_signal(event),
@@ -718,7 +718,7 @@ fn child_exit_signal_lifecycle_keeps_pending_process_state_private_across_fork_a
 #[test]
 fn child_exit_signal_tool_return_keeps_process_domain_and_validates_replacements() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let first = child_exit_test_event(executor.state.pid, 41, 37, 0xa5);
     let second = child_exit_test_event(executor.state.pid, 42, 9, 0x5a);
     test_block_signal(&mut executor.state, libc::SIGCHLD);

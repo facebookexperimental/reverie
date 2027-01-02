@@ -78,7 +78,7 @@ fn space(directory: &Directory, from_file: bool) -> (ElfExecutor, GuestMemory) {
         crate::elf::load_static_elf(&mut memory, &image, &["overlap"], &[], &directory.0).unwrap()
     };
     state.children = ChildWaitContext::test_root();
-    (ElfExecutor::new(state, false), memory)
+    (ElfExecutor::<GuestMemory>::new(state, false), memory)
 }
 
 /// [`space`] with a data file of `DATA_PAGES` pages, named `name`, that the
@@ -729,7 +729,7 @@ fn seeded_spaces(work: bool) -> Seen {
                 check(&executor, &memory, &arenas, &mut seen, work, &context);
             }
             let child_memory = memory.snapshot().unwrap();
-            ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+            ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
             let child = executor
                 .fork_child(executor.state.pid + 40, false, false)
                 .unwrap();

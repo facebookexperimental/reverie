@@ -68,7 +68,7 @@ fn signals_to_other_processes_are_asked_for_before_installation_under_tool_contr
         (true, ToolControlled, true),
     ] {
         let root = TestDir::new();
-        let executor = ElfExecutor::new(test_state(&root.0), false);
+        let executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let _run = xsig_install(&executor, declare, mode);
         assert_eq!(
             executor.signal_registry.cross_process_signals(),
@@ -93,7 +93,7 @@ fn signals_to_other_processes_are_asked_for_before_installation_under_tool_contr
 fn a_threaded_processs_signal_to_itself_waits_for_the_thread_the_tool_permits() {
     for declare in [false, true] {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let _run = xsig_install(
             &leader,
             declare,
@@ -166,7 +166,7 @@ fn a_threaded_processs_signal_to_itself_waits_for_the_thread_the_tool_permits() 
 fn a_threads_id_names_its_process_in_kill_and_rt_sigqueueinfo() {
     const INFO: u64 = 0x100;
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut sibling = leader.thread_child(2).unwrap();
     let child = leader.fork_child(3, false, false).unwrap();
     let child_thread = child.thread_child(4).unwrap();
@@ -256,7 +256,7 @@ fn xsig_queued(executor: &ElfExecutor, signal: i32) -> (bool, bool) {
 #[test]
 fn a_stop_signal_and_sigcont_flush_each_other_from_every_queue_of_a_process() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut sibling = leader.thread_child(2).unwrap();
     let pid = leader.state.pid;
     // What is queued stays queued.
@@ -323,7 +323,7 @@ fn a_stop_signal_and_sigcont_flush_each_other_from_every_queue_of_a_process() {
 fn sigcont_to_its_own_process_flushes_a_stop_signal_and_its_signalfd_readiness() {
     const MASK: u64 = 0x100;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let pid = executor.state.pid;
     test_block_signal(&mut executor.state, libc::SIGTSTP);
     test_install_signal_action(&executor.state, libc::SIGTSTP, custom_action(0x1000));
@@ -382,7 +382,7 @@ fn xsig_parent_and_child(
     root: &TestDir,
     declare: bool,
 ) -> (ElfExecutor, ElfExecutor, Arc<crate::failure::RunFailure>) {
-    let parent = ElfExecutor::new(test_state(&root.0), false);
+    let parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let run = xsig_install(
         &parent,
         declare,
@@ -701,7 +701,7 @@ fn a_send_to_a_target_that_does_not_match_is_refused() {
 #[test]
 fn a_send_within_the_senders_process_keeps_its_single_lock_path() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let _run = xsig_install(
         &leader,
         true,

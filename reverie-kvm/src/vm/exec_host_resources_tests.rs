@@ -27,7 +27,7 @@ fn exec_host_resources_backend() -> Option<(KvmBackend, ElfExecutor)> {
     backend
         .install_static_elf(&minimal_test_elf(&[HLT]), "/bin/exec-host-resources")
         .unwrap();
-    let executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+    let executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
     Some((backend, executor))
 }
 

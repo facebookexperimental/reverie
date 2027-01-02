@@ -67,7 +67,7 @@ fn release_files_on_exit_does_not_wait_for_live_sibling_locks() {
     let (reader, writer) = nonblocking_pipe();
     let mut state = native_loaded_state(&std::env::current_dir().unwrap());
     assert!(state.insert_file(3, writer).is_empty());
-    let mut issuer = ElfExecutor::new(state, false);
+    let mut issuer = ElfExecutor::<GuestMemory>::new(state, false);
     let mut sibling = issuer.thread_child(2).unwrap();
     assert_eq!(
         read_byte(&reader).unwrap_err().raw_os_error(),
@@ -138,7 +138,7 @@ fn last_task_exit_closes_descriptions_despite_an_observer() {
     let (reader, writer) = nonblocking_pipe();
     let mut state = native_loaded_state(&std::env::current_dir().unwrap());
     assert!(state.insert_file(3, writer).is_empty());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     assert!(
         executor.file_table.lock().unwrap().description(3).is_some(),
         "the fixture needs a description, or this case proves nothing"
@@ -187,7 +187,7 @@ fn a_live_sibling_keeps_its_descriptions_when_a_thread_exits() {
     let (reader, writer) = nonblocking_pipe();
     let mut state = native_loaded_state(&std::env::current_dir().unwrap());
     assert!(state.insert_file(3, writer).is_empty());
-    let mut issuer = ElfExecutor::new(state, false);
+    let mut issuer = ElfExecutor::<GuestMemory>::new(state, false);
     let mut sibling = issuer.thread_child(2).unwrap();
     let observer = sibling.file_table.clone();
     assert!(observer.lock().unwrap().description(3).is_some());

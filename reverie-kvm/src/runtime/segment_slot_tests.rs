@@ -31,7 +31,7 @@ fn installed() -> (KvmBackend, ElfExecutor) {
     backend
         .install_static_elf(&crate::vm::minimal_test_elf(&[0xf4]), "/bin/segment-slot")
         .unwrap();
-    let executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+    let executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
     (backend, executor)
 }
 
@@ -189,7 +189,7 @@ fn an_exec_injected_in_the_handler_discards_the_fs_base_staged_before_it() {
     let execve = SyscallRequest::new(libc::SYS_execve as u64, [filename, argv, envp, 0, 0, 0])
         .into_syscall()
         .unwrap();
-    let mut executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
     let outcome = run_handler(&mut backend, &mut executor, move |guest| {
         Box::pin(async move {
             assert_eq!(guest.inject(arch_prctl_set_fs(0x1000)).await, Ok(0));
@@ -247,7 +247,7 @@ fn reinstalling_an_image_discards_a_base_staged_for_the_old_one() {
             "/bin/segment-slot-again",
         )
         .unwrap();
-    let mut executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
     let staged = staged_segment(&mut backend, &mut executor);
     assert!(staged.is_none(), "staged: {staged:?}");
 }

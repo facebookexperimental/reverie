@@ -70,7 +70,7 @@ fn drop_a_run_with_deep_tool_state() {
     let admission = RunAdmission::begin(&runs).unwrap();
     let dropped_on = Arc::new(Mutex::new(None));
     {
-        let mut root = admission.root(ElfExecutor::new(
+        let mut root = admission.root(ElfExecutor::<crate::GuestMemory>::new(
             native_loaded_state(std::path::Path::new("/")),
             false,
         ));

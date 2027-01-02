@@ -83,7 +83,7 @@ fn native_resolution_exec(
 ) -> ExecInterpreterOutcome {
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = native_resolution_exec_request(&mut memory, name, envp);
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let result = executor.execute_process_action(&request, &memory);
     ExecInterpreterOutcome {
         result,
@@ -382,7 +382,7 @@ fn exec_of_a_device_is_eacces_and_never_reads_it() {
     assert_eq!(native_execve(&cwd, b"/dev/zero", &[]), Err(libc::EACCES));
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = native_resolution_exec_request(&mut memory, b"/dev/zero", &[]);
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let headroom = (HOST_RESOURCES_MEMORY + 64 * 1024 * 1024) as u64;
     let ((result, refusal, action), _) =
         host_resources_with_address_space_headroom(headroom, || {

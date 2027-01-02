@@ -16,7 +16,7 @@ fn fork() -> SyscallRequest {
 }
 
 fn native_executor() -> ElfExecutor {
-    ElfExecutor::new(
+    ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     )
@@ -188,7 +188,7 @@ fn an_action_staged_before_an_injection_failure_stays_in_the_executor() {
     let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
     let state = crate::executor::native_loaded_state(std::path::Path::new("."));
     state.process_signals.lock().unwrap().dequeue_failed = true;
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let outcome = run_handler(
         &mut backend,
         &mut executor,

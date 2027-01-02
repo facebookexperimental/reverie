@@ -92,7 +92,7 @@ fn leader_and_parked_threads(
     let mut state = native_loaded_state(&std::env::current_dir().unwrap());
     assert!(state.insert_file(3, writer).is_empty());
     configure(&mut state);
-    let leader = ElfExecutor::new(state, false);
+    let leader = ElfExecutor::<GuestMemory>::new(state, false);
     let first = leader.thread_child(2).unwrap();
     let second = leader.thread_child(4).unwrap();
     (reader, leader, first, second)
@@ -280,7 +280,7 @@ fn reader_leader_thread_and_child(
     (&writer).write_all(bytes).unwrap();
     let mut state = native_loaded_state(&std::env::current_dir().unwrap());
     assert!(state.insert_file(3, reader).is_empty());
-    let leader = ElfExecutor::new(state, false);
+    let leader = ElfExecutor::<GuestMemory>::new(state, false);
     let thread = leader.thread_child(2).unwrap();
     let child = leader
         .fork_child(leader.state.pid + 30, false, false)

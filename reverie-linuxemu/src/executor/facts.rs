@@ -1002,7 +1002,7 @@ pub(super) fn stack_window_lines(
 /// `count` lineages (`DeclaredMapping::lineage`) that no page of `memory`
 /// has, the least such, for the mappings of a forked child that were locked
 /// in the parent, one each
-/// ([`ElfExecutor::inherit_mappings_in_forked_child`]). A move keeps a
+/// ([`ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child`]). A move keeps a
 /// page's lineage, so no two such mappings merge, nor one with any other
 /// mapping, wherever they are put later. A lineage no page has any more is
 /// free again: no mapping can be confused with a page that is gone.
@@ -1475,7 +1475,7 @@ mod tests {
     fn an_eventfd_reports_its_count() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let fd = call(
             &mut executor,
             &memory,
@@ -1517,7 +1517,7 @@ mod tests {
     fn a_record_lock_is_reported_as_the_open_file_description_lock_it_is() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let fd = open(
             &mut executor,
             &mut memory,
@@ -1566,7 +1566,7 @@ mod tests {
     fn a_closed_descriptor_is_ebadf() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let fd = open(
             &mut executor,
             &mut memory,
@@ -1599,7 +1599,7 @@ mod tests {
     fn descriptions_the_executor_keeps_are_not_provided() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut captured = ElfExecutor::new(test_state(&directory.0), true);
+        let mut captured = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), true);
         for fd in [1, 2] {
             assert_eq!(
                 captured.descriptor_status(fd),
@@ -1631,7 +1631,7 @@ mod tests {
             captured.descriptor_status(status),
             Err(FactError::NotProvided)
         );
-        let uncaptured = ElfExecutor::new(test_state(&directory.0), false);
+        let uncaptured = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         assert!(uncaptured.descriptor_status(1).is_ok());
     }
 
@@ -1644,7 +1644,7 @@ mod tests {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
         // Captured, so that standard output is a descriptor the fact declines.
-        let mut executor = ElfExecutor::new(test_state(&directory.0), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), true);
         let guest = open(
             &mut executor,
             &mut memory,
@@ -1705,7 +1705,7 @@ mod tests {
     fn executor_memfds_are_declined_after_a_transfer_and_guest_memfds_are_not() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let [sender, receiver] = socket_pair(&mut executor, &memory);
         // The maps snapshot carrier's transfer leg is extension-served
         // since S2-R4 (reverie-kvm's procfs acceptance tests); the
@@ -1782,7 +1782,7 @@ mod tests {
     fn captured_output_is_declined_however_the_guest_holds_it() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), true);
         let [sender, receiver] = socket_pair(&mut executor, &memory);
         let duplicate = new_fd(&mut executor, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]);
         send_descriptor(&mut executor, &mut memory, sender, 1);
@@ -1886,7 +1886,7 @@ mod tests {
         fn each_kind_of_descriptor_is_named_as_linux_names_it() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let regular = open(
                 &mut executor,
                 &mut memory,
@@ -1977,7 +1977,7 @@ mod tests {
         fn captured_output_is_its_own_pipe_and_the_supervisors_is_not_provided() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), true);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), true);
             let metadata = executor.output.as_ref().unwrap().metadata();
             let stdout = format!("pipe:[{}]", metadata.identity(OutputAlias::Stdout).inode);
             let stderr = format!("pipe:[{}]", metadata.identity(OutputAlias::Stderr).inode);
@@ -2029,7 +2029,7 @@ mod tests {
         fn the_executors_own_objects_are_not_provided_however_the_guest_holds_them() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let [sender, receiver] = socket_pair(&mut executor, &memory);
             // Maps leg: extension-served since S2-R4, pinned in
             // reverie-kvm's procfs acceptance tests.
@@ -2067,7 +2067,7 @@ mod tests {
         fn descriptors_the_table_does_not_hold_are_ebadf() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let closed = open(
                 &mut executor,
                 &mut memory,
@@ -2098,7 +2098,7 @@ mod tests {
             state.executable_file = Some(Arc::new(
                 std::fs::File::open(directory.0.join("image")).unwrap(),
             ));
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
             let tid = executor.state.tid;
             assert_eq!(
                 executor.link_path(tid, PathLink::Executable),
@@ -2140,7 +2140,7 @@ mod tests {
                 executor.link_path(tid, PathLink::WorkingDirectory),
                 path(&[sub.as_slice(), b" (deleted)"].concat())
             );
-            let bare = ElfExecutor::new(test_state(&directory.0), false);
+            let bare = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             assert_eq!(
                 bare.link_path(bare.state.tid, PathLink::Executable),
                 Err(FactError::NotProvided)
@@ -2160,7 +2160,7 @@ mod tests {
             state.executable_file = Some(Arc::new(
                 std::fs::File::open(directory.0.join("image")).unwrap(),
             ));
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
             let (pid, tid) = (executor.state.pid, executor.state.tid);
             let file = open(
                 &mut executor,
@@ -2219,7 +2219,7 @@ mod tests {
         fn another_processs_threads_are_not_provided_and_dead_numbers_are_esrch() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let pid = executor.state.pid;
             let file = open(
                 &mut executor,
@@ -2269,7 +2269,7 @@ mod tests {
         #[test]
         fn another_processs_image_is_the_file_the_run_recorded_for_it() {
             let directory = Directory::new();
-            let executor = ElfExecutor::new(test_state(&directory.0), false);
+            let executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let other = executor.state.pid + 30;
             std::fs::write(directory.0.join("other"), b"another image").unwrap();
             let image = Arc::new(std::fs::File::open(directory.0.join("other")).unwrap());
@@ -2341,8 +2341,8 @@ mod tests {
         fn another_processs_descriptors_are_named_from_the_table_the_run_recorded() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let executor = ElfExecutor::new(test_state(&directory.0), false);
-            let mut owner = ElfExecutor::new(test_state(&directory.0), false);
+            let executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
+            let mut owner = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
             let held = open(
                 &mut owner,
                 &mut memory,
@@ -2416,7 +2416,7 @@ mod tests {
         fn a_link_query_leaves_the_supervisors_record_locks_held() {
             let directory = Directory::new();
             let mut memory = GuestMemory::new(0, PAGE as usize).unwrap();
-            let mut executor = ElfExecutor::new(test_state(&directory.0), true);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), true);
             let guest = open(
                 &mut executor,
                 &mut memory,
@@ -2549,7 +2549,7 @@ mod signal_sets_tests {
     fn the_sets_are_the_executors_queues_mask_and_actions() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         assert_eq!(own(&executor), Ok(SignalSets::new(0, 0, 0, 0, 0)));
         let (pid, tid) = (executor.state.pid as u64, executor.state.tid as u64);
         mask(
@@ -2605,7 +2605,7 @@ mod signal_sets_tests {
     fn the_mask_is_the_one_in_force() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         mask(&mut executor, &mut memory, libc::SIG_SETMASK, u64::MAX);
         let full = !(bit(libc::SIGKILL) | bit(libc::SIGSTOP));
         assert_eq!(own(&executor).unwrap().blocked, full);
@@ -2628,7 +2628,7 @@ mod signal_sets_tests {
     fn discarded_and_refused_signals_are_not_pending() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let (pid, tid) = (executor.state.pid as u64, executor.state.tid as u64);
         let realtime = libc::SIGRTMIN();
         mask(
@@ -2670,7 +2670,7 @@ mod signal_sets_tests {
     fn a_sibling_answers_with_its_own_state() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let (pid, tid) = (executor.state.pid, executor.state.tid);
         assert_eq!(act(&mut executor, &mut memory, libc::SIGHUP, 1), 0);
         let sibling = SharedThreadSignalState::default();
@@ -2719,7 +2719,7 @@ mod signal_sets_tests {
     fn a_discarded_signal_in_a_siblings_queue_is_not_pending() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let (pid, tid) = (executor.state.pid, executor.state.tid);
         let sibling = SharedThreadSignalState::default();
         sibling.lock().blocked.insert(libc::SIGUSR1);
@@ -2797,7 +2797,7 @@ mod signal_sets_tests {
     #[test]
     fn another_process_answers_from_its_own_state() {
         let directory = Directory::new();
-        let executor = ElfExecutor::new(test_state(&directory.0), false);
+        let executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let other = executor.state.pid + 10;
         let (process, leader) = other_process(other);
         let sibling = SharedThreadSignalState::default();
@@ -2858,7 +2858,7 @@ mod signal_sets_tests {
     #[test]
     fn an_exec_in_another_process_shows_one_image_or_the_other() {
         let directory = Directory::new();
-        let executor = ElfExecutor::new(test_state(&directory.0), false);
+        let executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let other = executor.state.pid + 20;
         let (process, thread) = other_process(other);
         let process_generation = {
@@ -2929,7 +2929,7 @@ mod signal_sets_tests {
     #[test]
     fn numbers_without_a_live_task_or_its_state_are_esrch() {
         let directory = Directory::new();
-        let executor = ElfExecutor::new(test_state(&directory.0), false);
+        let executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let pid = executor.state.pid;
         let other = SharedThreadSignalState::default();
         executor
@@ -2980,7 +2980,7 @@ mod signal_sets_tests {
     fn a_reader_never_finds_an_execing_thread_gone() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let parent = std::rc::Rc::new(ElfExecutor::new(test_state(&directory.0), false));
+        let parent = std::rc::Rc::new(ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false));
         let mut child = parent
             .fork_child(parent.state.pid + 30, false, false)
             .unwrap();
@@ -3011,7 +3011,7 @@ mod signal_sets_tests {
     fn a_trap_unblocks_and_resets_its_signal_in_one_change() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&directory.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let tid = executor.state.tid;
         let segv = bit(libc::SIGSEGV);
         mask(&mut executor, &mut memory, libc::SIG_BLOCK, segv);
@@ -3064,7 +3064,7 @@ mod signal_sets_tests {
 
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let parent = ElfExecutor::new(test_state(&directory.0), false);
+        let parent = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let mut child = parent
             .fork_child(parent.state.pid + 30, false, false)
             .unwrap();
@@ -3205,7 +3205,7 @@ mod memory_map_tests {
         let mut state =
             crate::elf::load_static_elf(&mut memory, image, &["maps"], &[], &directory.0).unwrap();
         state.children = ChildWaitContext::test_root();
-        (ElfExecutor::new(state, false), memory)
+        (ElfExecutor::<GuestMemory>::new(state, false), memory)
     }
 
     /// A two-page image at 2 MiB without a `PT_GNU_STACK` header, the stack
@@ -3371,10 +3371,10 @@ mod memory_map_tests {
     /// A forked child's copy of `memory`, as the backend makes it: a copy of
     /// the address space, whose inherited mappings the executor makes as
     /// Linux's `dup_mmap` does
-    /// (`ElfExecutor::inherit_mappings_in_forked_child`).
+    /// (`ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child`).
     fn forked(memory: &GuestMemory) -> GuestMemory {
         let child = memory.snapshot().unwrap();
-        ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
+        ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
         child
     }
 
@@ -4180,7 +4180,7 @@ mod memory_map_tests {
         )
         .unwrap();
         state.children = ChildWaitContext::test_root();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let tid = executor.state.tid;
         let base = executor.state.mm.heap_base;
         let grown = base + 3 * PAGE_SIZE;
@@ -4596,7 +4596,7 @@ mod memory_map_tests {
             )
             .unwrap();
             state.children = ChildWaitContext::test_root();
-            let mut image = ElfExecutor::new(state, false);
+            let mut image = ElfExecutor::<GuestMemory>::new(state, false);
             let image_tid = image.state.tid;
             assert_eq!(
                 window(executor.memory_map(&memory, tid)),

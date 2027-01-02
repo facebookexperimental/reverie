@@ -512,7 +512,7 @@ mod signal_cleanup_tests {
                 let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
                 let state = crate::executor::native_loaded_state(std::path::Path::new("."));
                 state.process_signals.lock().unwrap().dequeue_sequence = u64::MAX;
-                let mut executor = ElfExecutor::new(state, false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
                 let mut memory = GuestMemory::new(0, STACK_CAPACITY).unwrap();
                 memory
                     .write(0x80, &(1_u64 << (libc::SIGALRM - 1)).to_ne_bytes())
@@ -626,7 +626,7 @@ mod signal_cleanup_tests {
     #[test]
     fn signal_cleanup_real_fifo_wait_retains_only_waiting_owner_after_failure() {
         let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
-        let mut first = ElfExecutor::new(
+        let mut first = ElfExecutor::<GuestMemory>::new(
             crate::executor::native_loaded_state(std::path::Path::new(".")),
             false,
         );

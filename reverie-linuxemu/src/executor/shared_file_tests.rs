@@ -164,7 +164,7 @@ mod shared_file_dispatch_tests {
 
         fn take_executor(&mut self) -> ElfExecutor {
             let replacement = test_state(&self.root.0);
-            ElfExecutor::new(std::mem::replace(&mut self.state, replacement), false)
+            ElfExecutor::<GuestMemory>::new(std::mem::replace(&mut self.state, replacement), false)
         }
     }
 

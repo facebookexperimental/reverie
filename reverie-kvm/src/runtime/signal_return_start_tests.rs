@@ -60,7 +60,7 @@ impl GlobalTool for StartGlobal {
 }
 
 fn executor() -> ElfExecutor {
-    ElfExecutor::new(
+    ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(&std::env::temp_dir()),
         true,
     )

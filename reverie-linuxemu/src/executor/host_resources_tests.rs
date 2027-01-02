@@ -393,7 +393,7 @@ fn an_exec_whose_validation_memory_the_host_refuses_is_refused_as_host_resources
     host_resources_write_executable(&path, &host_resources_test_image());
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     host_resources_assert_refused_then_admitted(
         &mut leader,
         &mut memory,
@@ -430,7 +430,7 @@ fn an_exec_of_proc_self_exe_whose_image_copy_the_host_refuses_is_refused_as_host
     state.executable_image = Arc::new(image);
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, b"/proc/self/exe");
-    let mut leader = ElfExecutor::new(state, false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
     host_resources_assert_refused_then_admitted(
         &mut leader,
         &mut memory,
@@ -458,7 +458,7 @@ fn an_exec_whose_image_the_host_cannot_buffer_is_refused_as_host_resources() {
     host_resources_write_executable(&path, &host_resources_padded_test_image());
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     host_resources_assert_refused_then_admitted(
         &mut leader,
         &mut memory,
@@ -489,7 +489,7 @@ fn an_exec_whose_image_the_loader_cannot_copy_is_refused_as_host_resources() {
     host_resources_write_executable(&path, &host_resources_padded_test_image());
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     // The image's read buffer and the validation memory fit, with 16 MiB to
     // spare; the loader's 64 MiB copy does not.
     let headroom = (HOST_RESOURCES_PADDED_IMAGE + HOST_RESOURCES_MEMORY + 16 * 1024 * 1024) as u64;
@@ -535,7 +535,7 @@ fn an_exec_of_an_image_with_vast_section_metadata_reads_only_its_program_headers
     );
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let headroom =
         (2 * HOST_RESOURCES_PADDED_IMAGE + HOST_RESOURCES_MEMORY + 16 * 1024 * 1024) as u64;
     let ((result, refusal, action), _) =
@@ -581,7 +581,7 @@ fn an_exec_whose_pt_interp_linux_refuses_is_enoexec_before_its_path_is_copied() 
     );
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let headroom = (HOST_RESOURCES_PADDED_IMAGE + HOST_RESOURCES_MEMORY + 16 * 1024 * 1024) as u64;
     let ((result, refusal, action), _) =
         host_resources_with_address_space_headroom(headroom, || {
@@ -632,7 +632,7 @@ fn an_exec_whose_interpreter_has_more_than_a_page_of_program_headers_runs() {
         );
         let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
         let request = host_resources_exec_request(&mut memory, program.as_os_str().as_bytes());
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let result = leader.execute_process_action(&request, &memory);
         let refusal = leader.take_unsupported_refusal();
         assert_eq!(result, Some(0), "{headers} headers: {refusal:?}");

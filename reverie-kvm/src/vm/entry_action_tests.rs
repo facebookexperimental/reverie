@@ -274,7 +274,7 @@ pub(crate) mod entry_action_tests {
             .write_raw(CHILD_TID, &ORIGINAL_CHILD.to_le_bytes())
             .unwrap();
         backend.vcpu.track_clock().unwrap();
-        let mut executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
         match backend
             .vcpu
             .run()

@@ -131,7 +131,7 @@ impl Fixture {
         // but execute no guest instructions and need no compiled guest image.
         let backend = KvmBackend::new_with_stdin(0x10000, reserved_stdin)
             .expect("exit descriptor controls require /dev/kvm");
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<GuestMemory>::new(state, false);
         let global = Arc::new(ExitDescriptorGlobal {
             reader: Some(reader),
             ..ExitDescriptorGlobal::default()
@@ -461,7 +461,7 @@ mod unpermitted_retirement {
                 3, 3, 3, true,
             )));
             assert!(state.insert_file(3, writer).is_empty());
-            let executor = ElfExecutor::new(state, false);
+            let executor = ElfExecutor::<GuestMemory>::new(state, false);
             let global = Arc::new(FaultGlobal {
                 boundaries: ExitDescriptorGlobal {
                     reader: Some(reader),

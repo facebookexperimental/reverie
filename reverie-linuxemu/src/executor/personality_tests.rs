@@ -219,7 +219,7 @@ fn personality_profile_is_task_local_and_survives_fork_thread_exec() {
         test_personality_call(&mut memory, &mut state, TEST_UNAME26_PERSONALITY),
         TEST_BASE_PERSONALITY as i64,
     );
-    let mut leader = ElfExecutor::new(state, false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
     let mut sibling = leader.thread_child(3).unwrap();
     assert_eq!(
         test_personality_call(&mut memory, &mut sibling.state, TEST_BASE_PERSONALITY),
@@ -290,7 +290,7 @@ fn uname_answers_every_configured_field_and_keeps_them_across_fork_and_exec() {
         "an exec builds a new image, and it must not reset the run's identity"
     );
     // A thread of the same run sees the same machine.
-    let mut leader = ElfExecutor::new(state, false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
     let mut sibling = leader.thread_child(3).unwrap();
     assert_eq!(
         test_personality_uname(&mut memory, &mut sibling.state),

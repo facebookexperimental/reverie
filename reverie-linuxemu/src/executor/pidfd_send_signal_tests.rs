@@ -76,7 +76,7 @@ fn pidfd_send_signal_checks_its_flags_then_its_descriptor() {
     let read = std::fs::File::from(std::os::fd::OwnedFd::from(read));
     assert!(state.insert_file(PIPE, read).is_empty());
     assert!(state.insert_file(OUTSIDE, host).is_empty());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let memory = pidfd_test_memory();
     for flags in [
         1 << 3,
@@ -120,7 +120,7 @@ fn pidfd_send_signal_checks_its_flags_then_its_descriptor() {
 #[test]
 fn pidfd_send_signal_takes_its_scope_from_its_descriptor_unless_a_flag_overrides_it() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let memory = pidfd_test_memory();
     let pid = executor.state.pid;
     let own = pidfd_test_open(&mut executor, &memory, i64::from(pid), 0);
@@ -183,7 +183,7 @@ fn pidfd_send_signal_takes_its_scope_from_its_descriptor_unless_a_flag_overrides
 #[test]
 fn pidfd_send_signal_checks_a_callers_siginfo() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let _run = xsig_install(
         &leader,
         true,
@@ -372,7 +372,7 @@ fn pidfd_send_signal_to_an_exited_process_answers_0_until_it_is_reaped() {
 #[test]
 fn pidfd_send_signal_in_thread_scope_to_an_exited_leader_is_refused() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let memory = pidfd_test_memory();
     let pid = leader.state.pid;
     let mut sibling = leader.thread_child(pid + 1).unwrap();
@@ -445,7 +445,7 @@ fn pidfd_send_signal_checks_the_rest_of_a_siginfo_of_unknown_layout() {
         info
     }
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = pidfd_test_memory();
     let mut send = |memory: &GuestMemory, info: u64| {
         pss_send(&mut executor, memory, PSS_SELF_THREAD_GROUP, 0, info, 0)
@@ -520,7 +520,7 @@ fn pidfd_send_signal_through_a_proc_directory_is_refused_by_name() {
     let mut state = test_state(&root.0);
     let directory = std::fs::File::open("/proc/self").unwrap();
     assert!(state.insert_file(PROC, directory).is_empty());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let memory = pidfd_test_memory();
     for signal in [0, libc::SIGUSR1] {
         assert_eq!(

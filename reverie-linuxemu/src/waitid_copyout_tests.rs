@@ -492,7 +492,7 @@ fn waitid_wnohang_checks_options_before_starting_child() {
     // No sleep/watchdog is needed to rescue a deliberately invalid test call.
     for low in [libc::WNOHANG, libc::WEXITED | libc::WNOHANG | 0x40] {
         for high in [0, 0xdead_beef_u64 << 32] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let (start_sender, start_receiver) = std::sync::mpsc::channel();
             let (release_sender, release_receiver) = std::sync::mpsc::channel();
             let completion = executor.mock_child_completion(7);
@@ -540,7 +540,7 @@ fn waitid_wnohang_writes_only_fields_without_consuming() {
     let usage = base + PAGE_SIZE + 0x100;
     for output in [1, 2, 3, 0] {
         for high in [0, 0xdead_beef_u64 << 32] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let (start_sender, start_receiver) = std::sync::mpsc::channel();
             let (running_sender, running_receiver) = std::sync::mpsc::channel();
             let (release_sender, release_receiver) = std::sync::mpsc::channel();

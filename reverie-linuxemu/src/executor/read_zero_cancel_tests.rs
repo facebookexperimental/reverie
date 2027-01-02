@@ -12,7 +12,7 @@ fn read_zero_alias_fixture(
 ) -> (ElfExecutor, GuestMemory, i32) {
     let mut state = test_state(&std::env::current_dir().unwrap());
     state.stdin = Some(endpoint);
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let memory = read_zero_memory();
     let alias = executor.execute(&SyscallRequest::new(libc::SYS_dup as u64, [0; 6]), &memory);
     assert_eq!(alias, 3);

@@ -73,7 +73,7 @@ fn pdeath_abi_adoption_full_width_and_scalar_copyout_are_exact() {
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     assert_eq!(
         pdeath_set(&mut executor, &memory, libc::SIGUSR1 as u64),
@@ -188,7 +188,7 @@ fn pdeath_old_controlled_consumer_and_uncontrolled_mode_refuse_before_enrollment
         reverie::BackendSignalControlMode::ToolControlled,
     ] {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), true);
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let global = Arc::new(());
         let run = crate::failure::RunFailure::new(&global);
@@ -210,7 +210,7 @@ fn pdeath_creator_thread_exit_publishes_process_si_user_once() {
         return;
     };
     let root = TestDir::new();
-    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -330,7 +330,7 @@ fn pdeath_signal_zero_waits_for_publication_without_reviving_delivery() {
         return;
     };
     let root = TestDir::new();
-    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -438,7 +438,7 @@ fn pdeath_signal_zero_covers_group_exec_empty_and_ignored_batches() {
     for image_replaced in [false, true] {
         for ignored in [false, true] {
             let root = TestDir::new();
-            let mut leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+            let mut leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
             let _run = pdeath_adopt(&leader);
             let mut creator = leader.thread_child(2).unwrap();
             let mut sibling = leader.thread_child(4).unwrap();
@@ -528,7 +528,7 @@ fn pdeath_signal_zero_covers_group_exec_empty_and_ignored_batches() {
 #[test]
 fn pdeath_signal_zero_duplicate_completion_survives_binding_loss_and_reuse() {
     let root = TestDir::new();
-    let leader = ElfExecutor::new(test_state(&root.0), true);
+    let leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), true);
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let child = creator.fork_child(3, false, false).unwrap();
@@ -619,7 +619,7 @@ fn pdeath_registration_reset_sticky_domain_and_exec_capability_gain() {
         return;
     };
     let root = TestDir::new();
-    let mut leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let sibling = leader.thread_child(2).unwrap();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -683,7 +683,7 @@ fn pdeath_late_clear_preserves_frozen_event_and_disposition_generation_discards_
     };
     for discard_generation in [false, true] {
         let root = TestDir::new();
-        let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+        let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
         let _run = pdeath_adopt(&leader);
         let mut creator = leader.thread_child(2).unwrap();
         let mut child = creator.fork_child(3, false, false).unwrap();
@@ -738,7 +738,7 @@ fn pdeath_pipe_chld_ignore_and_standard_coalescing_preserve_first_siginfo() {
     for signal in [libc::SIGPIPE, libc::SIGCHLD, libc::SIGWINCH, libc::SIGUSR1] {
         for ignored in [false, true] {
             let root = TestDir::new();
-            let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+            let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
             let _run = pdeath_adopt(&leader);
             let mut creator = leader.thread_child(2).unwrap();
             let mut child = creator.fork_child(3, false, false).unwrap();
@@ -801,7 +801,7 @@ fn pdeath_exec_uses_image_boundary_and_cleanup_never_impersonates_it() {
         return;
     };
     let root = TestDir::new();
-    let mut leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -856,7 +856,7 @@ fn pdeath_enrolled_raw_waits_refuse_before_effect_and_capture_remains_supported(
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     assert_eq!(pdeath_set(&mut executor, &memory, libc::SIGUSR1 as u64), 0);
@@ -988,7 +988,7 @@ fn pdeath_ignored_generation_obeys_mask_observer_and_real_disposition_transition
             for observed in [false, true] {
                 for handler_before_publication in [false, true] {
                     let root = TestDir::new();
-                    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+                    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
                     let _run = pdeath_adopt(&leader);
                     let mut creator = leader.thread_child(2).unwrap();
                     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -1081,7 +1081,7 @@ fn pdeath_real_ignore_transition_invalidates_only_the_frozen_generation() {
         return;
     };
     let root = TestDir::new();
-    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -1128,7 +1128,7 @@ fn pdeath_reparented_sibling_death_repeats_but_reused_creator_tid_does_not() {
         return;
     };
     let root = TestDir::new();
-    let mut leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let survivor = leader.thread_child(4).unwrap();
@@ -1193,7 +1193,7 @@ fn pdeath_stale_registration_get_and_frozen_receiver_do_not_target_reused_pid() 
         return;
     };
     let root = TestDir::new();
-    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut child = creator.fork_child(3, false, false).unwrap();
@@ -1265,7 +1265,7 @@ fn pdeath_publication_failure_retains_exact_prefix_and_survives_sender_cleanup()
         return;
     };
     let root = TestDir::new();
-    let leader = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&leader);
     let mut creator = leader.thread_child(2).unwrap();
     let mut first = creator.fork_child(3, false, false).unwrap();
@@ -1388,7 +1388,7 @@ fn pdeath_original_preflight_is_exact_uncached_and_preserves_zero_readiness() {
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     executor.bind_address_space(&memory);
@@ -1529,7 +1529,7 @@ fn pdeath_mutable_timeout_readiness_refuses_before_original_or_injected_effects(
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     memory.write(0, &vec![0xa5; PAGE_SIZE as usize]).unwrap();
@@ -1627,7 +1627,7 @@ fn pdeath_unenrolled_pointer_readiness_and_enrolled_scalar_zero_remain_supported
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     memory.write(0, &vec![0xa5; PAGE_SIZE as usize]).unwrap();
@@ -1734,7 +1734,7 @@ fn pdeath_sendfile_checks_both_owned_endpoints_before_offset_or_output_changes()
         std::fs::File::from_raw_fd(writer.into_raw_fd())
     });
     state.entry_description(6); state.set_carrier(6, Carrier::Output(OutputAlias::Stdout)).unwrap();
-    let mut executor = cleanup.executor(ElfExecutor::new(state, true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(state, true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     assert_eq!(pdeath_set(&mut executor, &memory, libc::SIGUSR1 as u64), 0);
@@ -1814,7 +1814,7 @@ fn pdeath_exec_executor(
     let mut state = test_state(&root.0);
     state.executable_file = Some(Arc::new(std::fs::File::open(path).unwrap()));
     state.executable_image = Arc::from(image);
-    let mut executor = cleanup.executor(ElfExecutor::new(state, true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(state, true));
     let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
     memory.write(0x100, b"/proc/self/exe\0").unwrap();
     let run = pdeath_adopt(&executor);
@@ -2014,7 +2014,7 @@ fn pdeath_finite_domain_rejects_unmodeled_io_and_shared_task_creation_before_eff
         return;
     };
     let root = TestDir::new();
-    let mut executor = cleanup.executor(ElfExecutor::new(test_state(&root.0), true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let _run = pdeath_adopt(&executor);
     assert_eq!(pdeath_set(&mut executor, &memory, libc::SIGUSR1 as u64), 0);
@@ -2241,7 +2241,7 @@ fn pdeath_retained_exec_preserves_permission_and_copyin_errors_after_admission()
 #[test]
 fn pdeath_adopted_control_without_terminal_cleanup_refuses_before_enrollment() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), true);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), true);
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     memory.write(0x100, &[0xa5; 8]).unwrap();
@@ -2293,7 +2293,7 @@ fn pdeath_adopted_control_without_terminal_cleanup_refuses_before_enrollment() {
 #[test]
 fn pdeath_refusals_without_the_protocol_are_typed_and_named() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), true);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), true);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let armed = |executor: &mut ElfExecutor, memory: &mut GuestMemory| {
         memory.write(0x100, &[0xa5; 4]).unwrap();

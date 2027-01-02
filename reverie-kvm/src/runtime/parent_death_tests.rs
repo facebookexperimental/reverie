@@ -6,7 +6,7 @@
 use super::*;
 
 fn executor() -> ElfExecutor {
-    ElfExecutor::new(
+    ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new("/tmp")),
         true,
     )
@@ -335,7 +335,7 @@ fn original_exec_callback_drop_revokes_staged_image_without_injection() {
     let mut state = crate::executor::native_loaded_state(std::path::Path::new("/tmp"));
     state.executable_file = Some(Arc::new(file));
     state.executable_image = Arc::from(image);
-    let mut executor = cleanup.executor(ElfExecutor::new(state, true));
+    let mut executor = cleanup.executor(ElfExecutor::<GuestMemory>::new(state, true));
     let _run = adopt(&executor);
     let mut backend =
         KvmBackend::new(0x10000).expect("callback teardown control requires /dev/kvm");

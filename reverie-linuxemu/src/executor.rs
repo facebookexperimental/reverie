@@ -587,14 +587,14 @@ fn guest_host_address<M: GuestMemoryAccess<Error = crate::Error>>(
 /// base update (from `arch_prctl`) and the exit code (from `exit`/`exit_group`).
 /// This lets a Reverie tool's `tail_inject` drive the same guest-kernel that
 /// `reverie_kvm::KvmBackend::run_static_elf` uses directly.
-pub struct ElfExecutor {
+pub struct ElfExecutor<S = GuestMemory> {
     pub state: LoadedStaticElf,
     task_generation: u64,
     process_generation: u64,
     pub signal_registry: Arc<ProcessSignalRegistry>,
     signal_binding: Arc<ProcessBinding>,
     // Retained view only; allocation/policy authority lives in its one owner.
-    address_space: Option<GuestMemory>,
+    address_space: Option<S>,
     file_table: Arc<std::sync::Mutex<FileTableState>>,
     // Only actual task executors own this token. Table observers may hold a
     // strong file_table Arc, but cannot defer last-task descriptor retirement.
@@ -10301,7 +10301,7 @@ mod tests {
     fn captured_write_site_uses_current_table_and_full_callback_identity() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), true);
         executor.enable_signal_dequeues();
         let site = executor.begin_signal_callback().unwrap();
         for fd in [1, 2] {
@@ -10346,7 +10346,7 @@ mod tests {
         assert_eq!(executor.take_output(), (Vec::new(), Vec::new()));
         assert!(!executor.has_shared_pending_signal());
 
-        let mut uncaptured = ElfExecutor::new(test_state(&root.0), false);
+        let mut uncaptured = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let uncaptured_site = uncaptured.begin_signal_callback().unwrap();
         assert_eq!(uncaptured.captured_write_site(uncaptured_site, 1), None);
         assert_eq!(uncaptured.captured_write_site(uncaptured_site, 2), None);
@@ -12552,7 +12552,7 @@ mod tests {
     fn setsid_and_setpgid_are_typed_process_group_refusals() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let refusal = Some(reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::ProcessGroups,
             reverie::Errno::ENOSYS,
@@ -12592,7 +12592,7 @@ mod tests {
         const ZERO_TIMEOUT: u64 = 0x200;
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let refusal = |operation, diagnostic| {
             Some(reverie::UnsupportedRefusal::new(
                 operation,
@@ -12711,7 +12711,7 @@ mod tests {
         const IOPRIO_IDLE_CLASS: u64 = 3 << 13;
         let root = TestDir::new();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let refusal = Some(reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::ToolDecided,
             reverie::Errno::ENOSYS,
@@ -12839,7 +12839,7 @@ mod tests {
     fn scheduling_priority_bounds_are_the_hosts() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         for policy in [
             libc::SCHED_OTHER as u64,
             libc::SCHED_FIFO as u64,
@@ -12888,7 +12888,7 @@ mod tests {
         let root = TestDir::new();
         std::fs::write(root.0.join("lockfile"), b"x").unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         write_c_string(&mut memory, 0x100, "lockfile");
         let open = SyscallRequest::new(
             libc::SYS_openat as u64,
@@ -12959,7 +12959,7 @@ mod tests {
         const INFO: u64 = 0x100;
         let root = TestDir::new();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let child = leader
             .fork_child(leader.state.pid + 1, false, false)
             .unwrap();
@@ -13050,7 +13050,7 @@ mod tests {
         let root = TestDir::new();
         std::fs::write(root.0.join("lockfile"), b"x").unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         write_c_string(&mut memory, 0x100, "lockfile");
         let fd = executor.execute(
             &SyscallRequest::new(
@@ -13098,7 +13098,7 @@ mod tests {
         std::fs::write(root.0.join("lockfile"), b"x").unwrap();
         let native = std::fs::File::open(root.0.join("lockfile")).unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         write_c_string(&mut memory, 0x100, "lockfile");
         let fd = executor.execute(
             &SyscallRequest::new(
@@ -13487,7 +13487,7 @@ mod tests {
                 state
                     .files
                     .insert(READY_FD, std::fs::File::open(&ready_path).unwrap());
-                let mut executor = ElfExecutor::new(state, false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
                 let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
                 memory
                     .write_raw(0, &vec![0xa5; PAGE_SIZE as usize])
@@ -13598,7 +13598,7 @@ mod tests {
                 state
                     .files
                     .insert(READY_FD, std::fs::File::open(&ready_path).unwrap());
-                let mut executor = ElfExecutor::new(state, false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
                 let mut memory = GuestMemory::new(0, (2 * PAGE_SIZE) as usize).unwrap();
                 memory
                     .write_raw(0, &vec![0xa5; (2 * PAGE_SIZE) as usize])
@@ -13680,7 +13680,7 @@ mod tests {
                 state
                     .files
                     .insert(READY_FD, std::fs::File::open(&ready_path).unwrap());
-                let mut executor = ElfExecutor::new(state, false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
                 let mut memory = GuestMemory::new(0, (2 * PAGE_SIZE) as usize).unwrap();
                 for (case, address, prior_store, readonly_page) in [
                     ("first field readonly", PAGE_SIZE - 8, false, 0),
@@ -15247,7 +15247,7 @@ mod tests {
                 "bad fd",
                 "bad input",
             ] {
-                let mut executor = ElfExecutor::new(test_state(&root.0), false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
                 let global = Arc::new(());
                 let failure = crate::failure::RunFailure::new(&global);
                 executor.install_signal_control(
@@ -16548,7 +16548,7 @@ mod tests {
 
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         assert_eq!(write_struct(&ProviderMemory(&memory), ADDRESS, &address), 0);
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let server = executor.execute(
             &SyscallRequest::new(
                 libc::SYS_socket as u64,
@@ -16814,7 +16814,7 @@ mod tests {
                 0
             );
         }
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
 
         let server = executor.execute(
             &SyscallRequest::new(
@@ -16969,7 +16969,7 @@ mod tests {
 
         let root = TestDir::new();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
 
         let socket_fd = executor.execute(
             &SyscallRequest::new(
@@ -17031,7 +17031,7 @@ mod tests {
             write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &loopback),
             0
         );
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
 
         // Establish a live AF_INET loopback connection (depends on the connect
         // lift): socket -> bind(127.0.0.1:0) -> listen -> getsockname -> socket
@@ -23252,7 +23252,7 @@ mod tests {
                 std::fs::write(root.0.join(name), [b'x'; 128]).unwrap();
             }
             Self {
-                executor: ElfExecutor::new(test_state(&root.0), capture),
+                executor: ElfExecutor::<GuestMemory>::new(test_state(&root.0), capture),
                 memory: GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap(),
                 root,
             }
@@ -24449,7 +24449,7 @@ mod tests {
             .unwrap();
         memory.enable_user_access();
         let backing = memory.test_alias_backing_observer();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let observer = epoll_alias_watch(&executor, &memory);
         fault.arm();
         let error = executor
@@ -24594,7 +24594,7 @@ mod tests {
         let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
         (
             FdinfoFixture {
-                executor: ElfExecutor::new(state, capture),
+                executor: ElfExecutor::<GuestMemory>::new(state, capture),
                 memory: GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap(),
                 root,
             },
@@ -26806,7 +26806,7 @@ mod tests {
         // SIGPIPE names the writer.
         raise_guest_sigpipe(&state).unwrap();
         assert!(state.thread_signals.lock().pending.contains(libc::SIGPIPE));
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let pending = executor
             .take_pending_signal_for_delivery()
             .unwrap()
@@ -26884,7 +26884,7 @@ mod tests {
         // Every installer refuses a late standalone table.
         let mut plain = test_state(&root.0);
         assert!(plain.install_extension_table(table.clone()).is_err());
-        let mut executor_plain = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor_plain = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         assert!(
             executor_plain
                 .install_extension_table(table.clone())
@@ -27178,7 +27178,7 @@ mod tests {
     fn a_standalone_clock_is_logical_and_a_sleep_advances_it() {
         let root = TestDir::new();
         let (state, _) = standalone_status(&root);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let first = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
         assert_eq!(first, 2_000_000, "one call, charged user and system");
@@ -27275,7 +27275,7 @@ mod tests {
     fn a_standalone_cpu_clock_excludes_sleeps_and_other_processes() {
         let root = TestDir::new();
         let (state, _) = standalone_status(&root);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         for _ in 0..50 {
             checked_call(&mut executor, &memory, libc::SYS_getpid, [0; 6]);
@@ -27327,7 +27327,7 @@ mod tests {
         std::thread::spawn(move || {
             let root = TestDir::new();
             let (state, _) = standalone_status(&root);
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
             let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             write_timespec(&mut memory, 0x400, 5, 0);
             let result = checked_call(
@@ -27483,7 +27483,7 @@ mod tests {
     fn a_standalone_timed_wait_waits_its_logical_distance() {
         let root = TestDir::new();
         let (state, _) = standalone_status(&root);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         memory.write(0x300, &0_u32.to_ne_bytes()).unwrap();
         let now = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
@@ -27627,7 +27627,7 @@ mod tests {
         let program = root.0.join("setuid-prog");
         std::fs::copy("/bin/true", &program).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o4755)).unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
         let mut path = program.as_os_str().as_bytes().to_vec();
         path.push(0);
@@ -34012,7 +34012,7 @@ mod tests {
         const MASK: u64 = 0x100;
         const POLL_FDS: u64 = 0x180;
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let pid = executor.state.pid;
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let mut mask = KernelSigset::default();
@@ -34146,7 +34146,7 @@ mod tests {
         const RECORDS: u64 = 0x200;
 
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         for signal in [libc::SIGUSR1, libc::SIGUSR2] {
             test_block_signal(&mut leader.state, signal);
         }
@@ -34269,7 +34269,7 @@ mod tests {
     fn process_fork_with_inherited_signalfd_is_explicitly_unsupported() {
         const MASK: u64 = 0x100;
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let mut mask = KernelSigset::default();
         mask.insert(libc::SIGUSR1);
@@ -35232,7 +35232,7 @@ mod tests {
         const POLL_FD: u64 = 0x180;
         const TIMEOUT: u64 = 0x200;
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         for signal in [libc::SIGUSR1, libc::SIGUSR2] {
             test_block_signal(&mut leader.state, signal);
         }
@@ -35343,7 +35343,7 @@ mod tests {
         const MASK: u64 = 0x100;
         const EVENT: u64 = 0x180;
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         test_block_signal(&mut executor.state, libc::SIGUSR1);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let mut mask = KernelSigset::default();
@@ -36220,7 +36220,7 @@ mod tests {
         const SET: u64 = 0x140;
         const PENDING: u64 = 0x180;
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut worker = leader.thread_child(7).unwrap();
         let pid = leader.state.pid;
         let signal = libc::SIGUSR1;
@@ -36343,7 +36343,7 @@ mod tests {
     fn default_ignored_sigaction_with_live_sibling_invalidates_older_pending() {
         const ACTION: u64 = 0x100;
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut worker = leader.thread_child(7).unwrap();
         let signal = libc::SIGWINCH;
         test_block_signal(&mut worker.state, signal);
@@ -36427,7 +36427,7 @@ mod tests {
             state.thread_signals.lock().pending.contains(signal),
             "overflow must not discard the existing pending event",
         );
-        assert!(ElfExecutor::new(state, false).has_eligible_pending_signal());
+        assert!(ElfExecutor::<GuestMemory>::new(state, false).has_eligible_pending_signal());
     }
 
     #[test]
@@ -36595,7 +36595,7 @@ mod tests {
 
         // The frame saves the own mask, the handler runs under the temporary
         // mask plus its signal, and nothing remains saved.
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         assert_eq!(executor.frame_signal_mask(), own);
         let pending = executor
             .take_pending_signal_for_delivery()
@@ -36666,7 +36666,7 @@ mod tests {
         // A second install keeps the first saved mask, as Linux's saved_sigmask.
         install_temporary_mask_for_delivery(&state, temporary);
         assert_eq!(state.thread_signals.lock().saved_sigmask, Some(own));
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         assert_eq!(executor.signal_mask(), temporary);
         assert_eq!(executor.frame_signal_mask(), own);
         executor.restore_saved_signal_mask();
@@ -37890,7 +37890,7 @@ mod tests {
         let file = madvise_map(&mut memory, &mut state, libc::MAP_PRIVATE, 5, 1);
         memory.write(anonymous, b"anon-new").unwrap();
         let child = memory.snapshot_sharing_address_space().unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let mut madvise = |memory: &GuestMemory, length: u64, advice: libc::c_int| {
             let result = executor.execute(
                 &SyscallRequest::new(
@@ -38073,7 +38073,7 @@ mod tests {
             1,
         );
         memory.write(mapped, b"occupied").unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let mut madvise = |address: u64, length: u64, advice: libc::c_int| {
             let result = executor.execute(
                 &SyscallRequest::new(
@@ -38691,7 +38691,7 @@ mod tests {
             crate::elf::TaskLifecycleTable::with_root(3, 3, 3, true),
         ));
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
 
         assert!(executor.parent_pid().is_none());
         // The guest-visible value is unchanged: `getppid()` still returns 1.
@@ -38737,7 +38737,7 @@ mod tests {
             values.mmap_next = BOOT_RESERVED_END + PAGE_SIZE;
             values.mmap_limit = memory_size;
         });
-        let mut parent = ElfExecutor::new(state, false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
         let mut child = parent.thread_child(2).unwrap();
         let request = SyscallRequest::new(
             libc::SYS_mmap as u64,
@@ -38790,7 +38790,7 @@ mod tests {
             .files
             .insert(3, std::fs::File::open(old_path).unwrap());
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut parent = ElfExecutor::new(state, false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
         let mut child = parent.thread_child(2).unwrap();
 
         assert_eq!(
@@ -41609,7 +41609,7 @@ mod tests {
             .files
             .insert(3, std::fs::File::open("/dev/null").unwrap());
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
 
         assert_eq!(
             executor.execute(
@@ -41725,7 +41725,7 @@ mod tests {
             .insert(5, std::fs::File::open("/dev/urandom").unwrap());
 
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
 
         // TCGETS on the tty succeeds -> isatty() == true.
         assert_eq!(
@@ -42246,7 +42246,7 @@ mod tests {
         assert_eq!(observed.size, overflowing.size);
         assert_eq!(observed.flags, libc::SS_ONSTACK);
 
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<GuestMemory>::new(state, false);
         let action = KernelSigaction {
             flags: libc::SA_ONSTACK as u64,
             ..Default::default()
@@ -42264,7 +42264,7 @@ mod tests {
     #[test]
     fn sa_onstack_placement_obeys_boundaries_and_autodisarm() {
         let root = TestDir::new();
-        let executor = ElfExecutor::new(test_state(&root.0), false);
+        let executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let stack = GuestStack {
             sp: 0x8000,
             flags: 0,
@@ -42371,7 +42371,7 @@ mod tests {
     #[test]
     fn signal_frames_keep_the_last_traps_fields() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         assert_eq!(executor.signal_trap_fields(), SignalTrapFields::default());
         // A page fault sets all three fields.
         executor.record_user_trap(14, 6, Some(0x10));
@@ -42434,7 +42434,7 @@ mod tests {
                 ),
                 0
             );
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
             let pending = executor
                 .take_pending_signal_for_delivery()
                 .unwrap()
@@ -42551,7 +42551,7 @@ mod tests {
         let saved = test_state(&root.0);
         saved.thread_signals.lock().altstack = Some(disabled_autodisarm);
         assert_eq!(
-            ElfExecutor::new(saved, false).signal_altstack(),
+            ElfExecutor::<GuestMemory>::new(saved, false).signal_altstack(),
             disabled_autodisarm
         );
 
@@ -42698,7 +42698,7 @@ mod tests {
     #[test]
     fn rt_sigreturn_ignores_invalid_altstack_restore_but_restores_the_mask() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let original_stack = GuestStack {
             sp: 0x4000,
             flags: 0,
@@ -42788,7 +42788,7 @@ mod tests {
         // Linux's do_sigaltstack takes SS_ONSTACK as an input mode, as 0, and
         // stores the flags as given; restore_altstack goes through it too.
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let original_stack = GuestStack {
             sp: 0x4000,
             flags: 0,
@@ -42876,7 +42876,7 @@ mod tests {
             state.executable_file = Some(Arc::new(
                 std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
             ));
-            let mut leader = ElfExecutor::new(state, false);
+            let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
             let mut worker = leader.thread_child(7).unwrap();
             assert_ne!(worker.state.pid, worker.state.tid);
             let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
@@ -43032,7 +43032,7 @@ mod tests {
             .write(ARGV_ADDRESS + 8, &0_u64.to_le_bytes())
             .unwrap();
         memory.write(ENVP_ADDRESS, &0_u64.to_le_bytes()).unwrap();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut worker = leader.thread_child(7).unwrap();
         assert_ne!(worker.state.pid, worker.state.tid);
         let identity = (worker.state.pid, worker.state.tid);
@@ -43103,7 +43103,7 @@ mod tests {
 
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let flags = libc::SIGCHLD as u64
             | libc::CLONE_PARENT_SETTID as u64
             | libc::CLONE_CHILD_SETTID as u64
@@ -43135,7 +43135,7 @@ mod tests {
             _ => panic!("clone did not produce a fork action"),
         }
 
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let bad_pointer = memory.guest_end() - 1;
         let request = SyscallRequest::new(
             libc::SYS_clone as u64,
@@ -43161,7 +43161,7 @@ mod tests {
             _ => panic!("clone with an invalid TID pointer did not create a child"),
         }
 
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let shared_flags = flags | libc::CLONE_VM as u64 | libc::CLONE_VFORK as u64;
         let request = SyscallRequest::new(
             libc::SYS_clone as u64,
@@ -43192,7 +43192,7 @@ mod tests {
 
         let root = TestDir::new();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let refusal = |errno, diagnostic| {
             Some(reverie::UnsupportedRefusal::new(
                 reverie::UnsupportedOperation::Clone,
@@ -43312,7 +43312,7 @@ mod tests {
         let mut clone3 = [0_u8; 96];
         clone3[95] = 1;
         memory.write(CLONE3_ARGS, &clone3).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let request = SyscallRequest::new(
             libc::SYS_clone3 as u64,
             [CLONE3_ARGS, clone3.len() as u64, 0, 0, 0, 0],
@@ -43343,7 +43343,7 @@ mod tests {
         clone3[0..8].copy_from_slice(&(libc::CLONE_CHILD_CLEARTID as u64).to_le_bytes());
         clone3[32..40].copy_from_slice(&(libc::SIGCHLD as u64).to_le_bytes());
         memory.write(CLONE3_ARGS, &clone3).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let request = SyscallRequest::new(
             libc::SYS_clone3 as u64,
             [CLONE3_ARGS, clone3.len() as u64, 0, 0, 0, 0],
@@ -43404,7 +43404,7 @@ mod tests {
         clone3[48..56].copy_from_slice(&CHILD_STACK_SIZE.to_le_bytes());
         memory.write(CLONE3_ARGS, &clone3).unwrap();
 
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut ignored = [0; KERNEL_SIGACTION_SIZE];
         ignored[..std::mem::size_of::<usize>()].copy_from_slice(&libc::SIG_IGN.to_ne_bytes());
         let mut caught = [0; KERNEL_SIGACTION_SIZE];
@@ -43462,7 +43462,7 @@ mod tests {
 
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let request =
             SyscallRequest::new(libc::SYS_set_tid_address as u64, [CLEAR_TID, 0, 0, 0, 0, 0]);
         assert_eq!(executor.execute_process_action(&request, &memory), Some(1));
@@ -43489,7 +43489,7 @@ mod tests {
             ("thread", false, libc::SIGUSR1),
             ("process", true, libc::SIGUSR2),
         ] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let pid = executor.state.pid;
             let tid = executor.state.tid;
             test_block_signal(&mut executor.state, signal);
@@ -43903,7 +43903,7 @@ mod tests {
         use reverie::syscalls::Errno;
 
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut child = executor.fork_child(7, false, false).unwrap();
         let pid = executor.state.pid as u64;
         let tid = executor.state.tid as u64;
@@ -43967,7 +43967,7 @@ mod tests {
         let root = TestDir::new();
         for low in [0x40, 0x40 | libc::WNOHANG] {
             for high in [0, 0xdead_beef_u64 << 32] {
-                let mut executor = ElfExecutor::new(test_state(&root.0), false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
                 let (start_sender, start_receiver) = std::sync::mpsc::channel();
                 let (release_sender, release_receiver) = std::sync::mpsc::channel();
                 let completion = executor.mock_child_completion(7);
@@ -44013,7 +44013,7 @@ mod tests {
     #[test]
     fn wait4_wuntraced_wnohang_preserves_running_child_outputs() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let (start_sender, start_receiver) = std::sync::mpsc::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::channel();
         let completion = executor.mock_child_completion(7);
@@ -44253,7 +44253,7 @@ mod tests {
 
         let root = TestDir::new();
         let state = test_state(&root.0);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
 
         // The wait path starts the child, which remains live until the test
         // explicitly permits its terminal transition.
@@ -44331,7 +44331,7 @@ mod tests {
 
         let root = TestDir::new();
         let state = test_state(&root.0);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let (start_sender, start_receiver) = std::sync::mpsc::channel();
         let (callback_started_sender, callback_started_receiver) = std::sync::mpsc::channel();
         let (callback_release_sender, callback_release_receiver) = std::sync::mpsc::channel();
@@ -44386,7 +44386,7 @@ mod tests {
             (false, libc::WNOHANG | libc::WUNTRACED),
             (true, libc::WNOHANG),
         ] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let (start_sender, start_receiver) = std::sync::mpsc::channel();
             let (armed_sender, armed_receiver) = std::sync::mpsc::channel();
             let (publish_sender, publish_receiver) = std::sync::mpsc::channel();
@@ -44523,7 +44523,7 @@ mod tests {
         let root = TestDir::new();
 
         for use_waitid in [false, true] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let release_low_child = register_any_wait_race(&mut executor);
             let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             let result = if use_waitid {
@@ -44567,7 +44567,7 @@ mod tests {
         const OUTPUT: u64 = 0x100;
         let root = TestDir::new();
 
-        let mut wait4_executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut wait4_executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         register_published_child(
             &mut wait4_executor,
             2,
@@ -44594,7 +44594,7 @@ mod tests {
         assert_eq!(libc::c_int::from_le_bytes(status), 3 << 8);
         wait4_executor.join_all_child_processes().unwrap();
 
-        let mut waitid_executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut waitid_executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         register_published_child(
             &mut waitid_executor,
             2,
@@ -44631,7 +44631,7 @@ mod tests {
         }
         waitid_executor.join_all_child_processes().unwrap();
 
-        let mut wait4_auto_only = ElfExecutor::new(test_state(&root.0), false);
+        let mut wait4_auto_only = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         register_published_child(
             &mut wait4_auto_only,
             2,
@@ -44649,7 +44649,7 @@ mod tests {
         );
         wait4_auto_only.join_all_child_processes().unwrap();
 
-        let mut waitid_auto_only = ElfExecutor::new(test_state(&root.0), false);
+        let mut waitid_auto_only = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         register_published_child(
             &mut waitid_auto_only,
             2,
@@ -44684,7 +44684,7 @@ mod tests {
         const THREAD_HEAD: u64 = 0x700;
 
         let root = TestDir::new();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         let mut thread = parent.thread_child(3).unwrap();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -44779,7 +44779,7 @@ mod tests {
         const CHILD_HEAD: u64 = 0x900;
 
         let root = TestDir::new();
-        let parent = ElfExecutor::new(test_state(&root.0), false);
+        let parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
@@ -44867,7 +44867,7 @@ mod tests {
         const INVALID: u64 = PAGE_SIZE + 8;
 
         let root = TestDir::new();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         memory
@@ -44956,7 +44956,7 @@ mod tests {
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         memory.write(0x100, b"a").unwrap();
         memory.write(0x101, b"b").unwrap();
-        let mut parent = ElfExecutor::new(state, true);
+        let mut parent = ElfExecutor::<GuestMemory>::new(state, true);
         let mut child = parent.fork_child(2, false, false).unwrap();
 
         assert_eq!(parent.parent_pid(), None);
@@ -44984,7 +44984,7 @@ mod tests {
     fn forked_process_waits_for_parent_registration_gate() {
         let root = TestDir::new();
         let state = test_state(&root.0);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let (start_sender, start_receiver) = std::sync::mpsc::channel();
         let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
         let (started_sender, started_receiver) = std::sync::mpsc::channel();
@@ -45009,7 +45009,7 @@ mod tests {
     #[test]
     fn a_duplicate_child_transfer_still_joins_both_handles() {
         let directory = TestDir::new();
-        let mut owner = ElfExecutor::new(test_state(&directory.0), false);
+        let mut owner = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let mut worker = owner.thread_child(2).unwrap();
         let lifetime = Arc::new(());
         // No two live processes share a pid. If a worker ever handed its
@@ -45052,7 +45052,7 @@ mod tests {
     #[test]
     fn exiting_workers_transfer_every_child_handle_in_virtual_order() {
         let directory = TestDir::new();
-        let mut owner = ElfExecutor::new(test_state(&directory.0), false);
+        let mut owner = ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false);
         let mut worker2 = owner.thread_child(2).unwrap();
         let mut worker3 = owner.thread_child(3).unwrap();
         let fork = owner.fork_child(4, false, false).unwrap();
@@ -45138,7 +45138,7 @@ mod tests {
         require_send_sync::<ElfExecutor>();
 
         let root = TestDir::new();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         assert!(parent.take_unstarted_tool_cleanup().is_empty());
         let child_tid = parent.state.pid + 1;
         let child_pid = child_tid + 1;
@@ -45215,7 +45215,7 @@ mod tests {
     #[test]
     fn child_process_cleanup_joins_every_handle_and_preserves_each_error() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let lifetime = Arc::new(());
         for pid in 2..=7 {
             let (start_sender, start_receiver) = std::sync::mpsc::channel();
@@ -45347,7 +45347,7 @@ mod tests {
     #[test]
     fn failed_child_cleanup_cancels_all_gates_before_joining() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let (later_done, wait_later) = std::sync::mpsc::channel();
         let mut wait_later = Some(wait_later);
         let mut later_done = Some(later_done);
@@ -45483,7 +45483,7 @@ mod tests {
     #[test]
     fn discarding_named_fork_joins_only_that_unstarted_child() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_in_child = cancelled.clone();
@@ -45547,7 +45547,7 @@ mod tests {
     #[test]
     fn discarding_unstarted_fork_propagates_the_child_result() {
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let (start_sender, start_receiver) = std::sync::mpsc::channel();
         let completion = Arc::new(ChildCompletionSlot::default());
         let handle = ChildThread::spawn(move || {
@@ -45617,7 +45617,7 @@ mod tests {
         const ACTION: u64 = 0x100;
         const INVALID_OLD_ACTION: u64 = PAGE_SIZE;
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         memory.write(ACTION, &custom_action(1)).unwrap();
 
@@ -45650,7 +45650,7 @@ mod tests {
         const ACTION: u64 = 0x100;
         const INVALID_ACTION: u64 = PAGE_SIZE;
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut sibling = leader.thread_child(2).unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         memory.write(ACTION, &custom_action(1)).unwrap();
@@ -45705,7 +45705,7 @@ mod tests {
     fn child_completion_keeps_the_exit_time_auto_reap_decision() {
         const ACTION: u64 = 0x100;
         let root = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
         let exited_before_ignore = executor.child_completion(ExitStatus::Exited(3));
@@ -45810,7 +45810,7 @@ mod tests {
     #[test]
     fn process_exit_status_follows_shared_thread_membership_not_fork_or_drop() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut worker = leader.thread_child(2).unwrap();
         let mut fork = leader.fork_child(3, false, false).unwrap();
         assert!(Arc::ptr_eq(
@@ -45848,7 +45848,7 @@ mod tests {
     #[test]
     fn process_exit_status_is_bound_to_process_and_task_generations() {
         let root = TestDir::new();
-        let leader = ElfExecutor::new(test_state(&root.0), false);
+        let leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut old = leader.fork_child(3, false, false).unwrap();
         commit_test_exit(&mut old, 61, false);
         let mut new = leader.fork_child(3, false, false).unwrap();
@@ -45883,7 +45883,7 @@ mod tests {
     #[test]
     fn process_exit_status_exec_reset_rejects_old_worker_retirement() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut old_worker = leader.thread_child(2).unwrap();
         commit_test_exit(&mut old_worker, 61, false);
         leader.replace_after_exec(test_state(&root.0)).unwrap();
@@ -45906,7 +45906,7 @@ mod tests {
     #[test]
     fn process_exit_status_preserves_group_selection_and_terminal_failure() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut first = leader.thread_child(2).unwrap();
         let mut last = leader.thread_child(3).unwrap();
         commit_test_exit(&mut first, 61, true);
@@ -45917,7 +45917,7 @@ mod tests {
         commit_test_exit(&mut leader, 37, false);
         assert_eq!(leader.process_exit_status(), Some(ExitStatus::Exited(61)));
 
-        let mut failed_leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut failed_leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut failed_worker = failed_leader.thread_child(2).unwrap();
         commit_test_exit(&mut failed_leader, 37, false);
         failed_worker.retire_failed_thread();
@@ -45954,7 +45954,7 @@ mod tests {
     #[test]
     fn self_directed_fatal_signal_terminates_with_conventional_status() {
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
 
         // abort() raises SIGABRT via tgkill(pid, tid, SIGABRT).
@@ -45976,7 +45976,7 @@ mod tests {
     fn nondumpable_fatal_signal_omits_core_status_in_both_wait_apis() {
         const OUTPUT: u64 = 0x100;
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
         assert_eq!(
             prctl(
@@ -46000,7 +46000,7 @@ mod tests {
         // Keep the status obtained from that real fatal transition as the ABI
         // oracle rather than resurrecting the terminated task's family state.
         assert!(executor.signal_task_identity().is_none());
-        let mut wait_parent = ElfExecutor::new(test_state(&dir.0), false);
+        let mut wait_parent = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         wait_parent.state.children.insert(7, status);
         assert_eq!(
@@ -46038,7 +46038,7 @@ mod tests {
     #[test]
     fn sibling_signal_termination_uses_process_wide_dumpability() {
         let dir = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&dir.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let mut sibling = leader.thread_child(2).unwrap();
         assert!(sibling.state.dumpable);
         assert_eq!(
@@ -46088,7 +46088,7 @@ mod tests {
     #[test]
     fn kill_and_tkill_exact_self_fatal_signals_terminate() {
         let dir = TestDir::new();
-        let mut deferred = ElfExecutor::new(test_state(&dir.0), false);
+        let mut deferred = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = deferred.state.pid;
         assert_eq!(
             result_of(kill_signal(
@@ -46166,7 +46166,7 @@ mod tests {
         };
 
         // A group containing only one process has an unambiguous target.
-        let mut single = ElfExecutor::new(state_for_pid_2(), false);
+        let mut single = ElfExecutor::<GuestMemory>::new(state_for_pid_2(), false);
         assert_eq!(single.state.pgid, 2);
         for target in [0_i32, -2] {
             test_block_signal(&mut single.state, libc::SIGUSR1);
@@ -46193,7 +46193,7 @@ mod tests {
 
         // fork inherits its parent's process group. Group delivery with two
         // processes is refused before either pending domain is touched.
-        let parent = ElfExecutor::new(state_for_pid_2(), false);
+        let parent = ElfExecutor::<GuestMemory>::new(state_for_pid_2(), false);
         let mut child = parent.fork_child(7, false, false).unwrap();
         assert_eq!(child.state.pgid, parent.state.pgid);
         assert_eq!(
@@ -46250,7 +46250,7 @@ mod tests {
 
         // kill(-1) excludes both the calling process and PID 1. A child of the
         // synthetic init therefore has no target until another child exists.
-        let init = ElfExecutor::new(test_state(&dir.0), false);
+        let init = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let mut caller = init.fork_child(8, false, false).unwrap();
         assert_eq!(
             result_of(kill_signal(
@@ -46471,7 +46471,7 @@ mod tests {
     #[test]
     fn signal_to_live_other_process_is_explicitly_unsupported() {
         let dir = TestDir::new();
-        let mut parent = ElfExecutor::new(test_state(&dir.0), false);
+        let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let child = parent.fork_child(7, false, false).unwrap();
         assert_eq!(
             result_of(kill_signal(
@@ -46507,7 +46507,7 @@ mod tests {
     fn process_directed_signal_with_live_sibling_is_schedule_independent_refusal() {
         let dir = TestDir::new();
         for _ in 0..16 {
-            let leader = ElfExecutor::new(test_state(&dir.0), false);
+            let leader = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
             let worker = leader.thread_child(7).unwrap();
             let pid = leader.state.pid;
             let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -46569,7 +46569,7 @@ mod tests {
             let mut state = test_state(&dir.0);
             state.ids_per_task = ids_per_task;
             let root = state.pid;
-            let executor = ElfExecutor::new(state, false);
+            let executor = ElfExecutor::<GuestMemory>::new(state, false);
             for offset in offsets {
                 assert_eq!(
                     executor.allocate_task_id(),
@@ -46588,7 +46588,7 @@ mod tests {
         let dir = TestDir::new();
         let mut state = test_state(&dir.0);
         state.ids_per_task = reverie::task_ids::HERMIT_PTRACE_IDS_PER_TASK;
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<GuestMemory>::new(state, false);
         executor.next_pid.store(i32::MAX - 3, Ordering::SeqCst);
         assert_eq!(executor.allocate_task_id(), Some(i32::MAX - 3));
         assert_eq!(executor.allocate_task_id(), Some(i32::MAX - 1));
@@ -46600,7 +46600,7 @@ mod tests {
     #[test]
     fn task_id_allocation_fails_closed_instead_of_wrapping() {
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         executor.next_pid.store(i32::MAX - 1, Ordering::SeqCst);
         assert_eq!(executor.allocate_task_id(), Some(i32::MAX - 1));
         for _ in 0..2 {
@@ -46626,7 +46626,7 @@ mod tests {
     #[test]
     fn process_pending_signal_prevents_a_new_host_timed_thread_consumer() {
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
         test_block_signal(&mut executor.state, libc::SIGUSR1);
         assert_eq!(
@@ -46698,7 +46698,7 @@ mod tests {
     /// such thread exists rather than ENOSYS because it exists and is not
     /// deliverable. Holding it alive keeps the two outcomes distinguishable.
     fn worker_state(dir: &TestDir, worker_tid: i32) -> (ElfExecutor, ElfExecutor, i32) {
-        let leader = ElfExecutor::new(test_state(&dir.0), false);
+        let leader = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let leader_tid = leader.state.tid;
         let worker = leader.thread_child(worker_tid).expect("thread_child");
         (worker, leader, leader_tid)
@@ -46735,7 +46735,7 @@ mod tests {
     #[test]
     fn selected_process_event_stays_with_selected_thread() {
         let dir = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&dir.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = leader.state.pid;
         let mut worker = leader.thread_child(7).unwrap();
         let event = event_for_process(libc::SIGUSR1, pid).unwrap();
@@ -46791,7 +46791,7 @@ mod tests {
             (libc::SIGUSR1, libc::SI_QUEUE),
             (libc::SIGUSR1, libc::SI_MESGQ),
         ] {
-            let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
             let pid = executor.state.pid;
             let info = signal_info_user(signal, pid, 0, code);
             let target = if code == libc::SI_TKILL {
@@ -46820,7 +46820,7 @@ mod tests {
             (libc::SIGUSR1, libc::SI_KERNEL),
             (libc::SIGSEGV, 1), // SEGV_MAPERR is a positive synchronous code.
         ] {
-            let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
             let pid = executor.state.pid;
             let event = reverie::SignalEvent::new(
                 signal,
@@ -46860,7 +46860,7 @@ mod tests {
                 },
             ),
         ] {
-            let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
             let info = signal_info_user(libc::SIGUSR1, 1, 0, code);
             let event = reverie::SignalEvent::new(libc::SIGUSR1, info, target).unwrap();
             assert_eq!(
@@ -46870,7 +46870,7 @@ mod tests {
             );
         }
 
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
         let info = signal_info_user(libc::SIGRTMIN(), pid, 0, libc::SI_TIMER);
         let realtime = reverie::SignalEvent::new(
@@ -46890,7 +46890,7 @@ mod tests {
     #[test]
     fn structured_replacement_uses_replacement_disposition_and_mask() {
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
         let tid = executor.state.tid;
         let mut first_mask = KernelSigset::default();
@@ -46957,7 +46957,7 @@ mod tests {
     #[test]
     fn blocked_tool_replacement_requeues_without_consuming_another_event() {
         let dir = TestDir::new();
-        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&dir.0), false);
         let pid = executor.state.pid;
         let tid = executor.state.tid;
         executor
@@ -47255,7 +47255,7 @@ mod tests {
     #[test]
     fn sibling_signal_uses_one_private_queue_and_preserves_first_siginfo() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut receiver = leader.thread_child(7).unwrap();
         let signal = libc::SIGUSR1;
         test_block_signal(&mut receiver.state, signal);
@@ -47307,7 +47307,7 @@ mod tests {
     #[test]
     fn sibling_signal_identity_errors_and_probes_have_no_pending_effect() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let receiver = leader.thread_child(7).unwrap();
         let foreign = leader.fork_child(9, false, false).unwrap();
         for (tgid, tid, signal, expected) in [
@@ -47369,7 +47369,7 @@ mod tests {
     #[test]
     fn sibling_signal_retirement_and_tid_reuse_preserve_exact_registration() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut retired = leader.thread_child(7).unwrap();
         let retired_generation = retired.task_generation;
         let retired_weak = retired.state.thread_signals.downgrade();
@@ -47437,7 +47437,7 @@ mod tests {
         let root = TestDir::new();
         for observed in [false, true] {
             for blocked in [false, true] {
-                let mut leader = ElfExecutor::new(test_state(&root.0), false);
+                let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
                 let mut receiver = leader
                     .thread_child_with_signal_observation(7, observed)
                     .unwrap();
@@ -47495,7 +47495,7 @@ mod tests {
     #[test]
     fn sibling_signal_generation_changes_keep_only_post_ignore_event() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut receiver = leader.thread_child(7).unwrap();
         test_block_signal(&mut receiver.state, libc::SIGUSR1);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -47578,7 +47578,7 @@ mod tests {
     #[test]
     fn accepted_sibling_signal_survives_exec_and_endpoint_replacement() {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let mut sender = leader.thread_child(7).unwrap();
         test_block_signal(&mut leader.state, libc::SIGUSR1);
         test_install_signal_action(&leader.state, libc::SIGUSR1, custom_action(0x4000));
@@ -47990,7 +47990,7 @@ mod tests {
             ),
         ] {
             let label = String::from_utf8_lossy(&filename).into_owned();
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
             let mut with_nul = filename.clone();
             with_nul.push(0);
@@ -48507,7 +48507,7 @@ mod tests {
             *b"new-program\0\0\0\0\0"
         );
 
-        let mut leader = ElfExecutor::new(state, false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
         let mut sibling = leader.thread_child(3).unwrap();
         assert_eq!(sibling.state.thread_name, leader.state.thread_name);
         assert_eq!(proc_comm(&sibling.state), b"123456789abcdef");
@@ -48685,7 +48685,7 @@ mod tests {
             1,
         );
 
-        let mut leader = ElfExecutor::new(state, false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(state, false);
         let mut sibling = leader.thread_child(3).unwrap();
         assert_eq!(
             syscall_result(&mut memory, &mut sibling.state, libc::SYS_prctl, set(1),),
@@ -49141,7 +49141,7 @@ mod child_panic_owner_tests {
         // a guest or inject a Tool callback into the fork execution loop.
         for route in ["discard", "blocking", "pending", "completed", "transferred"] {
             let mut leader =
-                ElfExecutor::new(native_loaded_state(std::path::Path::new("/")), false);
+                ElfExecutor::<GuestMemory>::new(native_loaded_state(std::path::Path::new("/")), false);
             let mut worker = leader.thread_child(7).unwrap();
             let global = Arc::new(());
             let run = crate::failure::RunFailure::new(&global);

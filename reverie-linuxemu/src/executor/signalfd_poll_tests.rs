@@ -81,7 +81,7 @@ fn sigfd_tkill(executor: &mut ElfExecutor, tid: i32, signal: i32) {
 
 /// A leader whose threads block [`SIGFD_SIGNALS`], and its worker thread 7.
 fn sigfd_leader_and_worker(root: &TestDir) -> (ElfExecutor, ElfExecutor) {
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     for signal in SIGFD_SIGNALS {
         test_block_signal(&mut leader.state, signal);
     }

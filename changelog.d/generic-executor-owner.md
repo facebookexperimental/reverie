@@ -1,0 +1,1 @@
+- LinuxEmu's executor takes its address-space owner as a type parameter, defaulting to KVM's memory. Dispatch and lifecycle operations remain KVM-concrete for now.

@@ -32,7 +32,7 @@ fn pipe_fionread_complete_memory_and_request_width() {
     );
     state.files.insert(9, reader);
     state.files.insert(10, writer);
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let memory = GuestMemory::new(0, 16384).unwrap();
     let sentinel = vec![0xa5; 16384];
     for (fd, command) in [
@@ -168,7 +168,7 @@ fn pipe_fionread_capture_objects_and_unavailable_identity_are_refused() {
     let mut count = -1;
     assert_eq!(unsafe { libc::ioctl(1, libc::FIONREAD, &mut count) }, 0);
     assert_eq!(count, 11, "native backing has unrelated supervisor bytes");
-    let mut executor = ElfExecutor::new(state, true);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, true);
     let memory = GuestMemory::new(0, 16384).unwrap();
     let sentinel = vec![0xa5; 16384];
     if mode == "missing" {

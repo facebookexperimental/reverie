@@ -5641,7 +5641,7 @@ mod unstarted_cleanup_panic_tests {
     }
 
     fn executor() -> ElfExecutor {
-        ElfExecutor::new(
+        ElfExecutor::<GuestMemory>::new(
             crate::executor::native_loaded_state(std::path::Path::new("/")),
             false,
         )
@@ -9955,7 +9955,7 @@ mod tests {
             let run = |use_fast: bool| {
                 let mut backend =
                     KvmBackend::new(16 * 1024 * 1024).expect("actual KVM is mandatory");
-                let mut executor = crate::executor::ElfExecutor::new(
+                let mut executor = crate::executor::ElfExecutor::<GuestMemory>::new(
                     crate::executor::native_loaded_state(std::path::Path::new(".")),
                     false,
                 );
@@ -10475,7 +10475,7 @@ mod tests {
             }
         }
 
-        let mut executor = ElfExecutor::new(
+        let mut executor = ElfExecutor::<GuestMemory>::new(
             crate::executor::native_loaded_state(std::path::Path::new("/")),
             false,
         );

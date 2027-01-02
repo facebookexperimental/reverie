@@ -77,7 +77,7 @@ fn process_alarm_signal_complete_state_for_each_mask_and_disposition() {
     let root = TestDir::new();
     for (handler, disposition) in [(0, DefaultFatal), (1, Ignored), (0x4321, Caught)] {
         for blocked in [false, true] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             executor.observe_ignored_signals_with_tool();
             let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             let fd = process_alarm_signalfd(&mut executor, &mut memory);
@@ -143,7 +143,7 @@ fn process_alarm_signal_rejects_all_noncanonical_bytes_without_state_changes() {
     use reverie::ProcessAlarmSignalOutcome::RejectedBeforeCommit;
     use reverie::syscalls::Errno;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     process_alarm_signalfd(&mut executor, &mut memory);
     test_block_signal(&mut executor.state, libc::SIGALRM);
@@ -226,7 +226,7 @@ fn process_alarm_signal_rejects_all_noncanonical_bytes_without_state_changes() {
 #[test]
 fn process_alarm_signal_coalesces_with_first_shared_info_without_changing_private_defers() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let alarm = process_alarm_event(executor.state.pid);
     executor.defer_signal_delivery(alarm).unwrap();
     let mut info = event_for_process(libc::SIGALRM, executor.state.pid)
@@ -298,7 +298,7 @@ fn process_alarm_signal_blocked_ignored_generation_differs_from_later_sigign() {
     use reverie::ProcessAlarmSignalOutcome::Accepted;
     use reverie::ProcessAlarmSignalReceipt;
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     test_block_signal(&mut executor.state, libc::SIGALRM);
     let fd = process_alarm_signalfd(&mut executor, &mut memory);
@@ -363,7 +363,7 @@ fn process_alarm_signal_receiver_lifetime_and_process_actions_refuse_before_muta
     use reverie::syscalls::Errno;
     let root = TestDir::new();
     for case in 0..7 {
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let event = process_alarm_event(executor.state.pid);
         let mut sibling = None;
         let (kind, errno) = match case {
@@ -456,7 +456,7 @@ fn process_alarm_signal_readiness_failure_distinguishes_pre_and_post_publication
     let root = TestDir::new();
     for precommit in [false, true] {
         for coalesced in [false, true] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             let fd = process_alarm_signalfd(&mut executor, &mut memory);
             let event = process_alarm_event(executor.state.pid);
@@ -511,7 +511,7 @@ fn process_alarm_signal_readiness_failure_distinguishes_pre_and_post_publication
 fn process_alarm_signal_tool_reblocking_keeps_actual_pending_domain_and_first_info() {
     let root = TestDir::new();
     for domain in [PendingSignalDomain::Thread, PendingSignalDomain::Process] {
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let event = process_alarm_event(executor.state.pid);
         if domain == PendingSignalDomain::Thread {
             executor.defer_signal_delivery(event).unwrap();
@@ -563,7 +563,7 @@ fn process_alarm_signal_tool_sigchld_replacement_preserves_thread_fault_and_proc
     let root = TestDir::new();
     for origin in ["thread", "fault", "process"] {
         for blocked in [false, true] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             let alarm = process_alarm_event(executor.state.pid);
             let selected = match origin {
                 // What the backend's user trap pends for this fault: the
@@ -664,7 +664,7 @@ fn process_alarm_signal_tool_sigchld_replacement_preserves_thread_fault_and_proc
 #[test]
 fn process_alarm_signal_fork_and_exec_keep_process_pending_lifetime() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     test_block_signal(&mut executor.state, libc::SIGALRM);
     test_install_signal_action(
         &executor.state,

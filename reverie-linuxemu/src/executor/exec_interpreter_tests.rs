@@ -70,7 +70,7 @@ struct ExecInterpreterOutcome {
 fn exec_interpreter_exec(state: LoadedStaticElf, program: &str) -> ExecInterpreterOutcome {
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, program.as_bytes());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let result = executor.execute_process_action(&request, &memory);
     ExecInterpreterOutcome {
         result,
@@ -216,7 +216,7 @@ fn an_interpreter_below_a_held_directory_descriptor_is_the_guests_file() {
         -1,
         "the supervisor holds {high}"
     );
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     for directory in [low, i64::from(high)] {
         let program = root.0.join(format!("program-{directory}"));
@@ -289,7 +289,7 @@ fn an_interpreter_named_by_a_held_descriptor_link_is_eloop() {
     let root = TestDir::new();
     let interpreter = root.0.join("interpreter");
     exec_interpreter_write(&interpreter);
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let low = guest_open(
         &mut memory,
@@ -832,7 +832,7 @@ fn an_exec_of_a_malformed_image_is_enoexec_with_the_caller_untouched() {
         let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
         let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
         memory.write(SENTINEL_ADDRESS, &SENTINEL).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let identity = (executor.state.pid, executor.state.tid);
         let retained = executor.state.executable_image.clone();
 

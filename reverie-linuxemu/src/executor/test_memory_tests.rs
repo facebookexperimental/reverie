@@ -2090,3 +2090,16 @@ fn the_loader_runs_on_the_test_memory() {
         assert!(!s.access[&gap].readable && !s.access[&gap].writable);
     }
 }
+
+#[test]
+fn an_executor_can_own_the_second_memory() {
+    let directory = std::env::temp_dir();
+    let memory = TestMemory::new();
+    let mut executor =
+        ElfExecutor::<TestMemory>::new(test_state(&directory), false);
+    executor.address_space = Some(memory.clone());
+    assert!(executor.address_space.is_some());
+    drop(executor);
+    // Drop released the executor's handle, not the test's own memory.
+    assert_eq!(memory.backing_base(), 128 * 1024 * 1024);
+}

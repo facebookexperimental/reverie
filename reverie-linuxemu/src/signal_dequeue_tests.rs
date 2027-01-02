@@ -10,7 +10,7 @@ fn signal_dequeue_all_consumers_preserve_domain_and_post_copyout_effects() {
         SignalConsumer::SignalTimedWait,
     ] {
         for domain in [PendingDomain::Thread, PendingDomain::Process] {
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             executor.enable_signal_dequeues();
             executor.observe_ignored_signals_with_tool();
             let identity = executor.signal_task_identity().unwrap();
@@ -92,7 +92,7 @@ fn signal_dequeue_all_consumers_preserve_domain_and_post_copyout_effects() {
 #[test]
 fn signal_dequeue_readiness_error_retains_complete_removal() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let fd = process_alarm_signalfd(&mut executor, &mut memory);
@@ -134,7 +134,7 @@ fn signal_dequeue_readiness_error_retains_complete_removal() {
 #[test]
 fn signal_dequeue_sequence_exhaustion_refuses_before_removal() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let event = process_alarm_event(executor.state.pid);
     assert!(matches!(
@@ -159,7 +159,7 @@ fn signal_dequeue_sequence_exhaustion_refuses_before_removal() {
 #[test]
 fn signal_dequeue_fork_resets_and_exec_retains_process_sequence() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let event = process_alarm_event(executor.state.pid);
     assert!(matches!(
@@ -193,7 +193,7 @@ fn signal_dequeue_reused_task_refuses_before_all_three_removals() {
         SignalConsumer::SignalFd,
         SignalConsumer::SignalTimedWait,
     ] {
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         executor.enable_signal_dequeues();
         let original = executor.signal_task_identity().unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -254,7 +254,7 @@ fn signal_dequeue_reused_task_refuses_before_all_three_removals() {
 #[test]
 fn signal_dequeue_first_private_nonalarm_is_bound_before_any_parked_call() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let identity = executor.signal_task_identity().unwrap();
     let event = event_for_thread(libc::SIGUSR1, executor.state.pid, executor.state.tid).unwrap();
@@ -307,7 +307,7 @@ fn parked_handles_reject_equal_ordinals_across_fork_and_stale_callbacks() {
             .unwrap()
     }
     let root = TestDir::new();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut child = parent.fork_child(3, false, false).unwrap();
     let parent_token = prepare(&mut parent);
     let child_token = prepare(&mut child);
@@ -370,7 +370,7 @@ fn parked_handles_reject_equal_ordinals_across_fork_and_stale_callbacks() {
 #[test]
 fn parked_observation_lease_replay_preserves_pending_sequence_ack_and_ledger() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let site = executor.begin_signal_callback().unwrap();
     let lease = reverie::ParkedObservationLease { nonce: 7 };
@@ -416,7 +416,7 @@ fn parked_observation_lease_replay_preserves_pending_sequence_ack_and_ledger() {
 #[test]
 fn signal_dequeue_sibling_cannot_flush_or_ack_another_owner() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     leader.enable_signal_dequeues();
     let sibling = leader.thread_child(7).unwrap();
     sibling.enable_signal_dequeues();
@@ -458,7 +458,7 @@ fn signal_dequeue_owner_waits_for_contiguous_ack_and_keeps_sibling_failure_effec
     }
     for fail in [false, true] {
         let root = TestDir::new();
-        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         leader.enable_signal_dequeues();
         let mut sibling = leader.thread_child(7).unwrap();
         sibling.enable_signal_dequeues();
@@ -528,7 +528,7 @@ fn signal_dequeue_owner_waits_for_contiguous_ack_and_keeps_sibling_failure_effec
 #[test]
 fn parked_ledger_creation_rejects_each_foreign_site_before_allocation() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let site = executor.begin_signal_callback().unwrap();
     let mut sites = [site; 6];
@@ -561,7 +561,7 @@ fn signal_dequeue_raw_consumers_keep_bookkeeping_failure_terminal() {
     for consumer in [SignalConsumer::SignalFd, SignalConsumer::SignalTimedWait] {
         for stale in [false, true] {
             let root = TestDir::new();
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
             executor.enable_signal_dequeues();
             let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             let fd = process_alarm_signalfd(&mut executor, &mut memory);
@@ -621,7 +621,7 @@ fn signal_dequeue_raw_consumers_keep_bookkeeping_failure_terminal() {
 #[test]
 fn signal_dequeue_no_effect_error_preserves_live_sibling_stream() {
     let root = TestDir::new();
-    let mut leader = ElfExecutor::new(test_state(&root.0), false);
+    let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     leader.enable_signal_dequeues();
     let mut sibling = leader.thread_child(7).unwrap();
     sibling.enable_signal_dequeues();
@@ -653,7 +653,7 @@ fn signal_dequeue_no_effect_error_preserves_live_sibling_stream() {
 #[test]
 fn signal_dequeue_full_journal_failure_retains_partial_read_and_every_removal() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let fd = process_alarm_signalfd(&mut executor, &mut memory);
@@ -749,7 +749,7 @@ fn an_empty_signal_boundary_selects_and_changes_nothing() {
     let root = TestDir::new();
 
     // Nothing pending.
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     assert_empty_boundary_is_a_noop(&mut executor);
 
@@ -815,7 +815,7 @@ fn an_empty_signal_boundary_selects_and_changes_nothing() {
 
     // An installed signalfd has readiness that the boundary refreshes, even
     // with nothing pending.
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     assert!(executor.signal_boundary_is_empty());
     process_alarm_signalfd(&mut executor, &mut memory);
@@ -843,7 +843,7 @@ fn settled_signal_effects_agree_with_the_injection_flush() {
         assert_eq!(flush_would_do_nothing(executor), settled);
     }
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     assert_agrees(&executor, true);
 
@@ -885,7 +885,7 @@ fn settled_signal_effects_agree_with_the_injection_flush() {
 #[test]
 fn an_empty_boundary_reports_whether_a_mask_is_saved() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     executor.enable_signal_dequeues();
     assert_eq!(
         executor.signal_boundary_emptiness(),

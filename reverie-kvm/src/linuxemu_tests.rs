@@ -532,7 +532,7 @@ mod procfs_extension_tests {
                 .install_extension_table(reverie_linuxemu_ext_procfs::extension_table())
                 .expect("procfs table installs");
         }
-        ElfExecutor::new(state, false)
+        ElfExecutor::<GuestMemory>::new(state, false)
     }
 
     fn call(executor: &mut ElfExecutor, memory: &GuestMemory, number: i64, args: [u64; 6]) -> i64 {
@@ -706,7 +706,7 @@ mod procfs_extension_tests {
         );
         let state = backend.static_elf.take().expect("loaded image");
         let memory = guest_memory();
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
         let maps = open_path(&mut executor, &memory, "/proc/self/maps", libc::O_RDONLY);
         assert!(maps >= 0, "backend-installed maps open: {maps}");
         assert_eq!(read_all(&mut executor, &memory, maps), MAPS_CONTENT);

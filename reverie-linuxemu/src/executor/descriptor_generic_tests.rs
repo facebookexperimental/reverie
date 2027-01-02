@@ -1630,7 +1630,7 @@ fn random_device_reads_are_tool_visible_after_duplication() {
     }
     let null = open_readonly(&mut memory, &mut state, "/dev/null");
     assert!(null >= 0);
-    let executor = ElfExecutor::new(state, false);
+    let executor = ElfExecutor::<GuestMemory>::new(state, false);
     for number in [libc::SYS_read, libc::SYS_readv] {
         assert!(
             executor
@@ -1845,7 +1845,7 @@ fn fadvise64_matches_native_for_guest_created_descriptors() {
         }
     }
 
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let guest_signalfd = sigfd_call(&mut executor, -1, &[libc::SIGUSR1]);
     assert!(guest_signalfd >= 0, "guest signalfd: {guest_signalfd}");
     let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };

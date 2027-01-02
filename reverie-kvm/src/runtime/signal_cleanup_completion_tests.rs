@@ -259,7 +259,7 @@ fn pending_cleanup_cancellation_catches_destruction_and_rejects_children() {
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
     let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
-    let mut executor = ElfExecutor::new(
+    let mut executor = ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );
@@ -335,7 +335,7 @@ fn poisoned_signal_cleanup_child_state_becomes_a_typed_invariant_error() {
     );
     assert!(starts.is_poisoned());
     let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
-    let mut executor = ElfExecutor::new(
+    let mut executor = ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );
@@ -363,7 +363,7 @@ fn poisoned_signal_cleanup_child_state_becomes_a_typed_invariant_error() {
 #[test]
 fn signal_cleanup_publishes_effects_before_cancelling_and_joining_registered_child() {
     let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
-    let mut executor = ElfExecutor::new(
+    let mut executor = ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );
@@ -599,7 +599,7 @@ impl Tool for CleanupTool {
 
 fn check_actual_flush(notification: Notification) {
     let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
-    let mut executor = ElfExecutor::new(
+    let mut executor = ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );

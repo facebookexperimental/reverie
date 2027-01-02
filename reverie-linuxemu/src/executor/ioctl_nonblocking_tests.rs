@@ -32,7 +32,7 @@ impl FionbioFixture {
         state.entry_description(1); state.set_cloexec(1,true).expect("close-on-exec is set on an open descriptor");
         state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
         Self {
-            executor: ElfExecutor::new(state, true),
+            executor: ElfExecutor::<GuestMemory>::new(state, true),
             memory: GuestMemory::new(0, PAGE_SIZE as usize).unwrap(),
             root,
         }

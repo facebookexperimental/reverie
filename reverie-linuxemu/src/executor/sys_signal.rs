@@ -1803,17 +1803,6 @@ impl ElfExecutor {
             && self.process_action.is_none()
     }
 
-    pub(super) fn admitted_signal_identity(&self) -> reverie::SignalTaskIdentity {
-        reverie::SignalTaskIdentity {
-            process: reverie::SignalProcessId {
-                tgid: reverie::Pid::from_raw(self.state.pid),
-                generation: self.process_generation,
-            },
-            tid: reverie::Pid::from_raw(self.state.tid),
-            task_generation: self.task_generation,
-        }
-    }
-
     /// First removal owned by this executor, even when a predecessor must ack.
     pub fn signal_dequeue_front(&self) -> Option<reverie::SignalDequeue> {
         let owner = self.admitted_signal_identity();

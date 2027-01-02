@@ -201,7 +201,7 @@ mod orphan_placement_tests {
     fn namespace_init_root() -> ElfExecutor {
         let mut state = native_loaded_state(std::path::Path::new("/tmp"));
         state.task_lifecycle = Arc::new(Mutex::new(TaskLifecycleTable::with_root(1, 1, 1, true)));
-        ElfExecutor::new(state, false)
+        ElfExecutor::<GuestMemory>::new(state, false)
     }
 
     /// At a namespace init's exit, a refused placement (a live process as

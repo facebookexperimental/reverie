@@ -49,7 +49,7 @@ fn pty_master_state(root: &TestDir) -> LoadedStaticElf {
 }
 
 fn pty_master_executor(root: &TestDir) -> ElfExecutor {
-    ElfExecutor::new(pty_master_state(root), false)
+    ElfExecutor::<GuestMemory>::new(pty_master_state(root), false)
 }
 
 /// Unlock the master and take its peer through the dispatcher.
@@ -515,7 +515,7 @@ fn controlling_terminal_forms_are_refused_by_name() {
     plain_state
         .files
         .insert(3, std::fs::File::open("/dev/null").unwrap());
-    let mut plain = ElfExecutor::new(plain_state, false);
+    let mut plain = ElfExecutor::<GuestMemory>::new(plain_state, false);
     assert_eq!(
         pty_ioctl(&mut plain, &mut memory, 3, libc::TIOCSCTTY, 0),
         negative_errno(libc::ENOTTY)
@@ -917,7 +917,7 @@ fn a_terminal_backed_capture_alias_stays_enotty() {
         .files
         .insert(1, unsafe { std::fs::File::from_raw_fd(master) });
     state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
-    let mut executor = ElfExecutor::new(state, true);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, true);
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, 1, libc::TCFLSH, 0),
         negative_errno(libc::ENOTTY)
@@ -935,7 +935,7 @@ fn wrong_descriptors_do_not_reach_terminal_wrappers() {
     state
         .files
         .insert(3, std::fs::File::open("/dev/null").unwrap());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     for cmd in [libc::TIOCGPTPEER, libc::TCSETS, libc::TCFLSH] {
         assert_eq!(
             pty_ioctl(&mut executor, &mut memory, 3, cmd, 0x100),
@@ -953,7 +953,7 @@ fn an_inherited_terminal_keeps_base_queries() {
     let (_pty, file) = crate::r#unsafe::HostPty::open_ptmx(0).unwrap();
     let mut state = test_state(&root.0);
     state.files.insert(3, file); // no recorded handle
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     // Master/base and head agree: real pty stdin queries succeed, while
     // driving it through a setter refuses by name.
     for cmd in [libc::TCGETS, TCGETS2, libc::TIOCGWINSZ, libc::TIOCGPGRP] {
@@ -984,7 +984,7 @@ fn own_errors_master_link_and_random_keep_kernel_answers() {
     state
         .files
         .insert(9, std::fs::File::open("/dev/urandom").unwrap());
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let peer = pty_peer(&mut executor, &mut memory);
     assert_eq!(
         pty_ioctl(
@@ -1057,7 +1057,7 @@ fn cross_master_and_unknown_inherited_are_typed() {
     let mut state = pty_master_state(&root);
     let (_p, file) = crate::r#unsafe::HostPty::open_ptmx(0).unwrap();
     state.files.insert(8, file);
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, 8, libc::TCFLSH, 0),
         negative_errno(libc::ENOSYS)
@@ -1073,7 +1073,7 @@ fn a_read_only_master_refuses_writes() {
     let (pty, file) = crate::r#unsafe::HostPty::open_ptmx(libc::O_RDONLY as u64).unwrap();
     state.files.insert(3, file);
     state.host_ptys.insert(3, std::sync::Arc::new(pty));
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     // A missing descriptor is EBADF too, so show that this one is there.
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, 3, libc::TIOCGPTN, 0x100),
@@ -1198,7 +1198,7 @@ fn a_foreign_slave_refuses_without_touching_its_driver() {
         pty.set(&master, crate::r#unsafe::TIOCSPTLCK, &mut [0u8; 4]),
         Some(0)
     );
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     memory
         .write(0x500, format!("/dev/pts/{}\0", pty.number()).as_bytes())
         .unwrap();

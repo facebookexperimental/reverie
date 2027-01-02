@@ -3911,7 +3911,7 @@ mod tests {
         state.tid = 3;
         state.ppid = 1;
         state.task_lifecycle = Arc::new(Mutex::new(TaskLifecycleTable::with_root(3, 3, 3, true)));
-        ElfExecutor::new(state, false)
+        ElfExecutor::<GuestMemory>::new(state, false)
     }
 
     fn getppid(executor: &mut ElfExecutor) -> i64 {
@@ -6055,7 +6055,7 @@ mod tests {
         state.tid = 6;
         state.ppid = 3;
         state.is_traced_tree_root = false;
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<GuestMemory>::new(state, false);
         let reaper = executor
             .signal_registry
             .family

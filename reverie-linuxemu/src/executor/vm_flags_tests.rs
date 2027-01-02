@@ -106,7 +106,7 @@ fn loaded(directory: &Directory) -> (ElfExecutor, GuestMemory) {
     )
     .unwrap();
     state.children = ChildWaitContext::test_root();
-    (ElfExecutor::new(state, false), memory)
+    (ElfExecutor::<GuestMemory>::new(state, false), memory)
 }
 
 fn call(
@@ -832,7 +832,7 @@ fn a_fork_clears_locked_in_the_childs_copy_alone_and_a_vfork_child_clears_nothin
     assert_ne!(flags(&memory, locked) & FLAG_LOCKED, 0);
 
     let child = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
     assert_eq!(flags(&child, locked) & FLAG_LOCKED, 0, "the child's copy");
     assert_ne!(flags(&memory, locked) & FLAG_LOCKED, 0, "the parent's");
     assert_ne!(flags(&child, guarded + PAGE) & FLAG_MAYBE_GUARD, 0);
@@ -860,7 +860,7 @@ fn a_fork_clears_locked_in_the_childs_copy_alone_and_a_vfork_child_clears_nothin
     // vfork: the child's copy shares its parent's address space on Linux.
     let shared = memory.snapshot_sharing_address_space().unwrap();
     assert!(shared.shares_parent_address_space());
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&shared)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&shared)).unwrap();
     assert_ne!(flags(&shared, locked) & FLAG_LOCKED, 0, "the vfork copy");
     assert_ne!(flags(&memory, locked) & FLAG_LOCKED, 0, "its parent's");
     assert_eq!(shared.flagged_pages(FLAG_LOCKED), 1);
@@ -1240,7 +1240,7 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
     let editing = callers_closure(&emu, editing_methods, &ambiguous);
 
     let dispatch = without_test_items(&blank_comments_and_literals(include_str!("dispatch.rs")));
-    let inner_at = dispatch.find("fn execute_basic_syscall_inner(").unwrap();
+    let inner_at = dispatch.find("fn execute_basic_syscall_inner").unwrap();
     let inner_open = inner_at + dispatch[inner_at..].find('{').unwrap();
     let inner = &dispatch[inner_open..block_end(&dispatch, inner_open)];
     // The arms are read in the one form dispatch writes them in,
@@ -1457,7 +1457,7 @@ fn review_nested_fork_keeps_newly_unlocked_neighbor_apart() {
         PRIVATE | FIXED | libc::MAP_LOCKED as u64,
     );
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let mut child = executor
         .fork_child(executor.state.pid + 40, false, false)
         .unwrap();
@@ -1484,7 +1484,7 @@ fn review_nested_fork_keeps_newly_unlocked_neighbor_apart() {
         (base + PAGE, base + 2 * PAGE, text("rd wr mr mw me lo ac"))
     );
     let grand_memory = child_memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&grand_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&grand_memory)).unwrap();
     let grand = child
         .fork_child(child.state.pid + 40, false, false)
         .unwrap();
@@ -1522,7 +1522,7 @@ fn reviewer_remapped_inherited_locked_mappings_keep_distinct_lineages() {
         memory.write_raw(physical, &[1]).unwrap();
     }
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let mut child = executor
         .fork_child(executor.state.pid + 40, false, false)
         .unwrap();
@@ -1575,7 +1575,7 @@ fn an_inherited_locked_mapping_has_a_lineage_of_its_own_and_rejoins_its_parts() 
     mmap(&mut executor, &memory, base, 2, RW, locked);
     mmap(&mut executor, &memory, base + 3 * PAGE, 2, RW, locked);
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let lineage = |at: u64| {
         child_memory
             .declared_mapping(child_memory.user_range_to_guest(at, PAGE).unwrap())
@@ -1659,7 +1659,7 @@ fn reviewer_dense_retained_lineages_do_not_alias_a_new_fork_mapping() {
     )
     .unwrap();
     state.children = ChildWaitContext::test_root();
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     let classes = u64::from(u16::MAX);
     let base = room(&mut executor, &memory, classes + 4);
     mmap(&mut executor, &memory, base, classes, RW, PRIVATE | FIXED);
@@ -1692,7 +1692,7 @@ fn reviewer_dense_retained_lineages_do_not_alias_a_new_fork_mapping() {
         memory.write_raw(physical, &[1]).unwrap();
     }
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let mut child = executor
         .fork_child(executor.state.pid + 41, false, false)
         .unwrap();
@@ -1778,7 +1778,7 @@ fn fresh_lineages_skip_every_live_one_and_leave_the_parent_alone() {
         PRIVATE | FIXED | libc::MAP_LOCKED as u64,
     );
     let child = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
     let unlocked = lineage_of(&child, locked);
     let others: Vec<u32> = child
         .user_mapping_runs()
@@ -2304,7 +2304,7 @@ fn drive_a_run(executor: &mut ElfExecutor, memory: &GuestMemory, directory: &Dir
     ));
     line(executor, memory, noreserve);
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let mut child = executor
         .fork_child(executor.state.pid + 40, false, false)
         .unwrap();
@@ -2344,7 +2344,7 @@ fn the_host_facts_are_captured_as_the_run_starts_and_kept_through_fork_and_exec(
     );
     let mut executor = {
         let _host = inject_host_vm_facts(captured);
-        ElfExecutor::new(state, false)
+        ElfExecutor::<GuestMemory>::new(state, false)
     };
     assert_eq!(executor.state.host_vm_facts, captured);
     let _later = inject_host_vm_facts(HOST);
@@ -2371,7 +2371,7 @@ fn the_host_facts_are_captured_as_the_run_starts_and_kept_through_fork_and_exec(
         );
     }
     let child_memory = memory.snapshot().unwrap();
-    ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+    ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
     let mut child = executor
         .fork_child(executor.state.pid + 40, false, false)
         .unwrap();

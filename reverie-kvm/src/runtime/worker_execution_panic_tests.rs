@@ -149,7 +149,7 @@ fn check_worker(case: Case, destructor_panics: bool) {
     let failure = FailureContext::new(run.clone(), Pid::from_raw(1), Pid::from_raw(2));
     let original = failure.publish("Tool callback", original);
     let first = run.primary();
-    let leader = ElfExecutor::new(
+    let leader = ElfExecutor::<GuestMemory>::new(
         crate::executor::native_loaded_state(std::path::Path::new("/")),
         false,
     );

@@ -609,57 +609,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl ElfExecutor {
-    /// Retain an unpolled child consumer. The outer owner must publish the
-    /// parent failure before taking and polling these futures outside callbacks.
-    pub fn retain_unstarted_tool_cleanup(&mut self, cleanup: UnstartedToolCleanup) {
-        self.unstarted_tool_cleanup
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(cleanup);
-    }
-
-    /// Transfer every retained consumer exactly once; no future is polled or
-    /// dropped while a registry guard is held. Each result remains typed.
-    pub fn take_unstarted_tool_cleanup(&mut self) -> Vec<UnstartedToolCleanup> {
-        std::mem::take(
-            self.unstarted_tool_cleanup
-                .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-
-    /// Leaves `address_space` equal to `Some(memory.clone())`; see
-    /// [`GuestMemory::rebind_from`] for why reusing unchanged parts is that.
-    pub fn bind_address_space(&mut self, memory: &GuestMemory) {
-        let rebound = self
-            .address_space
-            .as_ref()
-            .is_none_or(|bound| !bound.same_address_space(memory));
-        match &mut self.address_space {
-            Some(bound) => bound.rebind_from(memory),
-            None => self.address_space = Some(memory.clone()),
-        }
-        // Another address space than before (this task's first, or a fork's
-        // copy): the run's record of this process's names it.
-        if rebound {
-            self.record_address_space();
-        }
-    }
-
-    /// The brk-managed heap region `[heap_base, program_break)` of the loaded
-    /// guest. `heap_base` is the initial program break (`align_up(main_end)`),
-    /// so the returned range covers exactly the pages `brk()` has mapped; it is
-    /// empty when the guest has never grown its break.
-    pub fn heap_region(&self) -> (u64, u64) {
-        let program_break = self
-            .address_space
-            .as_ref()
-            .and_then(GuestMemory::allocation_cursors)
-            .map_or(self.state.mm.heap_base, |values| values.program_break);
-        (self.state.mm.heap_base, program_break)
-    }
-
+impl<S> ElfExecutor<S> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(state: LoadedStaticElf, capture_output: bool) -> Self {
         let output = capture_output.then(CapturedOutput::default);
@@ -778,6 +728,292 @@ impl ElfExecutor {
             clear_child_tid: None,
             vfork_parent: None,
         }
+    }
+
+    /// The task owns a prestarted service before its first guest callback.
+    /// This begins cleanup immediately, including on a dropped run, and never
+    /// blocks the caller or destroys its terminal sockets on this host thread.
+    pub fn release_files_on_exit(&mut self) {
+        let Some(cleanup) = self.terminal_cleanup.as_ref() else {
+            return self.release_files_on_exit_ordinary();
+        };
+        if cleanup.is_submitted() {
+            return;
+        }
+        use crate::native_exit_broker::SocketReference::Owned;
+        use crate::native_exit_broker::SocketReference::Shared;
+        // Prior explicit closes are ordinary operations. They must settle with
+        // their original semantics, never be reclassified as task-exit closes.
+        self.state.file_retirement.drain_unlocked();
+        let stdin = self.state.take_stdin();
+        let retired = self.state.files.take_map();
+        // From here no sibling's retirement replaces these copies, which the
+        // cleanup service closes with the task's other descriptors: it reads
+        // each one's description, so they keep theirs until it closes them.
+        self.state.private_copy_gate.close(std::iter::empty());
+        self.state.slots.clear();
+        self.state.retired_epolls.clear();
+        self.state.host_ptys.clear();
+        self.state.pidfd_holds.clear();
+        self.state.poll_table_id = Default::default();
+        self.state.epoll_domain = Default::default();
+        let table = std::mem::replace(
+            &mut self.file_table,
+            Arc::new(Mutex::new(FileTableState::default())),
+        );
+        let mut files = Vec::new();
+        let mut pidfds = Vec::new();
+        let mut native_polls = Vec::new();
+        let mut slots = std::collections::BTreeMap::new();
+        // Elect the last task independently of transient observer Arcs. A
+        // genuine CLONE_FILES sibling still owns the table, so its exit must
+        // neither acquire this lock nor remove any of its descriptors.
+        let last_task = self
+            .file_table_task_owner
+            .take()
+            .is_some_and(|owner| Arc::into_inner(owner).is_some());
+        if last_task {
+            let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
+            files.extend(table.stdin.take().map(Owned));
+            files.extend(std::mem::take(&mut table.files).into_values().map(Owned));
+            pidfds = table.take_pidfds();
+            native_polls = table.take_native_polls();
+            slots = table.take_slots();
+        }
+        // No table guard crosses service submission or descriptor destruction.
+        // A separately selected/duplicated File remains a genuine foreign OFD
+        // owner; an observer's table Arc alone no longer owns these files.
+        drop(table);
+        // Nor the pidfds' records, whose shadows close here unless another
+        // table holds them, nor the epolls' bindings, whose last one ends
+        // the epoll's pidfd registrations. The slots go synchronously
+        // too, although the service closes the table's files: a derived
+        // description's duplicate was never handed to any service, so
+        // dropping it here is what lets a pipe end when the service
+        // closes the file, as it would have without the duplicate.
+        drop(pidfds);
+        drop(native_polls);
+        drop(slots);
+        files.extend(retired.into_values().map(Owned));
+        files.extend(stdin.map(Owned));
+        if let Some(ProcessAction::Exec {
+            executable_file,
+            interpreter,
+            ..
+        }) = self.drain_process_action()
+        {
+            files.extend(executable_file.map(Shared));
+            files.extend(interpreter.map(|interpreter| Shared(interpreter.into_file())));
+        }
+        files.extend(self.state.executable_file.take().map(Shared));
+        if let Some(snapshot) = self
+            .parent_death_exec
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            files.push(Shared(snapshot.file));
+        }
+        if let Some(input) = self.terminal_backend_stdin.take() {
+            files.extend(
+                input
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                    .map(Owned),
+            );
+        }
+        self.terminal_cleanup.as_mut().unwrap().submit(files);
+    }
+
+    /// Release only this executor's descriptor references. A live CLONE_FILES
+    /// sibling retains the old shared table; clearing its contents would close
+    /// that sibling's descriptors too.
+    fn release_files_on_exit_ordinary(&mut self) {
+        let _retirement = self.state.file_retirement.hold();
+        // Only task-private fields and our Arc owner change. A surviving shared
+        // table is untouched, so waiting on its locks would add a dependency on
+        // a peer's host syscall (and its interrupt) during terminal cleanup.
+        let stdin = self.state.take_stdin();
+        let retired = self.state.files.take_map();
+        // From here no sibling's retirement replaces these copies, and none of
+        // them holds a description for one to miss (PrivateCopies).
+        self.state
+            .private_copy_gate
+            .close(retired.values().chain(stdin.as_ref()));
+        self.state.slots.clear();
+        // Snapshot retirement is not a logical close in a surviving table.
+        self.state.retired_epolls.clear();
+        self.state.host_ptys.clear();
+        self.state.pidfd_holds.clear();
+        self.state.poll_table_id = Default::default();
+        self.state.epoll_domain = Default::default();
+        let table = std::mem::replace(
+            &mut self.file_table,
+            Arc::new(Mutex::new(FileTableState::default())),
+        );
+        // The last task closes the table's own descriptors in its exit, as
+        // Linux's exit_files does, rather than whenever a transient observer
+        // of the table lets it go. No peer remains to hold the lock.
+        let last_task = self
+            .file_table_task_owner
+            .take()
+            .is_some_and(|owner| Arc::into_inner(owner).is_some());
+        let mut pidfds = Vec::new();
+        let mut native_polls = Vec::new();
+        let mut slots = std::collections::BTreeMap::new();
+        if last_task {
+            let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
+            let stdin = table.stdin.take();
+            let files = std::mem::take(&mut table.files);
+            self.state
+                .file_retirement
+                .retire(stdin.into_iter().chain(files.into_values()));
+            pidfds = table.take_pidfds();
+            native_polls = table.take_native_polls();
+            slots = table.take_slots();
+        }
+        drop(table);
+        // The pidfds' records go with the table's descriptors, whoever else
+        // holds the table; their shadows close here unless another table
+        // holds them. So do the epolls' bindings, whose last one ends the
+        // epoll's pidfd registrations, and the slots, whose derived
+        // descriptions each duplicate an entry's host file. The retirement
+        // scope still covers the files themselves, so everything is closed
+        // by the time this returns.
+        drop(pidfds);
+        drop(native_polls);
+        drop(slots);
+        let action = self.drain_process_action();
+        self.state
+            .file_retirement
+            .retire(retired.into_values().chain(stdin));
+        if let Some(ProcessAction::Exec {
+            executable_file,
+            interpreter,
+            ..
+        }) = action
+        {
+            self.state.file_retirement.retire_shared(
+                executable_file
+                    .into_iter()
+                    .chain(interpreter.map(ExecInterpreter::into_file)),
+            );
+        }
+    }
+
+    /// A worker cannot wait for a fork that needs the leader's exit hooks.
+    /// Installs an extension composition on this executor's state
+    /// ([`LoadedStaticElf::install_extension_table`]). Composition
+    /// does this before the state is handed to a backend; the table
+    /// is then reached only through LinuxEmu state.
+    pub fn install_extension_table(&mut self, table: Arc<crate::extension::ExtensionTable>) -> crate::Result<()> {
+        self.state.install_extension_table(table)
+    }
+    pub fn extension_table(&self) -> &Arc<crate::extension::ExtensionTable> { self.state.extension_table() }
+
+    /// Opens this task's life record if it doesn't have one. The root's
+    /// record opens when an observer is installed, because nothing could
+    /// have seen it earlier; a child's opens at its construction sites.
+    pub fn open_task_record(&mut self, origin: reverie::provider::lifecycle::TaskOrigin) {
+        if self.task_record.is_none() {
+            self.task_record = Some(TaskRecord::open(
+                reverie::provider::lifecycle::TaskKey::Minted {
+                    tid: reverie::Pid::from_raw(self.state.tid),
+                    birth: self.task_generation,
+                },
+                origin,
+                self.lifecycle_observer.clone(),
+            ));
+        }
+    }
+
+    /// Lets go of this task with no exit, closing its life as dropped and
+    /// any call it still holds as backend failure.
+    pub(crate) fn drain_task(&mut self) {
+        drop(self.staged_record.take());
+        drop(self.exit_record.take());
+        self.exit_cause = None;
+        self.process_action = None;
+        if let Some(record) = self.task_record.take() {
+            record.close(reverie::provider::lifecycle::TaskClose::Dropped);
+        }
+    }
+
+    /// Takes a staged action for a caller that will carry it out. The
+    /// record stays here, because this executor stays borrowed through
+    /// every runner and the runner closes it where the child exists or
+    /// the image is replaced. Cleanup that won't carry one out uses
+    pub(super) fn admitted_signal_identity(&self) -> reverie::SignalTaskIdentity {
+        reverie::SignalTaskIdentity {
+            process: reverie::SignalProcessId {
+                tgid: reverie::Pid::from_raw(self.state.pid),
+                generation: self.process_generation,
+            },
+            tid: reverie::Pid::from_raw(self.state.tid),
+            task_generation: self.task_generation,
+        }
+    }
+    /// Lets go of a staged action nobody will carry out, closing its
+    /// record as backend failure in the same act. Cleanup uses this, so
+    /// an action and its record can't be stranded apart.
+    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
+        self.staged_result = None;
+        drop(self.staged_record.take());
+        self.process_action.take()
+    }
+
+}
+
+impl ElfExecutor {
+    /// Retain an unpolled child consumer. The outer owner must publish the
+    /// parent failure before taking and polling these futures outside callbacks.
+    pub fn retain_unstarted_tool_cleanup(&mut self, cleanup: UnstartedToolCleanup) {
+        self.unstarted_tool_cleanup
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(cleanup);
+    }
+
+    /// Transfer every retained consumer exactly once; no future is polled or
+    /// dropped while a registry guard is held. Each result remains typed.
+    pub fn take_unstarted_tool_cleanup(&mut self) -> Vec<UnstartedToolCleanup> {
+        std::mem::take(
+            self.unstarted_tool_cleanup
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Leaves `address_space` equal to `Some(memory.clone())`; see
+    /// [`GuestMemory::rebind_from`] for why reusing unchanged parts is that.
+    pub fn bind_address_space(&mut self, memory: &GuestMemory) {
+        let rebound = self
+            .address_space
+            .as_ref()
+            .is_none_or(|bound| !bound.same_address_space(memory));
+        match &mut self.address_space {
+            Some(bound) => bound.rebind_from(memory),
+            None => self.address_space = Some(memory.clone()),
+        }
+        // Another address space than before (this task's first, or a fork's
+        // copy): the run's record of this process's names it.
+        if rebound {
+            self.record_address_space();
+        }
+    }
+
+    /// The brk-managed heap region `[heap_base, program_break)` of the loaded
+    /// guest. `heap_base` is the initial program break (`align_up(main_end)`),
+    /// so the returned range covers exactly the pages `brk()` has mapped; it is
+    /// empty when the guest has never grown its break.
+    pub fn heap_region(&self) -> (u64, u64) {
+        let program_break = self
+            .address_space
+            .as_ref()
+            .and_then(GuestMemory::allocation_cursors)
+            .map_or(self.state.mm.heap_base, |values| values.program_break);
+        (self.state.mm.heap_base, program_break)
     }
 
     pub(super) fn execute_accept(
@@ -1987,177 +2223,6 @@ impl ElfExecutor {
         Ok(())
     }
 
-    /// The task owns a prestarted service before its first guest callback.
-    /// This begins cleanup immediately, including on a dropped run, and never
-    /// blocks the caller or destroys its terminal sockets on this host thread.
-    pub fn release_files_on_exit(&mut self) {
-        let Some(cleanup) = self.terminal_cleanup.as_ref() else {
-            return self.release_files_on_exit_ordinary();
-        };
-        if cleanup.is_submitted() {
-            return;
-        }
-        use crate::native_exit_broker::SocketReference::Owned;
-        use crate::native_exit_broker::SocketReference::Shared;
-        // Prior explicit closes are ordinary operations. They must settle with
-        // their original semantics, never be reclassified as task-exit closes.
-        self.state.file_retirement.drain_unlocked();
-        let stdin = self.state.take_stdin();
-        let retired = self.state.files.take_map();
-        // From here no sibling's retirement replaces these copies, which the
-        // cleanup service closes with the task's other descriptors: it reads
-        // each one's description, so they keep theirs until it closes them.
-        self.state.private_copy_gate.close(std::iter::empty());
-        self.state.slots.clear();
-        self.state.retired_epolls.clear();
-        self.state.host_ptys.clear();
-        self.state.pidfd_holds.clear();
-        self.state.poll_table_id = Default::default();
-        self.state.epoll_domain = Default::default();
-        let table = std::mem::replace(
-            &mut self.file_table,
-            Arc::new(Mutex::new(FileTableState::default())),
-        );
-        let mut files = Vec::new();
-        let mut pidfds = Vec::new();
-        let mut native_polls = Vec::new();
-        let mut slots = std::collections::BTreeMap::new();
-        // Elect the last task independently of transient observer Arcs. A
-        // genuine CLONE_FILES sibling still owns the table, so its exit must
-        // neither acquire this lock nor remove any of its descriptors.
-        let last_task = self
-            .file_table_task_owner
-            .take()
-            .is_some_and(|owner| Arc::into_inner(owner).is_some());
-        if last_task {
-            let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
-            files.extend(table.stdin.take().map(Owned));
-            files.extend(std::mem::take(&mut table.files).into_values().map(Owned));
-            pidfds = table.take_pidfds();
-            native_polls = table.take_native_polls();
-            slots = table.take_slots();
-        }
-        // No table guard crosses service submission or descriptor destruction.
-        // A separately selected/duplicated File remains a genuine foreign OFD
-        // owner; an observer's table Arc alone no longer owns these files.
-        drop(table);
-        // Nor the pidfds' records, whose shadows close here unless another
-        // table holds them, nor the epolls' bindings, whose last one ends
-        // the epoll's pidfd registrations. The slots go synchronously
-        // too. A description holds no host descriptor, so this can't
-        // close anything the service owns; it just leaves an observer
-        // with no records for a table that has ended.
-        drop(pidfds);
-        drop(native_polls);
-        drop(slots);
-        files.extend(retired.into_values().map(Owned));
-        files.extend(stdin.map(Owned));
-        if let Some(ProcessAction::Exec {
-            executable_file,
-            interpreter,
-            ..
-        }) = self.drain_process_action()
-        {
-            files.extend(executable_file.map(Shared));
-            files.extend(interpreter.map(|interpreter| Shared(interpreter.into_file())));
-        }
-        files.extend(self.state.executable_file.take().map(Shared));
-        if let Some(snapshot) = self
-            .parent_death_exec
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            files.push(Shared(snapshot.file));
-        }
-        if let Some(input) = self.terminal_backend_stdin.take() {
-            files.extend(
-                input
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                    .map(Owned),
-            );
-        }
-        self.terminal_cleanup.as_mut().unwrap().submit(files);
-    }
-
-    /// Release only this executor's descriptor references. A live CLONE_FILES
-    /// sibling retains the old shared table; clearing its contents would close
-    /// that sibling's descriptors too.
-    fn release_files_on_exit_ordinary(&mut self) {
-        let _retirement = self.state.file_retirement.hold();
-        // Only task-private fields and our Arc owner change. A surviving shared
-        // table is untouched, so waiting on its locks would add a dependency on
-        // a peer's host syscall (and its interrupt) during terminal cleanup.
-        let stdin = self.state.take_stdin();
-        let retired = self.state.files.take_map();
-        // From here no sibling's retirement replaces these copies, and none of
-        // them holds a description for one to miss (PrivateCopies).
-        self.state
-            .private_copy_gate
-            .close(retired.values().chain(stdin.as_ref()));
-        self.state.slots.clear();
-        // Snapshot retirement is not a logical close in a surviving table.
-        self.state.retired_epolls.clear();
-        self.state.host_ptys.clear();
-        self.state.pidfd_holds.clear();
-        self.state.poll_table_id = Default::default();
-        self.state.epoll_domain = Default::default();
-        let table = std::mem::replace(
-            &mut self.file_table,
-            Arc::new(Mutex::new(FileTableState::default())),
-        );
-        // The last task closes the table's own descriptors in its exit, as
-        // Linux's exit_files does, rather than whenever a transient observer
-        // of the table lets it go. No peer remains to hold the lock.
-        let last_task = self
-            .file_table_task_owner
-            .take()
-            .is_some_and(|owner| Arc::into_inner(owner).is_some());
-        let mut pidfds = Vec::new();
-        let mut native_polls = Vec::new();
-        let mut slots = std::collections::BTreeMap::new();
-        if last_task {
-            let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
-            let stdin = table.stdin.take();
-            let files = std::mem::take(&mut table.files);
-            self.state
-                .file_retirement
-                .retire(stdin.into_iter().chain(files.into_values()));
-            pidfds = table.take_pidfds();
-            native_polls = table.take_native_polls();
-            slots = table.take_slots();
-        }
-        drop(table);
-        // The pidfds' records go with the table's descriptors, whoever else
-        // holds the table; their shadows close here unless another table
-        // holds them. So do the epolls' bindings, whose last one ends the
-        // epoll's pidfd registrations, and the slots. The retirement
-        // scope still covers the files themselves, so everything is closed
-        // by the time this returns.
-        drop(pidfds);
-        drop(native_polls);
-        drop(slots);
-        let action = self.drain_process_action();
-        self.state
-            .file_retirement
-            .retire(retired.into_values().chain(stdin));
-        if let Some(ProcessAction::Exec {
-            executable_file,
-            interpreter,
-            ..
-        }) = action
-        {
-            self.state.file_retirement.retire_shared(
-                executable_file
-                    .into_iter()
-                    .chain(interpreter.map(ExecInterpreter::into_file)),
-            );
-        }
-    }
-
-    /// A worker cannot wait for a fork that needs the leader's exit hooks.
     /// Keep the handles in process-owned storage until all worker hooks finish.
     pub fn transfer_child_processes_to_owner(&mut self) {
         debug_assert!(!self.is_thread_group_leader());
@@ -2693,55 +2758,6 @@ impl ElfExecutor {
         Ok(true)
     }
 
-    /// Installs an extension composition on this executor's state
-    /// ([`LoadedStaticElf::install_extension_table`]). Composition
-    /// does this before the state is handed to a backend; the table
-    /// is then reached only through LinuxEmu state.
-    pub fn install_extension_table(
-        &mut self,
-        table: Arc<crate::extension::ExtensionTable>,
-    ) -> crate::Result<()> {
-        self.state.install_extension_table(table)
-    }
-
-    /// This task's extension composition, which an exec load passes to
-    /// the new image so the stack and the calls say the same thing.
-    pub fn extension_table(&self) -> &Arc<crate::extension::ExtensionTable> {
-        self.state.extension_table()
-    }
-
-    /// Opens this task's life record if it doesn't have one. The root's
-    /// record opens when an observer is installed, because nothing could
-    /// have seen it earlier; a child's opens at its construction sites.
-    pub fn open_task_record(&mut self, origin: reverie::provider::lifecycle::TaskOrigin) {
-        if self.task_record.is_none() {
-            self.task_record = Some(TaskRecord::open(
-                reverie::provider::lifecycle::TaskKey::Minted {
-                    tid: reverie::Pid::from_raw(self.state.tid),
-                    birth: self.task_generation,
-                },
-                origin,
-                self.lifecycle_observer.clone(),
-            ));
-        }
-    }
-
-    /// Lets go of this task with no exit, closing its life as dropped and
-    /// any call it still holds as backend failure.
-    pub(crate) fn drain_task(&mut self) {
-        drop(self.staged_record.take());
-        drop(self.exit_record.take());
-        self.exit_cause = None;
-        self.process_action = None;
-        if let Some(record) = self.task_record.take() {
-            record.close(reverie::provider::lifecycle::TaskClose::Dropped);
-        }
-    }
-
-    /// Takes a staged action for a caller that will carry it out. The
-    /// record stays here, because this executor stays borrowed through
-    /// every runner and the runner closes it where the child exists or
-    /// the image is replaced. Cleanup that won't carry one out uses
     /// [`Self::drain_process_action`] instead.
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {
         self.process_action.take()
@@ -2843,15 +2859,6 @@ impl ElfExecutor {
             });
         }
         Ok(self.process_action.take())
-    }
-
-    /// Lets go of a staged action nobody will carry out, closing its
-    /// record as backend failure in the same act. Cleanup uses this, so
-    /// an action and its record can't be stranded apart.
-    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
-        self.staged_result = None;
-        drop(self.staged_record.take());
-        self.process_action.take()
     }
 
     /// Whether a process action is staged, without taking it.
@@ -3497,7 +3504,7 @@ impl Drop for DroppedRunReaper {
     }
 }
 
-impl Drop for ElfExecutor {
+impl<S> Drop for ElfExecutor<S> {
     fn drop(&mut self) {
         if self.terminal_cleanup.is_some() {
             self.release_files_on_exit();

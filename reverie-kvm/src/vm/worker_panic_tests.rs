@@ -46,7 +46,7 @@ fn configuration_panic_control(case: ConfigurationCase) {
     backend.is_guest_thread = true;
     backend.thread_ownership = ThreadOwnership::Tool;
     let group = backend.thread_group.clone();
-    let leader = ElfExecutor::new(crate::executor::native_loaded_state(Path::new("/")), false);
+    let leader = ElfExecutor::<GuestMemory>::new(crate::executor::native_loaded_state(Path::new("/")), false);
     let mut executor = leader.thread_child(2).unwrap();
     let global = Arc::new(());
     let run = RunFailure::new(&global);
@@ -155,7 +155,7 @@ fn unstarted_configuration_destructor_preserves_error_and_transfers_payload() {
         child: child_panics.clone(),
     };
     let mut executor =
-        ElfExecutor::new(crate::executor::native_loaded_state(Path::new("/")), false);
+        ElfExecutor::<GuestMemory>::new(crate::executor::native_loaded_state(Path::new("/")), false);
     let original = Arc::new(Error::HostIo(std::io::Error::from_raw_os_error(libc::EIO)));
     let returned = original.clone();
     let (configuration, configuration_address, configuration_drops) = payload();
@@ -564,7 +564,7 @@ fn worker_finish_control(discard: bool, cleanup_panics: bool) {
 
     let state = crate::executor::native_loaded_state(Path::new("/"));
     let lifecycle = state.task_lifecycle.clone();
-    let leader = ElfExecutor::new(state, false);
+    let leader = ElfExecutor::<GuestMemory>::new(state, false);
     let mut executor = leader.thread_child(PARENT_TID).unwrap();
     let mut child_executor = executor.thread_child(CHILD_TID).unwrap();
     let global = Arc::new(());
@@ -834,7 +834,7 @@ fn unexpected_worker_preserves_prior_and_cross_consumer_payload_order() {
         let slot = backend.vcpu.test_reserve_thread_slot(PARENT_TID);
         let state = crate::executor::native_loaded_state(Path::new("/"));
         let lifecycle = state.task_lifecycle.clone();
-        let leader = ElfExecutor::new(state, false);
+        let leader = ElfExecutor::<GuestMemory>::new(state, false);
         let mut executor = leader.thread_child(PARENT_TID).unwrap();
         let global = Arc::new(());
         let run = RunFailure::new(&global);

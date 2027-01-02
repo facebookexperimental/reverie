@@ -228,7 +228,7 @@ fn peer_failure_cancellation_preserves_thread_status_and_primary_cause() {
             assert!(pending.as_mut().now_or_never().is_none());
             assert!(global.pending.load(Ordering::Acquire));
         }
-        let mut leader = Some(ElfExecutor::new(
+        let mut leader = Some(ElfExecutor::<GuestMemory>::new(
             crate::executor::native_loaded_state(&std::env::current_dir().unwrap()),
             false,
         ));

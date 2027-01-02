@@ -518,7 +518,7 @@ fn access_capability_refusal_reaches_the_tool() {
         return;
     };
     access_capability_files(&root);
-    let mut executor = ElfExecutor::new(test_state(&root), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root), false);
     let mut memory = GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap();
     write_c_string(&mut memory, ACCESS_CAPABILITY_PATH, "ro");
     let access = |mode: libc::c_int| {

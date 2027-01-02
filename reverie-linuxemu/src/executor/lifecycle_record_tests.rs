@@ -80,7 +80,7 @@ fn lifecycle_events(events: &LifecycleEvents) -> Vec<LifecycleEvent> {
 fn lifecycle_a_staged_fork_keeps_its_record_and_a_second_fork_fails_by_errno() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -142,7 +142,7 @@ fn lifecycle_a_vfork_and_a_failed_exec_record_their_own_kinds() {
     let root = TestDir::new();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     memory.write(0x100, b"missing-lifecycle\0").unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -189,7 +189,7 @@ fn lifecycle_a_vfork_and_a_failed_exec_record_their_own_kinds() {
 fn lifecycle_an_exit_closes_its_call_and_its_task_exactly_once() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -228,7 +228,7 @@ fn lifecycle_an_exit_closes_its_call_and_its_task_exactly_once() {
 fn lifecycle_a_fatal_signal_replaces_a_pending_exit_and_a_retirement_keeps_it() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -261,7 +261,7 @@ fn lifecycle_a_fatal_signal_replaces_a_pending_exit_and_a_retirement_keeps_it() 
 #[test]
 fn lifecycle_a_retirement_with_no_death_pending_records_itself() {
     let root = TestDir::new();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -280,7 +280,7 @@ fn lifecycle_a_retirement_with_no_death_pending_records_itself() {
 fn lifecycle_a_self_sent_sigkill_records_a_signal_not_a_group_exit() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
     let pid = executor.state.pid;
@@ -321,7 +321,7 @@ fn lifecycle_a_run_error_closes_the_call_and_cleanup_drains_its_record() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let child_memory = memory.snapshot_sharing_address_space().unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -360,7 +360,7 @@ fn lifecycle_a_run_error_closes_the_call_and_cleanup_drains_its_record() {
 fn lifecycle_clones_record_the_kind_the_guest_asked_for() {
     let root = TestDir::new();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -435,7 +435,7 @@ fn lifecycle_clones_record_the_kind_the_guest_asked_for() {
 fn lifecycle_completion_needs_the_key_of_the_call_that_staged_the_action() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
 
@@ -479,7 +479,7 @@ fn lifecycle_a_call_that_never_runs_closes_with_its_named_ending() {
     use reverie::provider::lifecycle::RefusalReason;
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
     let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
@@ -526,7 +526,7 @@ fn lifecycle_a_call_that_never_runs_closes_with_its_named_ending() {
 fn lifecycle_the_executor_issues_the_callbacks_record_rather_than_a_second() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
     let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
@@ -553,7 +553,7 @@ fn lifecycle_the_executor_issues_the_callbacks_record_rather_than_a_second() {
 fn lifecycle_a_hook_injection_keeps_the_outer_record() {
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let task = lifecycle_task(&executor);
     let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
@@ -584,7 +584,7 @@ fn lifecycle_inner_and_outer_endings_stay_apart() {
     use reverie::provider::lifecycle::RefusalReason;
     let root = TestDir::new();
     let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let events = lifecycle_observer(&mut executor);
     let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
     let outer = executor.begin_lifecycle_call(&fork, &memory);

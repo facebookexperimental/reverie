@@ -29,7 +29,7 @@ fn installed() -> (KvmBackend, ElfExecutor) {
             "/bin/group-exit-call",
         )
         .unwrap();
-    let executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+    let executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
     (backend, executor)
 }
 

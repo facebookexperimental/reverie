@@ -44,7 +44,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let (state, fd) = state_with_file(&root, "shared");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let dup = call(
             &mut executor,
             &memory,
@@ -134,7 +134,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let (state, fd) = state_with_file(&root, "inherited");
-        let parent = ElfExecutor::new(state, false);
+        let parent = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         let vfork_child = parent.fork_child(3, false, true).unwrap();
         let description = |executor: &ElfExecutor| {
@@ -176,7 +176,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "stolen");
-        let mut parent = ElfExecutor::new(state, false);
+        let mut parent = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let child = parent.fork_child(2, false, false).unwrap();
         let child_description = child
             .file_table
@@ -230,7 +230,7 @@ mod fd_authority_tests {
             None,
         ) as i32;
         assert_ne!(first, second);
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let table = executor.file_table.lock().unwrap();
         assert!(!Arc::ptr_eq(
             &table.description(first).unwrap(),
@@ -257,7 +257,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let (state, fd) = state_with_file(&root, "probed");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let dup = call(
             &mut executor,
             &memory,
@@ -333,7 +333,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let (state, fd) = state_with_file(&root, "first");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let first = executor
             .file_table
             .lock()
@@ -366,7 +366,7 @@ mod fd_authority_tests {
     #[test]
     fn standard_descriptors_have_slots_and_descriptions() {
         let root = TestDir::new();
-        let executor = ElfExecutor::new(test_state(&root.0), false);
+        let executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let table = executor.file_table.lock().unwrap();
         let descriptions = [0, 1, 2].map(|fd| {
             assert!(
@@ -416,7 +416,7 @@ mod fd_authority_tests {
     fn standard_dup_aliases_share_one_description_across_fork() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let mut aliases = Vec::new();
         for fd in [0u64, 1, 2] {
             let first = call(&mut executor, &memory, libc::SYS_dup, [fd, 0, 0, 0, 0, 0]);
@@ -513,7 +513,7 @@ mod fd_authority_tests {
     fn closing_stdout_ends_its_slot_without_reviving_it() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let stdout = executor.file_table.lock().unwrap().description(1).unwrap();
         assert_eq!(
             call(&mut executor, &memory, libc::SYS_close, [1, 0, 0, 0, 0, 0]),
@@ -547,7 +547,7 @@ mod fd_authority_tests {
             .files
             .insert(7, std::fs::File::open(root.0.join("direct")).unwrap());
         assert!(!state.slots.contains_key(&7));
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let first = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
         let second = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
         assert!(first > 2 && second > first);
@@ -638,7 +638,7 @@ mod fd_authority_tests {
     fn fork_before_any_dup_shares_standard_descriptions() {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         for fd in 0..=2 {
             assert!(
@@ -730,7 +730,7 @@ mod fd_authority_tests {
     fn two_foreign_captures_share_one_description() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         std::fs::write(root.0.join("foreign"), "x").unwrap();
         child
@@ -820,7 +820,7 @@ mod fd_authority_tests {
     fn foreign_captures_agree_across_a_second_publication() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut parent = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         std::fs::write(root.0.join("foreign"), "x").unwrap();
         child
@@ -898,7 +898,7 @@ mod fd_authority_tests {
     fn a_received_alias_does_not_resurrect_retired_records() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let eventfd = call(&mut executor, &memory, libc::SYS_eventfd2, [0; 6]);
         assert!(eventfd >= 0, "eventfd2: {eventfd}");
         assert!(
@@ -941,7 +941,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "sent");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let dup = call(&mut executor, &memory, libc::SYS_dup, [fd as u64, 0, 0, 0, 0, 0]);
         assert!(dup > i64::from(fd), "dup: {dup}");
         assert_eq!(
@@ -985,7 +985,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "peeked");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let (sender, receiver) =
             super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
         assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]), 1);
@@ -1007,7 +1007,7 @@ mod fd_authority_tests {
     fn an_unseen_discard_gives_a_pipe_reader_end_of_file() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         assert_eq!(
             call(&mut executor, &memory, libc::SYS_pipe2,
                  [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]),
@@ -1042,7 +1042,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "locked");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let host = host_fd(&executor.state, fd).unwrap();
         assert_eq!(unsafe { libc::flock(host, libc::LOCK_EX | libc::LOCK_NB) }, 0);
         let (sender, receiver) =
@@ -1089,7 +1089,7 @@ mod fd_authority_tests {
             let root = TestDir::new();
             let memory = super::pidfd_test_memory();
             let (state, fd) = state_with_file(&root, "unbounded");
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
             let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
             let (sender, _receiver) =
                 super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
@@ -1115,7 +1115,7 @@ mod fd_authority_tests {
         let mut state = test_state(&root.0);
         let (_outside, inside) = std::os::unix::net::UnixStream::pair().unwrap();
         state.insert_file(40, std::fs::File::from(std::os::fd::OwnedFd::from(inside)));
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         assert_eq!(
             call(
                 &mut executor,
@@ -1173,7 +1173,7 @@ mod fd_authority_tests {
         for sent_before in [true, false] {
             let root = TestDir::new();
             let memory = super::pidfd_test_memory();
-            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
             assert_eq!(
                 call(
                     &mut executor,
@@ -1251,7 +1251,7 @@ mod fd_authority_tests {
     fn a_right_that_may_leave_the_run_is_not_pinned() {
         let root = TestDir::new();
         let (state, fd) = state_with_file(&root, "exported");
-        let executor = ElfExecutor::new(state, false);
+        let executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let (outside, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let host = host_fd(&executor.state, fd).unwrap();
         let mut route = None;
@@ -1282,7 +1282,7 @@ mod fd_authority_tests {
             let root = TestDir::new();
             let memory = super::pidfd_test_memory();
             let (state, fd) = state_with_file(&root, "mixed");
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
             let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
             let (sender, _receiver) =
                 super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
@@ -1300,7 +1300,7 @@ mod fd_authority_tests {
     fn epoll_aliases_in_flight_keep_one_description() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]) as i32;
         let dup = call(&mut executor, &memory, libc::SYS_dup, [epoll as u64,0,0,0,0,0]) as i32;
         let description = executor.file_table.lock().unwrap().description(epoll).unwrap();
@@ -1320,7 +1320,7 @@ mod fd_authority_tests {
     fn a_peek_window_releases_the_pin_it_kept() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         assert_eq!(call(&mut executor, &memory, libc::SYS_pipe2, [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64,0,0,0,0]), 0);
         let mut ends=[0_u8;8]; memory.read_raw(super::PIDFD_TEST_PAIR,&mut ends).unwrap();
         let reader=i32::from_ne_bytes(ends[..4].try_into().unwrap());
@@ -1344,7 +1344,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "truncated");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
         assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
         let (result, rights, flags)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,0);
@@ -1367,7 +1367,7 @@ mod fd_authority_tests {
         let (mut state, fd) = state_with_file(&root, "outside");
         let (outside, inside) = std::os::unix::net::UnixStream::pair().unwrap();
         state.insert_file(40, std::fs::File::from(std::os::fd::OwnedFd::from(inside)));
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let description = executor.file_table.lock().unwrap().description(fd).unwrap();
         let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
         assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
@@ -1392,7 +1392,7 @@ mod fd_authority_tests {
     fn proc_aliases_in_flight_keep_one_description() {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
-        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         memory.write_raw(0x800, b"/proc/self/status\0").unwrap();
         let fd = call(&mut executor,&memory,libc::SYS_openat,[libc::AT_FDCWD as u64,0x800,libc::O_RDONLY as u64,0,0,0]) as i32;
         assert!(fd>=0,"open status: {fd}");
@@ -1414,7 +1414,7 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "closed");
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         assert_eq!(
             call(&mut executor, &memory, libc::SYS_fcntl, [fd as u64, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0]),
             0
@@ -1436,7 +1436,7 @@ mod fd_authority_tests {
         let mut state = test_state(&root.0);
         state.stdin = None;
         state.slots.remove(&0);
-        let mut executor = ElfExecutor::new(state, false);
+        let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         assert!(executor.file_table.lock().unwrap().closed_standard_fds().contains(&0));
         std::fs::write(root.0.join("zero"), "x").unwrap();
         memory.write_raw(0x800, b"zero\0").unwrap();

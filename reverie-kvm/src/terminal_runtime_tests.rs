@@ -370,7 +370,7 @@ fn terminal_exit_retires_only_current_identity_and_preserves_existing_status() {
         Some((libc::SYS_exit, 17, false)),
         Some((libc::SYS_exit_group, 37, true)),
     ] {
-        let mut leader = ElfExecutor::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
         let mut retired = leader.thread_child(7).unwrap();
         let _peer = leader.thread_child(8).unwrap();
         let probe = |tid| SyscallRequest::new(libc::SYS_tgkill as u64, [1, tid, 0, 0, 0, 0]);
@@ -449,7 +449,7 @@ fn parked_retirement_requires_current_permit_and_acknowledged_real_removal() {
         "wrong permit",
     ] {
         let cwd = std::env::current_dir().unwrap();
-        let mut executor = ElfExecutor::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
         executor.enable_signal_dequeues();
         let global = Arc::new(());
         let failure = RunFailure::new(&global);
@@ -558,7 +558,7 @@ fn parked_retirement_requires_current_permit_and_acknowledged_real_removal() {
 fn parked_retirement_rejects_reused_task_and_process_generations() {
     for separate_process in [false, true] {
         let cwd = std::env::current_dir().unwrap();
-        let leader = ElfExecutor::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
+        let leader = ElfExecutor::<GuestMemory>::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
         let mut old = if separate_process {
             leader.fork_child(3, false, false).unwrap()
         } else {
@@ -595,7 +595,7 @@ fn parked_retirement_rejects_reused_task_and_process_generations() {
         assert_eq!(old.signal_failure_context(), Some(context));
     }
     let cwd = std::env::current_dir().unwrap();
-    let mut executor = ElfExecutor::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(crate::executor::test_loaded_state_for_vm(&cwd), false);
     executor.enable_signal_dequeues();
     let site = executor.begin_signal_callback().unwrap();
     executor.retain_parked_effects(site).unwrap();

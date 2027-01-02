@@ -3990,7 +3990,7 @@ impl KvmBackend {
             // The Linux provider makes the forked child's mappings as
             // `dup_mmap` does: the stack window's inherited mappings kept
             // apart, and none locked.
-            ElfExecutor::inherit_mappings_in_forked_child(
+            ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(
                 &reverie_kvm_core::provider_memory::ProviderMemory(&child.memory),
             )?;
         }
@@ -10356,7 +10356,7 @@ mod tests {
     }
 
     fn test_executor() -> ElfExecutor {
-        ElfExecutor::new(
+        ElfExecutor::<GuestMemory>::new(
             crate::executor::test_loaded_state_for_vm(
                 &std::env::current_dir().expect("test current directory"),
             ),
@@ -10375,7 +10375,7 @@ mod tests {
                 crate::executor::test_loaded_state_for_vm(&std::env::current_dir().unwrap());
             // SAFETY: successful eventfd transfers one owned descriptor.
             state.stdin = Some(unsafe { File::from_raw_fd(raw) });
-            let mut executor = ElfExecutor::new(state, false);
+            let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
             let memory = &backend.memory;
             let alias =
                 executor.execute(&SyscallRequest::new(libc::SYS_dup as u64, [0; 6]), memory);
@@ -10444,7 +10444,7 @@ mod tests {
                 .unwrap();
             let state = parent.static_elf.take().unwrap();
             let lifecycle = state.task_lifecycle.clone();
-            let executor = ElfExecutor::new(state, false);
+            let executor = ElfExecutor::<GuestMemory>::new(state, false);
             let fd =
                 unsafe { libc::memfd_create(c"shared-fork-failure".as_ptr(), libc::MFD_CLOEXEC) };
             assert!(fd >= 0, "memfd setup: {}", std::io::Error::last_os_error());
@@ -10532,7 +10532,7 @@ mod tests {
                 parent
                     .install_static_elf(&minimal_test_elf(&[HLT]), "/bin/fork-transport")
                     .unwrap();
-                let leader = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+                let leader = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
                 let sibling = leader.thread_child(2).unwrap();
                 let initial = parent.vcpu.get_regs().unwrap();
                 let mut worker = KvmBackend::from_thread_state(
@@ -10656,7 +10656,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/fork-cursor")
             .unwrap();
-        let mut leader = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let mut leader = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let query = SyscallRequest::new(libc::SYS_brk as u64, [0, 0, 0, 0, 0, 0]);
         let initial = leader.execute(&query, &parent.memory);
         assert!(initial > 0);
@@ -10753,7 +10753,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/independent-mm")
             .unwrap();
-        let executor = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -10851,7 +10851,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/stack-window")
             .unwrap();
-        let executor = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -11044,7 +11044,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/fork-failure-identity")
             .unwrap();
-        let executor = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -11130,7 +11130,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/fork-family-reparenting")
             .unwrap();
-        let mut executor = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -11175,7 +11175,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/fork-family-detached")
             .unwrap();
-        let mut executor = ElfExecutor::new(parent.static_elf.take().unwrap(), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), true);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -11319,7 +11319,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&code), "/bin/fatal-process-memory")
             .unwrap();
-        let mut executor = ElfExecutor::new(parent.static_elf.take().unwrap(), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), true);
         match parent
             .vcpu
             .run()
@@ -11456,7 +11456,7 @@ mod tests {
                         "/page-fault-boundary",
                     )
                     .unwrap();
-                let mut executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+                let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
                 backend.thread_ownership = ThreadOwnership::Tool;
                 let mut registers = backend.vcpu.get_regs().unwrap();
                 registers.rcx = 0x7777;
@@ -11582,7 +11582,7 @@ mod tests {
                 "/page-fault-boundary",
             )
             .unwrap();
-        let executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+        let executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
         let mut registers = backend.vcpu.get_regs().unwrap();
         registers.rcx = 0x7777;
         registers.r11 = 0x8888;
@@ -11797,7 +11797,7 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&code), "/bin/fatal-process-memory")
             .unwrap();
-        let mut executor = ElfExecutor::new(parent.static_elf.take().unwrap(), true);
+        let mut executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), true);
         match parent
             .vcpu
             .run()
@@ -12966,7 +12966,7 @@ mod tests {
         // This fixture later enters Tool lifecycle hooks. Start accounting
         // before its manual first guest entry, just as the production runner does.
         backend.vcpu.track_clock().unwrap();
-        let mut executor = ElfExecutor::new(backend.static_elf.take().unwrap(), false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
         let frame_address = match backend
             .vcpu
             .run()
@@ -13958,7 +13958,7 @@ mod tests {
         parent
             .install_static_elf(&image, "/worker-exec-guard")
             .unwrap();
-        let leader = ElfExecutor::new(parent.static_elf.take().unwrap(), false);
+        let leader = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let mut executor = leader.thread_child(7).unwrap();
         let group = parent.thread_group.clone();
         let mut worker = KvmBackend::from_thread_state(
@@ -14208,7 +14208,7 @@ mod tests {
             .unwrap();
 
         let loaded = backend.static_elf.take().unwrap();
-        let mut executor = ElfExecutor::new(loaded, false);
+        let mut executor = ElfExecutor::<GuestMemory>::new(loaded, false);
         let request = SyscallRequest::new(
             libc::SYS_execve as u64,
             [path_address, argv_address, envp_address, 0, 0, 0],
@@ -14946,7 +14946,7 @@ mod tests {
         }
         // This creates a stopped VM only. No guest/vCPU is run by this control.
         let mut backend = KvmBackend::new(0x1_0000).expect("clear-TID path control requires KVM");
-        let mut executor = ElfExecutor::new(
+        let mut executor = ElfExecutor::<GuestMemory>::new(
             crate::executor::test_loaded_state_for_vm(std::path::Path::new("/")),
             false,
         );

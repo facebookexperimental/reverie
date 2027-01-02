@@ -283,7 +283,7 @@ fn caught_worker_driver_retires_after_pending_consumer_and_before_payload_resume
     let group = backend.thread_group.clone();
     let state = crate::executor::native_loaded_state(Path::new("/"));
     let lifecycle = state.task_lifecycle.clone();
-    let leader = ElfExecutor::new(state, false);
+    let leader = ElfExecutor::<GuestMemory>::new(state, false);
     let mut executor = leader.thread_child(2).unwrap();
     let global = Arc::new(());
     let run = crate::failure::RunFailure::new(&global);

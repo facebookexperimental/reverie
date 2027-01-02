@@ -44,7 +44,7 @@ fn pidfd_test_memory() -> GuestMemory {
 
 /// A process with a live child process `child_pid`.
 fn pidfd_test_family(root: &TestDir, child_pid: i32) -> (ElfExecutor, ElfExecutor) {
-    let parent = ElfExecutor::new(test_state(&root.0), false);
+    let parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let child = parent.fork_child(child_pid, false, false).unwrap();
     (parent, child)
 }
@@ -227,7 +227,7 @@ fn clock_getres_process_clock_of_a_synthesized_init_is_valid() {
     state.task_lifecycle = Arc::new(std::sync::Mutex::new(
         crate::elf::TaskLifecycleTable::with_root(3, 3, 3, true),
     ));
-    let mut executor = ElfExecutor::new(state, false);
+    let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     assert_eq!(cpu_clock_getres(&mut executor, &memory, 1, false), 0);
     assert_eq!(cpu_clock_getres(&mut executor, &memory, 3, false), 0);
     assert_eq!(
@@ -723,7 +723,7 @@ fn pidfd_getfd_duplicates_a_child_descriptor() {
     use std::os::fd::FromRawFd as _;
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut ends = [0; 2];
     // SAFETY: pipe writes two owned descriptors into `ends`.
     assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
@@ -969,7 +969,7 @@ fn pidfd_getfd_of_an_exited_child_is_esrch() {
 fn pidfd_getfd_of_the_callers_own_process_and_standard_descriptor() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let own_pid = parent.state.pid;
     let pidfd = pidfd_test_open(&mut parent, &memory, i64::from(own_pid), 0);
     assert!(pidfd >= 0, "pidfd_open of the caller itself: {pidfd}");
@@ -1266,7 +1266,7 @@ fn pidfd_getfd_duplicate_of_a_foreign_pidfd_keeps_its_record() {
 fn pidfd_getfd_child_born_with_its_creators_permitted_set() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     parent.state.credentials.capability_effective = 0;
     parent.state.credentials.capability_permitted = 0;
     let child = parent.fork_child(2, false, false).unwrap();
@@ -1297,7 +1297,7 @@ fn capset_publishes_only_the_calling_tasks_permitted_set() {
     const DATA: u64 = 0x200;
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let parent = ElfExecutor::new(test_state(&root.0), false);
+    let parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let mut worker = parent.thread_child(9).unwrap();
     let mut header = [0; 8];
     header[..4].copy_from_slice(&LINUX_CAPABILITY_VERSION_3.to_ne_bytes());
@@ -1532,7 +1532,7 @@ fn pidfd_getfd_keeps_a_siblings_change_in_the_unlocked_window() {
 fn pidfd_getfd_of_own_process_after_its_leader_exits_is_esrch() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let own_pid = parent.state.pid;
     let self_pidfd = pidfd_test_open(&mut parent, &memory, i64::from(own_pid), 0);
     assert!(self_pidfd >= 0, "pidfd_open of itself: {self_pidfd}");
@@ -1577,7 +1577,7 @@ fn pidfd_getfd_duplicates_a_child_standard_descriptor() {
 fn pidfd_getfd_self_signalfd_survives_a_sibling_close_after_capture() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     memory
         .write_raw(PIDFD_TEST_BYTE, &0_u64.to_ne_bytes())
         .unwrap();
@@ -1640,7 +1640,7 @@ fn pidfd_getfd_self_signalfd_survives_a_sibling_close_after_capture() {
 fn pidfd_getfd_self_signalfd_closed_before_capture_is_ebadf() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     memory
         .write_raw(PIDFD_TEST_BYTE, &0_u64.to_ne_bytes())
         .unwrap();
@@ -1695,7 +1695,7 @@ fn pidfd_getfd_self_signalfd_closed_before_capture_is_ebadf() {
 fn pidfd_getfd_self_signalfd_keeps_a_siblings_mask_update_after_capture() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     test_block_signal(&mut parent.state, libc::SIGUSR1);
     test_block_signal(&mut parent.state, libc::SIGUSR2);
     let mut usr1 = KernelSigset::default();
@@ -5238,7 +5238,7 @@ fn after_the_bound_of_epoll_rights_discarded_unreceived_a_send_of_an_epoll_fails
 fn epoll_bound_case() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
     assert!(epoll >= 0);
     for _ in 0..8 {
@@ -5350,7 +5350,7 @@ fn epolls_received_from_outside_the_run_have_identities_of_their_own_and_take_no
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let mut child = parent.fork_child(2, false, false).unwrap();
     let fd = pidfd_test_open(&mut parent, &memory, 2, 0);
     assert!(fd >= 0);
@@ -5778,7 +5778,7 @@ fn an_epoll_from_outside_received_in_two_messages_has_one_identity() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     let link = pidfd_test_shadow_link(&parent, pidfd);
@@ -6962,7 +6962,7 @@ fn reviewer_external_epoll_alias_keeps_registration_after_first_alias_closes() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     assert!(pidfd >= 0);
@@ -8787,7 +8787,7 @@ fn reviewer_external_queued_alias_keeps_registration_between_receives() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     let shadow = pidfd_test_shadow_link(&parent, pidfd);
@@ -8886,7 +8886,7 @@ fn reviewer_external_epoll_alias_survives_identity_pin_allocation_failure() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     // SAFETY: epoll_create1 has no pointer arguments.
@@ -9288,7 +9288,7 @@ fn reviewer_native_receiver_close_releases_exported_epoll_ownership() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let mut child = parent.fork_child(2, false, false).unwrap();
     // The target child need not retain the sender's socket. The epoll is
     // created only afterward, so no forked guest alias of it exists.
@@ -9385,7 +9385,7 @@ fn reviewer_closed_external_inner_epoll_leaves_no_outer_readiness() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let mut child = parent.fork_child(2, false, false).unwrap();
     pidfd_test_close(
         &mut child,
@@ -9482,7 +9482,7 @@ fn an_epoll_from_outside_the_run_takes_no_pidfd_through_any_alias() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     let link = pidfd_test_shadow_link(&parent, pidfd);
@@ -9699,7 +9699,7 @@ fn an_epoll_in_a_message_that_may_leave_the_run_is_refused_before_any_effect() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let _child = parent.fork_child(2, false, false).unwrap();
     let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
     let link = pidfd_test_shadow_link(&parent, pidfd);
@@ -9792,7 +9792,7 @@ fn a_socket_pair_whose_end_left_the_run_carries_no_epoll() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
     assert!(epoll >= 0);
     let (sender, receiver) =
@@ -9855,7 +9855,7 @@ fn an_epoll_from_outside_whose_pin_cannot_be_made_ends_the_run() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     // SAFETY: epoll_create1 has no memory arguments.
     let raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     assert!(raw >= 0);
@@ -10633,7 +10633,7 @@ fn reviewer_queued_epoll_cannot_escape_in_its_receiving_socket_and_leave_a_ghost
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let mut child = parent.fork_child(2, false, false).unwrap();
     pidfd_test_close(
         &mut child,
@@ -10799,7 +10799,7 @@ fn an_epoll_queued_two_sockets_deep_keeps_the_outer_socket_in_the_run() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let mut child = parent.fork_child(2, false, false).unwrap();
     pidfd_test_close(
         &mut child,
@@ -10939,7 +10939,7 @@ fn a_socket_pair_whose_end_left_inside_another_socket_carries_no_epoll() {
             )
             .is_empty()
     );
-    let mut parent = ElfExecutor::new(state, false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(state, false);
     let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
     assert!(epoll >= 0);
     let (sender, receiver) =
@@ -11013,7 +11013,7 @@ fn a_socket_pair_whose_end_left_inside_another_socket_carries_no_epoll() {
 fn a_socket_pair_end_received_after_no_guest_held_it_carries_no_epoll() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
-    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let mut parent = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
     let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
     assert!(epoll >= 0);
     let (kept, crossing) =
