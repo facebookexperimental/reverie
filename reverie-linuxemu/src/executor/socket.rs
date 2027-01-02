@@ -799,12 +799,7 @@ fn record_socket_pair<S: reverie::provider::AddressSpaceOwner>(
         .file_identity_table
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let [Some(first), Some(second)] = ends.map(|end| {
-        table
-            .objects
-            .get(&end)
-            .and_then(GuestFileIdentityEntry::identity)
-    }) else {
+    let [Some(first), Some(second)] = ends.map(|end| table.objects.get(&end)) else {
         return;
     };
     table
@@ -868,7 +863,6 @@ pub(super) fn sends_into_the_run(
     table
         .objects
         .get(&key)
-        .and_then(GuestFileIdentityEntry::identity)
         .is_some_and(|identity| std::ptr::eq(Arc::as_ptr(&identity), end.own.as_ptr()))
 }
 

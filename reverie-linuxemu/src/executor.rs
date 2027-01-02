@@ -44,7 +44,6 @@ use crate::bootstrap::BOOT_RESERVED_END;
 use crate::bootstrap::SegmentBase;
 use crate::elf::ExecInterpreter;
 use crate::elf::GuestFileIdentity;
-use crate::elf::GuestFileIdentityEntry;
 use crate::elf::IdentityTimestamps;
 use crate::elf::LoadedStaticElf;
 use crate::elf::RegularCreateDirectoryPolicy;
@@ -921,7 +920,7 @@ pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(
         file_identity_table: Arc::new(std::sync::Mutex::new(crate::elf::GuestFileIdentityTable {
             next_inode: 0x2100_0000,
             next_ofd_id: 1,
-            objects: std::collections::BTreeMap::new(),
+            objects: Default::default(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
             description_transfers: Vec::new(),
@@ -23496,13 +23495,51 @@ mod tests {
             .file_identity_table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(table.objects.len(), 2);
-        assert!(
-            table
-                .objects
-                .values()
-                .all(|entry| matches!(entry, GuestFileIdentityEntry::Persistent(_)))
+        assert_eq!(table.objects.counts(), (2, 0));
+    }
+
+    /// A run keeps an identity for every linked file it has had open. The
+    /// calls that make or close a descriptor don't go through them, or each
+    /// would take longer with every file that a long build has opened.
+    #[test]
+    fn a_call_on_a_descriptor_looks_at_no_linked_file() {
+        const FILES: usize = 100;
+        const PIPE: u64 = 0x200;
+
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        for index in 0..FILES {
+            let name = format!("linked-{index}");
+            std::fs::write(root.0.join(&name), b"payload").unwrap();
+            let fd = open_readonly(&mut memory, &mut state, &name);
+            assert_eq!(close(&mut state, fd as u64), 0);
+        }
+        let counts = |state: &LoadedStaticElf| {
+            let table = state.file_identity_table.lock().unwrap();
+            (table.objects.counts(), table.objects.looked_at)
+        };
+        assert_eq!(counts(&state), ((FILES, 0), 0));
+
+        // A pipe's identity ends with its descriptors. So while it's there,
+        // each call looks at it, and at nothing else.
+        let pipe = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_pipe2,
+            [PIPE, 0, 0, 0, 0, 0],
         );
+        assert_eq!(pipe, 0);
+        let ends: [libc::c_int; 2] = read_struct(&memory, PIPE);
+        let fd = open_readonly(&mut memory, &mut state, "linked-0");
+        let (identities, looked_at) = counts(&state);
+        assert_eq!(identities, (FILES, 1));
+        for fd in [fd as u64, ends[0] as u64, ends[1] as u64] {
+            assert_eq!(close(&mut state, fd), 0);
+        }
+        let (identities, after) = counts(&state);
+        assert_eq!(identities, (FILES, 0));
+        assert_eq!(after - looked_at, 3, "one look at the pipe for each close");
     }
 
     #[test]
@@ -23563,6 +23600,38 @@ mod tests {
                 .objects
                 .is_empty()
         );
+    }
+
+    /// A deleted file is still the same file as long as a descriptor holds it,
+    /// also for the process that receives such a descriptor in a message.
+    #[test]
+    fn a_deleted_file_keeps_its_identity_until_its_last_descriptor_closes() {
+        const PATH: u64 = 0x100;
+
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        std::fs::write(root.0.join("deleted"), b"payload").unwrap();
+        let fd = open_readonly(&mut memory, &mut state, "deleted") as libc::c_int;
+        let inode = synthetic_guest_fd_object_inode(&state, fd);
+        write_c_string(&mut memory, PATH, "deleted");
+        let unlink = [PATH, 0, 0, 0, 0, 0];
+        let unlinked = syscall_result(&mut memory, &mut state, libc::SYS_unlink, unlink);
+        assert_eq!(unlinked, 0);
+        let [sender, receiver] = guest_datagram_pair(&mut memory, &mut state);
+        assert_eq!(
+            send_guest_rights(&mut memory, &mut state, sender, &[fd]),
+            1
+        );
+        let (_, _, received) =
+            receive_guest_rights(&mut memory, &mut state, receiver, RIGHTS_CONTROL_CAPACITY);
+        assert_eq!(received.len(), 1);
+        assert_eq!(synthetic_guest_fd_object_inode(&state, received[0]), inode);
+        for fd in [fd, received[0], sender, receiver] {
+            guest_close(&mut memory, &mut state, fd);
+        }
+        let table = state.file_identity_table.lock().unwrap();
+        assert_eq!(table.objects.counts(), (0, 0));
     }
 
     #[test]

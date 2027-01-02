@@ -2091,7 +2091,7 @@ pub(super) fn cleanup_fd_object_inodes<S: reverie::provider::AddressSpaceOwner>(
         .file_identity_table
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table.objects.retain(|_, entry| entry.is_live());
+    table.objects.drop_ended();
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review link-removal identity lifecycle tracking.
@@ -2113,16 +2113,8 @@ pub(super) fn downgrade_file_identity<S: reverie::provider::AddressSpaceOwner>(
         .file_identity_table
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = table.objects.get_mut(&key) {
-        let weak = match entry {
-            GuestFileIdentityEntry::Persistent(identity) => Some(Arc::downgrade(identity)),
-            GuestFileIdentityEntry::Ephemeral(_) => None,
-        };
-        if let Some(weak) = weak {
-            *entry = GuestFileIdentityEntry::Ephemeral(weak);
-        }
-    }
-    table.objects.retain(|_, entry| entry.is_live());
+    table.objects.downgrade(key);
+    table.objects.drop_ended();
 }
 
 /// Finds or allocates the identity of a host object the backend just made or
@@ -2181,12 +2173,8 @@ fn allocate_fd_object_identity<S: reverie::provider::AddressSpaceOwner>(
         .file_identity_table
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table.objects.retain(|_, entry| entry.is_live());
-    if let Some(identity) = table
-        .objects
-        .get(&key)
-        .and_then(GuestFileIdentityEntry::identity)
-    {
+    table.objects.drop_ended();
+    if let Some(identity) = table.objects.get(&key) {
         // A backend-made carrier is created just before its insertion, so no
         // live identity can already name it. Refuse rather than report the
         // carrier's timestamps through an identity of another class.
@@ -2207,12 +2195,13 @@ fn allocate_fd_object_identity<S: reverie::provider::AddressSpaceOwner>(
     // only while a descriptor in any forked state holds a strong identity. A
     // carrier's class must end with the carrier, so that a later object at a
     // reused host inode never inherits it.
-    let entry = if persistent && timestamps == IdentityTimestamps::Host {
-        GuestFileIdentityEntry::Persistent(identity.clone())
+    if persistent && timestamps == IdentityTimestamps::Host {
+        table.objects.insert_persistent(key, identity.clone());
     } else {
-        GuestFileIdentityEntry::Ephemeral(Arc::downgrade(&identity))
-    };
-    table.objects.insert(key, entry);
+        table
+            .objects
+            .insert_ephemeral(key, Arc::downgrade(&identity));
+    }
     Ok(identity)
 }
 

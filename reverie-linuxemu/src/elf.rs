@@ -331,30 +331,84 @@ pub enum IdentityTimestamps {
     ProcSnapshot,
 }
 
+/// What names a host object while it lives: its device and inode numbers.
+pub(crate) type HostObject = (libc::dev_t, libc::ino_t);
+
 // TODO-HUMAN-REVIEW(PR-136): Review the identity entry lifetime API.
-#[derive(Debug)]
-pub enum GuestFileIdentityEntry {
-    Persistent(std::sync::Arc<GuestFileIdentity>),
-    Ephemeral(std::sync::Weak<GuestFileIdentity>),
+/// The identities of the objects that the run's descriptors name.
+///
+/// A file with a name keeps its identity for the whole run, since a guest can
+/// open it again. So there's an entry for each file the run ever had open. The
+/// identity of anything else, such as a pipe, a socket or a deleted file, ends
+/// with its last descriptor. Every call that makes or closes a descriptor
+/// drops the ones that have ended, so they have a map of their own. In one map
+/// with the files, each such call would take longer with every file the run
+/// has opened.
+#[derive(Debug, Default)]
+pub struct ObjectIdentities {
+    persistent: std::collections::BTreeMap<HostObject, std::sync::Arc<GuestFileIdentity>>,
+    ephemeral: std::collections::BTreeMap<HostObject, std::sync::Weak<GuestFileIdentity>>,
+    /// How many entries [`Self::drop_ended`] has looked at.
+    #[cfg(test)]
+    pub(crate) looked_at: usize,
 }
 
-impl GuestFileIdentityEntry {
-    // TODO-HUMAN-REVIEW(PR-136): Review identity entry lifetime accessors.
-    pub(crate) fn identity(&self) -> Option<std::sync::Arc<GuestFileIdentity>> {
-        match self {
-            Self::Persistent(identity) => Some(identity.clone()),
-            Self::Ephemeral(identity) => identity.upgrade(),
+impl ObjectIdentities {
+    /// The identity of `object`, while it has one.
+    pub(crate) fn get(&self, object: &HostObject) -> Option<std::sync::Arc<GuestFileIdentity>> {
+        match self.persistent.get(object) {
+            Some(identity) => Some(identity.clone()),
+            None => self.ephemeral.get(object)?.upgrade(),
         }
     }
 
-    // TODO-HUMAN-REVIEW(PR-136): Review identity entry liveness checks.
-    pub(crate) fn is_live(&self) -> bool {
-        self.identity().is_some()
+    /// Gives `object` an identity that stays when its last descriptor closes.
+    pub(crate) fn insert_persistent(
+        &mut self,
+        object: HostObject,
+        identity: std::sync::Arc<GuestFileIdentity>,
+    ) {
+        self.persistent.insert(object, identity);
+    }
+
+    /// Gives `object` an identity that ends with the last holder of it.
+    pub(crate) fn insert_ephemeral(
+        &mut self,
+        object: HostObject,
+        identity: std::sync::Weak<GuestFileIdentity>,
+    ) {
+        self.ephemeral.insert(object, identity);
+    }
+
+    /// Lets the identity of `object` end with the last holder of it.
+    pub(crate) fn downgrade(&mut self, object: HostObject) {
+        if let Some(identity) = self.persistent.remove(&object) {
+            self.ephemeral
+                .insert(object, std::sync::Arc::downgrade(&identity));
+        }
+    }
+
+    /// Drops the identities that have ended. Only ephemeral ones can.
+    pub(crate) fn drop_ended(&mut self) {
+        #[cfg(test)]
+        {
+            self.looked_at += self.ephemeral.len();
+        }
+        self.ephemeral
+            .retain(|_, identity| identity.strong_count() != 0);
+    }
+
+    /// How many persistent and how many ephemeral identities there are.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.persistent.len(), self.ephemeral.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.counts() == (0, 0)
     }
 }
-
-/// What names a host object while it lives: its device and inode numbers.
-pub(crate) type HostObject = (libc::dev_t, libc::ino_t);
 
 /// One end of a Unix socket pair the run made: its own identity, its
 /// peer's, and its peer's host object. The host object still names the peer
@@ -373,7 +427,7 @@ pub struct GuestFileIdentityTable {
     pub next_inode: u64,
     /// The next open description identity (`OfdId`), never reused.
     pub next_ofd_id: u64,
-    pub objects: std::collections::BTreeMap<(libc::dev_t, libc::ino_t), GuestFileIdentityEntry>,
+    pub objects: ObjectIdentities,
     /// Read-time procfs descriptions sent with SCM_RIGHTS and not yet received,
     /// keyed by their pinned backing memfd.
     pub proc_transfers:
@@ -2690,7 +2744,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
             let mut table = file_identity_table
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            table.objects.retain(|_, entry| entry.is_live());
+            table.objects.drop_ended();
         }
         let mut closed_standard_fds = previous.closed_standard_fds;
         if cloexec_fds.contains(&libc::STDIN_FILENO) {
@@ -3838,7 +3892,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         file_identity_table: std::sync::Arc::new(std::sync::Mutex::new(GuestFileIdentityTable {
             next_inode: 0x2100_0000,
             next_ofd_id: 1,
-            objects: std::collections::BTreeMap::new(),
+            objects: ObjectIdentities::default(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
             description_transfers: Vec::new(),
