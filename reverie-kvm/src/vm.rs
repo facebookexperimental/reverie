@@ -2480,6 +2480,8 @@ pub(crate) struct ExecImage<'a> {
     pub(crate) image: &'a [u8],
     pub(crate) argv: &'a [String],
     pub(crate) envp: &'a [String],
+    /// The checked plan, installed as it is where the exec made one.
+    pub(crate) plan: Option<Box<crate::elf::ExecPlan>>,
 }
 
 impl KvmBackend {
@@ -3724,6 +3726,7 @@ impl KvmBackend {
             image,
             argv,
             envp,
+            plan,
         } = image;
         // A vfork child's window ends at its exec, at Linux's
         // exec_mm_release(): its changes to private memory go back to the
@@ -3740,17 +3743,22 @@ impl KvmBackend {
         let (executable_path, executable_file) = executable;
         // The image is a mapping of the file the exec opened, as the
         // process's memory map lists it (`elf::load_static_elf_image_of`).
-        let mut loaded = load_static_elf_image_of(
-            &mut self.memory,
-            image,
-            executable_file.clone(),
-            interpreter,
-            execfn,
-            &argv,
-            &envp,
-            executor.fs_context(),
-            executor.extension_table().clone(),
-        )?;
+        let mut loaded = match plan {
+            // The plan the exec checked, stack bytes and random bytes
+            // included: installation chooses nothing again.
+            Some(plan) => crate::elf::install_checked_exec_plan(&mut self.memory, *plan)?,
+            None => load_static_elf_image_of(
+                &mut self.memory,
+                image,
+                executable_file.clone(),
+                interpreter,
+                execfn,
+                &argv,
+                &envp,
+                executor.fs_context(),
+                executor.extension_table().clone(),
+            )?,
+        };
         debug_assert!(
             Arc::ptr_eq(loaded.extension_table(), executor.extension_table()),
             "exec must pass the caller's table"
@@ -4755,6 +4763,7 @@ impl KvmBackend {
                 image,
                 argv,
                 envp,
+                plan,
             } => {
                 if self.is_guest_thread {
                     return Err(Error::GuestThreadExecUnsupported);
@@ -4786,6 +4795,7 @@ impl KvmBackend {
                         image: &image,
                         argv: &argv,
                         envp: &envp,
+                        plan,
                     },
                 );
                 self.thread_group.rearm_after_exec();
@@ -10266,6 +10276,7 @@ mod tests {
             image: Vec::new(),
             argv: Vec::new(),
             envp: Vec::new(),
+            plan: None,
         };
 
         assert!(matches!(
@@ -10390,6 +10401,7 @@ mod tests {
             image: Vec::new(),
             argv: Vec::new(),
             envp: Vec::new(),
+            plan: None,
         }
     }
 
@@ -13507,6 +13519,7 @@ mod tests {
                             image: &minimal_test_elf(&[HLT]),
                             argv: &["/page-zero-exec".to_owned()],
                             envp: &[],
+                            plan: None,
                         },
                     )
                     .unwrap();
@@ -14407,6 +14420,7 @@ mod tests {
                 image,
                 argv: vec!["/worker-exec-guard".to_owned()],
                 envp: Vec::new(),
+                plan: None,
             },
             park_syscall_return,
         );
@@ -14702,6 +14716,7 @@ mod tests {
             image,
             argv,
             envp,
+            plan: _,
         } = action
         else {
             panic!("the preflight scheduled an exec");
@@ -14718,6 +14733,8 @@ mod tests {
             image,
             argv,
             envp,
+            // No plan either: the reload itself is what's forced to fail.
+            plan: None,
         };
         let sentinel_address = stack_bottom + PAGE_SIZE;
         const SENTINEL: [u8; 16] = *b"old-image-state!";

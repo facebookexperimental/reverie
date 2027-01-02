@@ -881,6 +881,33 @@ fn an_exec_of_a_malformed_image_is_enoexec_with_the_caller_untouched() {
         let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
         let identity = (executor.state.pid, executor.state.tid);
         let retained = executor.state.executable_image.clone();
+        // A descriptor and a signal disposition the refusal must leave
+        // exactly as they were, beside the memory below.
+        executor
+            .state
+            .insert_file(7, std::fs::File::open(&path).unwrap());
+        executor
+            .state
+            .set_cloexec(7, true)
+            .expect("the descriptor is open");
+        let entry = executor.state.entry(7).cloned().unwrap();
+        executor
+            .state
+            .process_signals
+            .lock()
+            .unwrap()
+            .dispositions
+            .insert(
+                libc::SIGUSR1,
+                crate::signal::KernelSigaction {
+                    handler: 0x401000,
+                    ..Default::default()
+                },
+            );
+        let signals_before = format!(
+            "{:?}",
+            executor.state.process_signals.lock().unwrap().dispositions
+        );
 
         let result = executor.execute_process_action(&request, &memory);
 
@@ -902,6 +929,19 @@ fn an_exec_of_a_malformed_image_is_enoexec_with_the_caller_untouched() {
         assert!(
             Arc::ptr_eq(&executor.state.executable_image, &retained),
             "{name}: the retained image changed"
+        );
+        assert!(
+            Arc::ptr_eq(executor.state.entry(7).unwrap(), &entry)
+                && executor.state.cloexec(7),
+            "{name}: the descriptors changed"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                executor.state.process_signals.lock().unwrap().dispositions
+            ),
+            signals_before,
+            "{name}: the signal state changed"
         );
     }
 }

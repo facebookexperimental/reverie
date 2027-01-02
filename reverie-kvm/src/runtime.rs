@@ -2231,6 +2231,7 @@ where
                             image,
                             argv,
                             envp,
+                            plan,
                         } => {
                             self.backend.exec_process(
                                 self.executor,
@@ -2241,6 +2242,7 @@ where
                                     image: &image,
                                     argv: &argv,
                                     envp: &envp,
+                                    plan,
                                 },
                             )?;
                             self.executor.record_staged_exec();

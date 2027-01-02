@@ -147,6 +147,7 @@ fn exec_process_discards_a_staged_fs_base() {
                 image: &crate::vm::minimal_test_elf(&[0xf4]),
                 argv: &["/bin/segment-slot-exec".to_owned()],
                 envp: &[],
+                plan: None,
             },
         )
         .unwrap();

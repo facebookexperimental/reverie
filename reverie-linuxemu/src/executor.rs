@@ -457,6 +457,9 @@ pub enum ProcessAction {
         image: Vec<u8>,
         argv: Vec<String>,
         envp: Vec<String>,
+        /// What planning checked, which the backend installs as it is.
+        /// `None` only where a fixture staged the action by hand.
+        plan: Option<Box<crate::elf::ExecPlan>>,
     },
 }
 
@@ -25860,6 +25863,7 @@ mod tests {
                 image: Vec::new(),
                 argv: Vec::new(),
                 envp: Vec::new(),
+                plan: None,
             });
             let observed = observe_unlocked_retirement(&f.executor);
             f.executor.release_files_on_exit();

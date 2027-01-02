@@ -396,6 +396,7 @@ fn process_alarm_signal_receiver_lifetime_and_process_actions_refuse_before_muta
                     image: Vec::new(),
                     argv: Vec::new(),
                     envp: Vec::new(),
+                    plan: None,
                 });
                 (Unsupported, Errno::ENOSYS)
             }

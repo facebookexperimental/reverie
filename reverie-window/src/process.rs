@@ -464,22 +464,31 @@ impl Process {
                 image,
                 argv,
                 envp,
+                plan,
             } => {
                 self.executor.prepare_parent_death_exec()?;
                 let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let envp: Vec<&str> = envp.iter().map(String::as_str).collect();
                 let mut memory = self.memory.empty_like()?;
-                let mut loaded = load_static_elf_image_of(
-                    &mut memory,
-                    &image,
-                    executable_file.clone(),
-                    interpreter.as_ref(),
-                    execfn.as_deref(),
-                    &argv,
-                    &envp,
-                    self.executor.fs_context(),
-                    self.executor.extension_table().clone(),
-                )?;
+                let mut loaded = match plan {
+                    // The plan the exec checked, with its 64 MiB of
+                    // host stack room and starting step: installation
+                    // chooses nothing again.
+                    Some(plan) => {
+                        reverie_linuxemu::elf::install_checked_exec_plan(&mut memory, *plan)?
+                    }
+                    None => load_static_elf_image_of(
+                        &mut memory,
+                        &image,
+                        executable_file.clone(),
+                        interpreter.as_ref(),
+                        execfn.as_deref(),
+                        &argv,
+                        &envp,
+                        self.executor.fs_context(),
+                        self.executor.extension_table().clone(),
+                    )?,
+                };
                 loaded.executable_path = executable_file
                     .as_deref()
                     .and_then(opened_path)

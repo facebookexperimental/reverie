@@ -332,6 +332,7 @@ pub(crate) mod entry_action_tests {
                     image: minimal_test_elf(&code),
                     argv: vec!["/bin/entry-action-new".to_owned()],
                     envp: vec![],
+                    plan: None,
                 }
             }
         }

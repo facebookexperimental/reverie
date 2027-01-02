@@ -55,7 +55,9 @@ use reverie::provider::exec::BINPRM_BUF_SIZE;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;
 use reverie::provider::exec::ImageKind;
+use reverie::provider::exec::ExecLayout;
 use reverie::provider::exec::ImagePlan;
+use reverie::provider::exec::PlannedStack;
 use reverie::provider::exec::MainPlacement;
 use reverie::provider::exec::RelocatedImagePlan;
 use reverie::provider::exec::ScriptFailure;
@@ -3061,6 +3063,59 @@ pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
         .map_err(image_error)
 }
 
+/// Everything planning checked and chose, which installation only
+/// writes: the layout and arena, the stack bytes with their 16 random
+/// bytes, the opened files and the image copy. It names no memory, so
+/// an exec action can carry it to whichever backend commits it.
+pub struct ExecPlan {
+    elf: ImagePlan,
+    layout: ExecLayout,
+    arena: ArenaPlan,
+    pie_window: Option<PieWindow>,
+    linux: Option<LinuxLayout>,
+    boot: BootMap,
+    headers: std::ops::Range<usize>,
+    program_headers_address: u64,
+    entry_point: u64,
+    min_break: u64,
+    stack: PlannedStack,
+    stack_room: u64,
+    stack_mapped: u64,
+    user_end: u64,
+    memory_end: u64,
+    stack_top: u64,
+    image: std::sync::Arc<Vec<u8>>,
+    interpreter_image: Option<Vec<u8>>,
+    image_identity: Option<MappingIdentity>,
+    interpreter_identity: Option<MappingIdentity>,
+    executable_file: Option<Arc<File>>,
+    cwd_path: PathBuf,
+    cwd_fd: File,
+    executable_path: PathBuf,
+    thread_name: [u8; TASK_COMM_LEN],
+    argv0: Vec<u8>,
+    launcher: crate::credentials::LauncherCredentials,
+    capabilities: crate::credentials::CapabilitySets,
+    regular_create_directory_policy: RegularCreateDirectoryPolicy,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
+}
+
+impl ExecPlan {
+    /// The stack bytes installation will write, random bytes included.
+    pub fn stack_bytes(&self) -> &[u8] {
+        self.stack.bytes()
+    }
+    pub fn stack_pointer(&self) -> u64 {
+        self.stack.pointer()
+    }
+    pub fn stack_room(&self) -> u64 {
+        self.stack_room
+    }
+    pub fn stack_mapped(&self) -> u64 {
+        self.stack_mapped
+    }
+}
+
 /// Check an exec image's whole plan without writing guest memory.
 ///
 /// This runs the loader's own planning path and stops before
@@ -3084,10 +3139,10 @@ pub fn plan_static_elf_image_of<
     envp: &[&str],
     fs_context: &FsContext,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-) -> Result<()> {
+) -> Result<ExecPlan> {
     let mut memory = memory.clone();
     let script_name = execfn.map(|name| String::from_utf8_lossy(name).into_owned());
-    load_executable(
+    plan_executable(
         &mut memory,
         image,
         execfn,
@@ -3098,9 +3153,7 @@ pub fn plan_static_elf_image_of<
         executable_file,
         InterpreterSource::Resolved(interpreter),
         table,
-        false,
-    )?;
-    Ok(())
+    )
 }
 
 /// [`load_static_elf_with_execfn`] for `image` read from `executable_file`,
@@ -3415,12 +3468,45 @@ fn read_file_image(file: &File) -> std::io::Result<Vec<u8>> {
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review recursive script interpreter loading.
-#[allow(clippy::too_many_arguments)]
 /// `script_name` is the name of the file `image` came from, as the kernel
 /// passes it to a `#!` interpreter (bprm->interp): the exec filename, then
 /// each interpreter's name as its script's `#!` line gives it. `None` keeps
 /// the older rule: the retained file's path, else `argv[0]` resolved.
+#[allow(clippy::too_many_arguments)]
 fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+    memory: &mut S,
+    image: &[u8],
+    execfn: Option<&[u8]>,
+    script_name: Option<&str>,
+    argv: &[&str],
+    envp: &[&str],
+    cwd: CwdSource<'_>,
+    executable_file: Option<Arc<File>>,
+    interpreter_source: InterpreterSource<'_>,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
+    _install: bool,
+) -> Result<Option<LoadedStaticElf<S>>> {
+    // A vfork child takes its own stack-window record before anything
+    // can fail, as the loader always did: a refused load then leaves
+    // the parent's record alone, whatever planning decides.
+    memory.view().detach_stack_window_watch();
+    let plan = plan_executable(
+        memory,
+        image,
+        execfn,
+        script_name,
+        argv,
+        envp,
+        cwd,
+        executable_file,
+        interpreter_source,
+        table,
+    )?;
+    Ok(Some(install_exec_plan(memory, plan)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
@@ -3431,8 +3517,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     mut executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-    install: bool,
-) -> Result<Option<LoadedStaticElf<S>>> {
+) -> Result<ExecPlan> {
     // A vfork child that shares its parent's stack-window record
     // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
     // before anything can fail. Planning refuses an image before the loader
@@ -3441,9 +3526,6 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     // than in `begin_image` after planning, is what keeps a refused exec out
     // of the parent's list, as Linux leaves the parent's mappings alone when
     // its child's exec fails.
-    if install {
-        memory.view().detach_stack_window_watch();
-    }
     let argv0 = *argv
         .first()
         .ok_or_else(|| Error::UnsupportedElf("argv must contain at least argv[0]".to_string()))?;
@@ -3532,8 +3614,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         }
     }
 
-    let staged_interpreter;
-    let (interpreter_image, interpreter_file) = match (
+    let (interpreter_image, interpreter_file): (Option<Vec<u8>>, Option<Arc<File>>) = match (
         elf.interpreter_path(image).map_err(image_error)?,
         interpreter_source,
     ) {
@@ -3546,11 +3627,10 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         (Some(path), InterpreterSource::HostPath) => {
             let limit = Some(MAX_INTERPRETER_BYTES);
             let (image, file) = read_interpreter(&cwd.path().join(path), limit)?;
-            staged_interpreter = image;
-            (Some(staged_interpreter.as_slice()), Some(file))
+            (Some(image), Some(file))
         }
         (Some(path), InterpreterSource::Resolved(Some(resolved))) if resolved.path == path => {
-            (Some(resolved.image.as_slice()), Some(resolved.file.clone()))
+            (Some(resolved.image.clone()), Some(resolved.file.clone()))
         }
         (Some(path), InterpreterSource::Resolved(_)) => {
             return Err(Error::UnsupportedElf(format!(
@@ -3562,6 +3642,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         crate::executor::mapping_list::MappedObject::file(file, &segment_shapes(&elf))
     });
     let interpreter = interpreter_image
+        .as_deref()
         .map(|interpreter_image| -> Result<_> {
             let interpreter = planned(interpreter_image, ImageKind::Interpreter)?;
             if !interpreter.is_position_independent() {
@@ -3698,7 +3779,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         main,
         interpreter
             .as_ref()
-            .map(|(elf, _, _)| (interpreter_image.unwrap_or_default(), elf)),
+            .map(|(elf, _, _)| (interpreter_image.as_deref().unwrap_or_default(), elf)),
         space,
         stack_addresses,
         boot.reserved_end,
@@ -3764,6 +3845,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     );
 
     let argv0 = argv0.as_bytes().to_vec();
+    let stack_mapped = user_space.stack_at_start(user_end - stack.pointer())?;
 
     // The guest starts with what a child of this process has after exec. An
     // in-guest exec replaces these with its caller's, put through the same
@@ -3781,9 +3863,102 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     // allocate the copy refuses only an image Linux would load.
     let executable_image = copy_image(image)?;
     let regular_create_directory_policy = initialize_regular_create_directory_policy()?;
-    if !install {
-        return Ok(None);
+    Ok(ExecPlan {
+        elf,
+        layout,
+        arena,
+        pie_window,
+        linux,
+        boot,
+        headers,
+        program_headers_address,
+        entry_point,
+        min_break,
+        stack,
+        stack_room: user_space.stack_room,
+        stack_mapped,
+        user_end,
+        memory_end,
+        stack_top,
+        image: executable_image,
+        interpreter_image,
+        image_identity,
+        interpreter_identity,
+        executable_file,
+        cwd_path: cwd.path().to_owned(),
+        cwd_fd,
+        executable_path,
+        thread_name,
+        argv0,
+        launcher,
+        capabilities,
+        regular_create_directory_policy,
+        table,
+    })
+}
+
+/// Installs a checked plan under the layout guard, clearing user
+/// access where installation fails, as the ordinary load does. The
+/// guard stays outside `install_exec_plan`, whose other caller
+/// already holds it.
+pub fn install_checked_exec_plan<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
+    memory: &mut S,
+    plan: ExecPlan,
+) -> Result<LoadedStaticElf<S>> {
+    let owner = memory.clone();
+    let owner_view = owner.view();
+    let _transaction = reverie::provider::Mappings::begin_edit(&owner_view);
+    let result = install_exec_plan(memory, plan);
+    if result.is_err() {
+        memory.view().clear_access();
     }
+    result
+}
+
+/// Installs a plan exactly as planning checked it. The caller owns the
+/// point of no return: a failure here is the backend's, never a guest
+/// answer, since every guest-visible refusal happened in planning.
+pub fn install_exec_plan<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+    memory: &mut S,
+    plan: ExecPlan,
+) -> Result<LoadedStaticElf<S>> {
+    let ExecPlan {
+        elf,
+        layout,
+        arena,
+        pie_window,
+        linux,
+        boot,
+        headers,
+        program_headers_address,
+        entry_point,
+        min_break,
+        stack,
+        stack_room,
+        stack_mapped,
+        user_end,
+        memory_end,
+        stack_top,
+        image: executable_image,
+        interpreter_image,
+        image_identity,
+        interpreter_identity,
+        executable_file,
+        cwd_path,
+        cwd_fd,
+        executable_path,
+        thread_name,
+        argv0,
+        launcher,
+        capabilities,
+        regular_create_directory_policy,
+        table,
+    } = plan;
+    let image = &executable_image;
+    let view = memory.view();
+    memory.view().detach_stack_window_watch();
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
     // it; identity addresses are already physical.
@@ -3810,7 +3985,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         if let Some(interpreter) = layout.interpreter() {
             install_segments(
                 &view,
-                interpreter_image.unwrap_or_default(),
+                interpreter_image.as_deref().unwrap_or_default(),
                 interpreter,
                 &|user| mmap_window.physical(user),
                 interpreter_identity.as_ref(),
@@ -3834,21 +4009,18 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)
             .map_err(Into::into)?;
     }
-    let stack_mapped = user_space.stack_at_start(user_end - stack.pointer())?;
     view.reserve_backing(
         memory_end - stack_mapped,
         stack_mapped,
         reverie::provider::Reserved::Stack,
     )
     .map_err(Into::into)?;
-    let stack_window = view
-        .map_stack_window(user_space.stack_room)
-        .map_err(Into::into)?;
+    let stack_window = view.map_stack_window(stack_room).map_err(Into::into)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
     assert_eq!(
-        stack_window.get() + (user_space.stack_room - STACK_LIMIT),
+        stack_window.get() + (stack_room - STACK_LIMIT),
         layout.stack().start
     );
     write_user_stack(&view, stack.pointer(), stack.bytes())?;
@@ -3882,7 +4054,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     let private_copy_gate = crate::executor::PrivateCopyGate::default();
     // Before the guest has a descriptor, whatever it opens later.
     crate::executor::mapping_list::comparison_probe();
-    Ok(Some(LoadedStaticElf {
+    Ok(LoadedStaticElf {
         entry_point,
         stack_pointer,
         stack_executable,
@@ -3896,7 +4068,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         executable_file,
         executable_image,
         argv0,
-        fs_context: FsContext::new(cwd.path().to_owned(), cwd_fd, launcher.umask),
+        fs_context: FsContext::new(cwd_path, cwd_fd, launcher.umask),
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
         stdin: None,
@@ -3938,7 +4110,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
             crate::credentials::ResourceLimits::from_launcher(table.identity().is_some())
-                .with_stack_room(user_space.stack_room),
+                .with_stack_room(stack_room),
         )),
         dumpable: true,
         // The signals the launcher ignored stay ignored, as across exec.
@@ -3986,7 +4158,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             socket_peers: std::collections::BTreeMap::new(),
             route_reliances: std::collections::BTreeMap::new(),
         })),
-    }))
+    })
 }
 
 /// The name (`comm`) Linux gives a task that execs the filename `execfn`,
@@ -4993,7 +5165,7 @@ mod tests {
                             )
                             .map(|_| ())
                         }));
-                        let plan = plan.map_err(|e| e.to_string());
+                        let plan = plan.map(|_| ()).map_err(|e| e.to_string());
                         let load = match load {
                             Ok(load) => load.map_err(|e| e.to_string()),
                             Err(_) => Err("PANIC".to_owned()),
@@ -5040,6 +5212,93 @@ mod tests {
             counts.keys().any(|text| text.starts_with("both load")),
             "every generated image was refused, so the test compared nothing"
         );
+    }
+
+
+    #[test]
+    fn a_failed_plan_install_clears_user_access() {
+        use reverie::provider::AddressSpaceOwner as _;
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let loaded = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["old"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        let plan = plan_static_elf_image_of(
+            &memory,
+            &test_static_elf(&[0xcc]),
+            None,
+            None,
+            Some(b"new"),
+            &["new"],
+            &[],
+            &loaded.fs_context,
+            std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+        )
+        .unwrap();
+        // A memory too small for the checked layout makes installation
+        // fail after planning, which no guest refusal can do.
+        let mut small = GuestMemory::new(0, 12 << 20).unwrap();
+        assert!(install_checked_exec_plan(&mut small, plan).is_err());
+        assert!(
+            !reverie::provider::Mappings::is_mapped(
+                &small.view(),
+                reverie::provider::UserAddress::new(TEST_LOAD_ADDRESS),
+                PAGE_SIZE,
+            ),
+            "the mapped segment is gone"
+        );
+    }
+    /// Installation writes the plan it was given, byte for byte: the
+    /// stack in memory equals the planned stack, whose 16 random bytes
+    /// planning drew once. A fresh load draws its own, so equality here
+    /// can't come from replanning.
+    #[test]
+    fn an_installed_plan_keeps_its_stack_and_random_bytes() {
+        use reverie_kvm_core::memory::Placement;
+
+        let end = Placement::LOWEST_HOST_END;
+        let placement = Placement::host(end).unwrap();
+        let mut memory = GuestMemory::placed(0, 256 << 20, placement).unwrap();
+        let loaded = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["old"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        let plan = plan_static_elf_image_of(
+            &memory,
+            &test_static_elf(&[0xcc]),
+            None,
+            None,
+            Some(b"new"),
+            &["new", "arg"],
+            &["A=b"],
+            &loaded.fs_context,
+            std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+        )
+        .unwrap();
+        let (pointer, bytes, room, mapped) = (
+            plan.stack_pointer(),
+            plan.stack_bytes().to_vec(),
+            plan.stack_room(),
+            plan.stack_mapped(),
+        );
+        let installed = install_exec_plan(&mut memory, plan).unwrap();
+        assert_eq!(installed.stack_pointer, pointer);
+        assert_eq!(room, 64 * 1024 * 1024, "host room, not a machine stack");
+        assert!(mapped < STACK_LIMIT, "only the starting step is mapped");
+        assert_eq!(installed.stack_window, end - mapped..end - PAGE_SIZE);
+        let mut written = vec![0_u8; bytes.len()];
+        use reverie::provider::AddressSpaceOwner as _;
+        use reverie::provider::GuestMemoryAccess as _;
+        memory.view().read_exact(pointer, &mut written).unwrap();
+        assert_eq!(written, bytes);
     }
 
     #[test]

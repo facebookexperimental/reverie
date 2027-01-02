@@ -1850,7 +1850,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         // refused exec changes nothing and needs no second arena.
         let argv_refs = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let envp_refs = envp.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(error) = crate::elf::plan_static_elf_image_of(
+        let plan = match crate::elf::plan_static_elf_image_of(
             memory,
             &image,
             executable_file.clone(),
@@ -1861,12 +1861,15 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             &self.state.fs_context,
             self.state.extension_table().clone(),
         ) {
-            return exec_image_load_error(
-                "planning the new image",
-                &error,
-                &mut self.unsupported_refusal,
-            );
-        }
+            Ok(plan) => plan,
+            Err(error) => {
+                return exec_image_load_error(
+                    "planning the new image",
+                    &error,
+                    &mut self.unsupported_refusal,
+                );
+            }
+        };
         if let Some(identity) = self.state.extension_table.identity() {
             match crate::credentials::check_executable_credentials(
                 executable_file.as_deref(),
@@ -1896,6 +1899,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             image,
             argv,
             envp,
+            plan: Some(Box::new(plan)),
         });
         0
     }

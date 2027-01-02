@@ -117,6 +117,7 @@ fn an_exec_the_host_cannot_finish_past_its_point_of_no_return_is_the_host_resour
             image: &image,
             argv: &argv,
             envp: &[],
+            plan: None,
         },
     );
     // SAFETY: as above, with the original limits.
@@ -163,6 +164,7 @@ fn an_exec_the_host_cannot_finish_past_its_point_of_no_return_is_the_host_resour
                 image: &image,
                 argv: &argv,
                 envp: &[],
+                plan: None,
             },
         )
         .expect("the same exec succeeds under the original limit");
@@ -232,6 +234,7 @@ fn an_exec_reload_of_an_image_with_vast_section_metadata_reads_only_its_program_
             image: &image,
             argv: &argv,
             envp: &[],
+            plan: None,
         },
     );
     // SAFETY: as above, with the original limits.

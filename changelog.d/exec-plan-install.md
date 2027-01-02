@@ -1,0 +1,1 @@
+- reverie-linuxemu, reverie-kvm: an exec now carries the plan it checked, and the backend installs exactly that one instead of planning again. The stack, including its 16 random bytes, is drawn once.

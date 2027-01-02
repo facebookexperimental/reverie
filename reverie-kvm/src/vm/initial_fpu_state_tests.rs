@@ -138,6 +138,7 @@ fn an_exec_starts_with_fresh_mxcsr_and_ymm() {
                 image: &minimal_test_elf(&[0xf4]),
                 argv: &["/after".to_owned()],
                 envp: &[],
+                plan: None,
             },
         )
         .unwrap();
