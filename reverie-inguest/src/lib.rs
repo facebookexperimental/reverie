@@ -98,6 +98,7 @@ pub mod bootstrap_recipe;
 #[doc(hidden)]
 pub mod cargo_layout;
 pub mod dispatch;
+pub mod exec_attach_abi;
 pub mod fmt;
 pub mod fork;
 pub mod guest;
