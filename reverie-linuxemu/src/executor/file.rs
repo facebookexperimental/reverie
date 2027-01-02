@@ -187,6 +187,38 @@ pub(super) fn truncate<
     }
 }
 
+/// Today's Linux refuses a negative offset, while older kernels accept it.
+/// The host answers first, so its descriptor and pipe checks keep their
+/// order, and only a success for a negative offset becomes `EINVAL`.
+fn normalize_fadvise_answer(offset: i64, answer: i64) -> i64 {
+    if offset < 0 && answer == 0 {
+        negative_errno(libc::EINVAL)
+    } else {
+        answer
+    }
+}
+
+#[cfg(test)]
+mod fadvise_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn both_host_answers_for_a_negative_offset_become_einval() {
+        assert_eq!(
+            normalize_fadvise_answer(-1, 0),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            normalize_fadvise_answer(-1, negative_errno(libc::EINVAL)),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            normalize_fadvise_answer(-1, negative_errno(libc::ESPIPE)),
+            negative_errno(libc::ESPIPE)
+        );
+    }
+}
+
 // TODO-HUMAN-REVIEW(PR-136): Review host fallocate delegation and flag bounds.
 pub(super) fn fallocate<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
@@ -332,11 +364,14 @@ pub(super) fn fadvise64<S: reverie::provider::AddressSpaceOwner>(
         args[2] as libc::off64_t,
         args[3] as libc::c_int,
     );
-    if result == 0 {
-        0
-    } else {
-        io_error(std::io::Error::last_os_error())
-    }
+    normalize_fadvise_answer(
+        args[1] as i64,
+        if result == 0 {
+            0
+        } else {
+            io_error(std::io::Error::last_os_error())
+        },
+    )
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED

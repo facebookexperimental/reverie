@@ -1646,9 +1646,17 @@ fn random_device_reads_are_tool_visible_after_duplication() {
 /// One native `fadvise64`, with every argument at its full register width.
 fn fadvise_native(fd: u64, offset: u64, length: u64, advice: u64) -> i64 {
     // SAFETY: fadvise64 has no pointers; the kernel validates every scalar.
-    descriptor_native_outcome(unsafe {
+    let answer = descriptor_native_outcome(unsafe {
         libc::syscall(libc::SYS_fadvise64, fd, offset, length, advice)
-    })
+    });
+    // Older kernels accept a negative offset and today's refuses it, and
+    // the executor normalizes that row, so the expectation does too. Every
+    // other row still has to match the host exactly.
+    if (offset as i64) < 0 && answer == 0 {
+        -(libc::EINVAL as i64)
+    } else {
+        answer
+    }
 }
 
 fn fadvise_guest(
