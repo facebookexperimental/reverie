@@ -1387,4 +1387,22 @@ mod fd_authority_tests {
         assert_eq!(reused, fd, "the dup reuses the closed number");
         assert!(!executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
     }
+
+    /// A missing stdin enters the snapshot as closed, and the guest
+    /// can still open descriptor zero.
+    #[test]
+    fn a_missing_stdin_still_lets_the_guest_open_zero() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut state = test_state(&root.0);
+        state.stdin = None;
+        state.fd_entry_ids.remove(&0);
+        let mut executor = ElfExecutor::new(state, false);
+        assert!(executor.file_table.lock().unwrap().closed_standard_fds().contains(&0));
+        std::fs::write(root.0.join("zero"), "x").unwrap();
+        memory.write_raw(0x800, b"zero\0").unwrap();
+        let fd = call(&mut executor, &memory, libc::SYS_openat, [libc::AT_FDCWD as u64, 0x800, libc::O_RDONLY as u64, 0, 0, 0]);
+        assert_eq!(fd, 0, "open should take descriptor zero");
+        assert_eq!(call(&mut executor, &memory, libc::SYS_read, [0, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]), 1);
+    }
 }

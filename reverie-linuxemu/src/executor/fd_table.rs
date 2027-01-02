@@ -55,7 +55,6 @@ pub struct FileTableState {
     pub(super) files: std::collections::BTreeMap<i32, std::fs::File>,
     pub(super) epoll_domain: Arc<Mutex<EpollDomain>>,
     pub(super) poll_table_id: Arc<NativePollTable>,
-    pub(super) closed_standard_fds: std::collections::BTreeSet<i32>,
     pub(super) synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
     pub(super) signalfd_fds: std::collections::BTreeSet<i32>,
     /// Derived consolidation of the side maps above (see FdSlot).
@@ -122,6 +121,12 @@ impl FileTableState {
             .filter(|(_, s)| s.cloexec)
             .map(|(&fd, _)| fd)
             .collect()
+    }
+
+    /// The closed standard descriptors: the standard numbers with
+    /// no slot. A missing stdin counts, since it isn't open either.
+    pub(super) fn closed_standard_fds(&self) -> std::collections::BTreeSet<i32> {
+        (0..=2).filter(|fd| !self.slots.contains_key(fd)).collect()
     }
 
     /// The output stream `fd`'s slot names, if it names one.
@@ -260,7 +265,7 @@ impl FileTableState {
         // provided an entry, exactly as a file does.
         for fd in 0..=2 {
             let open = !self.files.contains_key(&fd)
-                && !self.closed_standard_fds.contains(&fd)
+                && !state.closed_standard_fds.contains(&fd)
                 && (fd != libc::STDIN_FILENO || self.stdin.is_some());
             if !open {
                 continue;
@@ -473,7 +478,6 @@ impl FileTableState {
             files,
             epoll_domain: state.epoll_domain.clone(),
             poll_table_id: state.poll_table_id.clone(),
-            closed_standard_fds: state.closed_standard_fds.clone(),
             synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds.clone(),
             signalfd_fds: state
                 .process_signals
@@ -515,7 +519,6 @@ impl FileTableState {
             files,
             epoll_domain,
             poll_table_id,
-            closed_standard_fds,
             synthetic_proc_nofollow_fds,
             // install never writes the task's signalfd set.
             signalfd_fds: _,
@@ -595,7 +598,13 @@ impl FileTableState {
                     .copied()
                     .filter(|fd| self.slots.contains_key(fd))
                     .collect::<std::collections::BTreeSet<_>>()
-            && *closed_standard_fds == state.closed_standard_fds
+            && self.closed_standard_fds()
+                == state
+                    .closed_standard_fds
+                    .iter()
+                    .copied()
+                    .chain((self.stdin.is_none() && !self.files.contains_key(&0)).then_some(0))
+                    .collect::<std::collections::BTreeSet<_>>()
             && {
                 let slot_inodes: Vec<_> = self
                     .slots
@@ -744,9 +753,7 @@ impl FileTableState {
             .collect();
         state.carriers = self.carriers();
         state.cloexec_fds = self.cloexec_fds();
-        state
-            .closed_standard_fds
-            .clone_from(&self.closed_standard_fds);
+        state.closed_standard_fds = self.closed_standard_fds();
         state.proc_files = self
             .slots
             .iter()
@@ -840,7 +847,7 @@ impl FileTableState {
                 guest_pidfds: &guest_pidfds,
                 carriers: &self.carriers(),
                 cloexec_fds: &self.cloexec_fds(),
-                closed_standard_fds: &self.closed_standard_fds,
+                closed_standard_fds: &self.closed_standard_fds(),
                 proc_files: &proc_files,
                 synthetic_proc_nofollow_fds: &self.synthetic_proc_nofollow_fds,
                 fdinfo_files: &fdinfo_files,

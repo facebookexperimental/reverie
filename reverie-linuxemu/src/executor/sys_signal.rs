@@ -1210,7 +1210,7 @@ impl ElfExecutor {
         };
         let table = self.file_table.lock().unwrap_or_else(|p| p.into_inner());
         let standard = (fd == 1 || fd == 2)
-            && !table.closed_standard_fds.contains(&fd)
+            && !table.closed_standard_fds().contains(&fd)
             && !table.files.contains_key(&fd);
         if captures_output
             && (standard || captures_aliases)
@@ -1220,7 +1220,7 @@ impl ElfExecutor {
             return Ok(());
         }
         let file = table.files.get(&fd).or_else(|| {
-            (fd == 0 && !table.closed_standard_fds.contains(&fd))
+            (fd == 0 && !table.closed_standard_fds().contains(&fd))
                 .then_some(table.stdin.as_ref())
                 .flatten()
         });
@@ -1397,7 +1397,7 @@ impl ElfExecutor {
         // executor's local snapshot still names an older output alias.
         let table = self.file_table.lock().ok()?;
         let standard = (fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO)
-            && !table.closed_standard_fds.contains(&fd)
+            && !table.closed_standard_fds().contains(&fd)
             && !table.files.contains_key(&fd);
         if !standard && !table.files.contains_key(&fd) {
             return None;

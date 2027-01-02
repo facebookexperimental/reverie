@@ -170,7 +170,7 @@ pub(super) fn table_host_fd(
 ) -> std::result::Result<(RawFd, bool), reverie::FactError> {
     let open_standard = (0..=2).contains(&fd)
         && !table.files.contains_key(&fd)
-        && !table.closed_standard_fds.contains(&fd)
+        && !table.closed_standard_fds().contains(&fd)
         && (fd != libc::STDIN_FILENO || table.stdin.is_some());
     let host = match table.files.get(&fd) {
         Some(file) => Some(file.as_raw_fd()),
