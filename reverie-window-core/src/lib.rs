@@ -40,6 +40,7 @@ pub mod window;
 
 use std::io;
 
+pub(crate) use r#unsafe::clock;
 pub use r#unsafe::push;
 pub use r#unsafe::trap;
 

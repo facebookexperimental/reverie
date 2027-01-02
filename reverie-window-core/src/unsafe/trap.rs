@@ -136,6 +136,8 @@ struct Lane {
     guest_gs: u64,
     /// [`HOST_FLAGS`] with the guest's [`CALLER_FLAGS`].
     entry_flags: u64,
+    /// The branch counter's descriptor, or -1 when nobody counts.
+    perf_fd: i64,
     signal: u64,
     info: *const [u8; 128],
     context: *const [u8; UCONTEXT_SIZE],
@@ -170,6 +172,24 @@ unsafe extern "C" fn enter_guest(lane: *mut Lane, context: *const [u8; UCONTEXT_
         "push qword ptr [rdi + {entry_flags}]",
         "popfq",
         "mov qword ptr [rdi + {in_guest}], 1",
+        // The counter starts here, after the one branch that asks whether
+        // there is one, so nothing of ours counts on the way in.
+        "cmp qword ptr [rdi + {perf_fd}], 0",
+        "jl 3f",
+        "push rdi",
+        "push rsi",
+        "push rax",
+        "push rcx",
+        "mov rdi, [rdi + {perf_fd}]",
+        "mov esi, {enable}",
+        "xor edx, edx",
+        "mov eax, {ioctl}",
+        "syscall",
+        "pop rcx",
+        "pop rax",
+        "pop rsi",
+        "pop rdi",
+        "3:",
         "wrfsbase rax",
         "wrgsbase rcx",
         // The kernel finds the frame from the stack pointer.
@@ -184,6 +204,9 @@ unsafe extern "C" fn enter_guest(lane: *mut Lane, context: *const [u8; UCONTEXT_
         guest_gs = const offset_of!(Lane, guest_gs),
         entry_flags = const offset_of!(Lane, entry_flags),
         in_guest = const offset_of!(Lane, in_guest),
+        perf_fd = const offset_of!(Lane, perf_fd),
+        enable = const 9216,
+        ioctl = const libc::SYS_ioctl,
         sigreturn = const libc::SYS_rt_sigreturn,
     )
 }
@@ -214,6 +237,25 @@ unsafe extern "C" fn signal_entry() {
         "cmp qword ptr [rax + {in_guest}], 1",
         "jne 2f",
         "mov qword ptr [rax + {in_guest}], 0",
+        // The counter stops before anything else here can branch. The two
+        // branches that found this lane and this one are the border's own,
+        // and the clock takes them back off.
+        "cmp qword ptr [rax + {perf_fd}], 0",
+        "jl 3f",
+        "push rax",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "mov rdi, [rax + {perf_fd}]",
+        "mov esi, {disable}",
+        "xor edx, edx",
+        "mov eax, {ioctl}",
+        "syscall",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rax",
+        "3:",
         // The guest's flags stay with it, alignment check and identification
         // among them.
         "push {flags}",
@@ -256,6 +298,9 @@ unsafe extern "C" fn signal_entry() {
         signal = const offset_of!(Lane, signal),
         info = const offset_of!(Lane, info),
         context = const offset_of!(Lane, context),
+        perf_fd = const offset_of!(Lane, perf_fd),
+        disable = const 9217,
+        ioctl = const libc::SYS_ioctl,
         host_signal = sym host_signal,
     )
 }
@@ -732,6 +777,7 @@ impl SignalStack {
         _: &Addresses,
         mask: KernelSigset,
         traps: Traps,
+        perf_fd: i64,
     ) -> Result<Stopped> {
         let frame = Aligned(cpu.frame(self.block.stack(), mask));
         let lane = self.block.lane();
@@ -742,6 +788,7 @@ impl SignalStack {
         // ucontext, the siginfo, and the extended state the ucontext names,
         // which is as long as it says.
         let (signal, info) = unsafe {
+            (*lane).perf_fd = perf_fd;
             (*lane).guest_fs = cpu.fs_base;
             (*lane).guest_gs = cpu.gs_base;
             (*lane).entry_flags = HOST_FLAGS | cpu.registers.rflags & CALLER_FLAGS;
@@ -860,7 +907,7 @@ impl Thread {
         blocked: super::push::Blocked,
     ) -> Result<Trap> {
         let _blocked = blocked;
-        self.stack.run(cpu, addresses, self.mask, traps)?.trap()
+        self.stack.run(cpu, addresses, self.mask, traps, -1)?.trap()
     }
 }
 
@@ -892,23 +939,24 @@ impl InterruptibleThread {
         cpu: &mut Cpu,
         addresses: &Addresses,
         traps: Traps,
+        perf_fd: i64,
         admit: impl FnOnce() -> Result<Option<T>>,
-    ) -> Result<Trap> {
+    ) -> Result<(Trap, bool)> {
         let quiet = Quiet::new()?;
         // A signal that arrives from here on waits for the guest's mask, and
         // stops the guest at once. `admit` may wait for long, and a signal
         // that came and went meanwhile would be lost.
         let Some(admitted) = admit()? else {
-            return Ok(Trap::Pushed);
+            return Ok((Trap::Pushed, false));
         };
-        let stopped = self.0.run(cpu, addresses, guest_mask(), traps)?;
+        let stopped = self.0.run(cpu, addresses, guest_mask(), traps, perf_fd)?;
         drop(admitted);
         drop(quiet);
         if let Some(handler) = interrupt_handler(stopped.signal) {
             handler.function()(stopped.signal);
-            return Ok(Trap::Pushed);
+            return Ok((Trap::Pushed, true));
         }
-        stopped.trap()
+        Ok((stopped.trap()?, true))
     }
 }
 
@@ -1166,7 +1214,9 @@ mod tests {
         cpu: &mut Cpu,
         admit: impl FnOnce() -> Result<Option<T>>,
     ) -> Result<Trap> {
-        thread.run(cpu, &Addresses::unreserved(), Traps::default(), admit)
+        Ok(thread
+            .run(cpu, &Addresses::unreserved(), Traps::default(), -1, admit)?
+            .0)
     }
 
     #[unsafe(naked)]

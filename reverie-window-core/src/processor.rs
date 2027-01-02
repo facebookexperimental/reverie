@@ -159,6 +159,7 @@ impl UserCpus for Processors {
                 thread: AtomicI32::new(0),
             }),
             cpu,
+            clock: None,
         }))
     }
 
@@ -200,6 +201,7 @@ struct Processor {
     /// The state the guest stopped with. Between entries the run loop has the
     /// registers, and this has the extended state.
     cpu: Cpu,
+    clock: Option<crate::clock::BranchClock>,
 }
 
 impl UserCpu for Processor {
@@ -210,17 +212,25 @@ impl UserCpu for Processor {
             memory,
             guest,
             cpu,
+            clock,
         } = self;
         guest.thread.store(push::host_tid(), Ordering::Relaxed);
         let guest: Arc<dyn WindowGuest> = guest.clone();
         cpu.registers = Sigcontext::from_kvm(state.registers, 0, KernelSigset::default());
         cpu.fs_base = state.fs_base;
         cpu.gs_base = state.gs_base;
-        let trap = on_this_thread(|thread| {
+        let perf_fd = match clock {
+            Some(clock) => i64::from(clock.before_entry()?),
+            None => -1,
+        };
+        let (trap, entered) = on_this_thread(|thread| {
             machine
                 .window
-                .run_interruptibly(&guest, thread, cpu, memory, traps, *overlap)
+                .run_interruptibly(&guest, thread, cpu, memory, traps, perf_fd, *overlap)
         })?;
+        if entered && let Some(clock) = clock {
+            clock.after_entry()?;
+        }
         cpu.registers.restore_kvm(&mut state.registers);
         // A signal frame gives back only some of the flags. This is the
         // processor itself, and it has them all.
@@ -240,6 +250,17 @@ impl UserCpu for Processor {
 
     fn set_extended_state(&mut self, state: &kvm_xsave) -> reverie_kvm_core::Result<()> {
         Ok(self.cpu.extended.set_kvm(state, &self.machine.initial)?)
+    }
+
+    fn track_branches(&mut self) -> reverie_kvm_core::Result<()> {
+        if self.clock.is_none() {
+            self.clock = Some(crate::clock::BranchClock::new()?);
+        }
+        Ok(())
+    }
+
+    fn branches(&self) -> Option<u64> {
+        self.clock.as_ref().map(|clock| clock.branches())
     }
 
     fn reset_extended_state(&mut self) {

@@ -62,6 +62,29 @@ impl Vcpu {
         }
     }
 
+    pub fn track_branches(&self) -> crate::Result<()> {
+        match self {
+            Self::Hosted(v) => v.track_branches(),
+            Self::Kvm(_) => Ok(()),
+        }
+    }
+    pub fn branches_handle(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        match self {
+            Self::Hosted(v) => Some(v.branches_handle()),
+            Self::Kvm(_) => None,
+        }
+    }
+    pub fn branches(&self) -> Option<u64> {
+        match self {
+            Self::Hosted(v) => v.branches(),
+            Self::Kvm(_) => None,
+        }
+    }
     /// The number of KVM's descriptor.
     pub fn raw_fd(&self) -> Option<RawFd> {
         self.kvm().map(AsRawFd::as_raw_fd)

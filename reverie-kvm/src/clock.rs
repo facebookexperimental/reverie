@@ -521,6 +521,13 @@ impl CountedVcpu {
         // hosted guest it would stay at zero. The clock of such a guest never
         // starts, and every read of it fails.
         if self.fd.kvm().is_none() {
+            if self.clock.ran_untracked {
+                return Err(failure(
+                    "cannot start a clock after untracked guest execution",
+                ));
+            }
+            self.fd.track_branches()?;
+            self.clock.tracking = true;
             return Ok(());
         }
         if self.clock.ran_untracked {
@@ -559,7 +566,12 @@ impl CountedVcpu {
     /// RCBs, and for a target past the clock's range. A refused request
     /// leaves the outstanding one in place.
     pub(crate) fn request_timer(&mut self, ticks: u64, kind: TimerKind) -> Result<()> {
-        let clock = self.clock.read()?;
+        if self.fd.kvm().is_none() {
+            return Err(failure(
+                "preemption timer: a hosted guest's clock counts, but nothing stops it yet",
+            ));
+        }
+        let clock = self.read_clock()?;
         let (margin, first_stage) = match kind {
             TimerKind::Precise => {
                 let config = reverie::pmu_config::try_get_pmu_config()
@@ -721,6 +733,17 @@ impl CountedVcpu {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             return exit.map(Some);
+        }
+        if self.fd.kvm().is_none() {
+            self.initial_elf_ran |= self.image_is_elf;
+            let handle = self.fd.branches_handle();
+            let run = entry.run_vcpu(&mut self.fd);
+            if let Some((branches, counting)) = handle
+                && counting.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.clock.total = branches.load(std::sync::atomic::Ordering::Relaxed);
+            }
+            return finish_entry(run, entry).map(Some);
         }
         // The interval's CPU pin, if any, lives here rather than inside the
         // interval, which then stays small enough to move without a copy.

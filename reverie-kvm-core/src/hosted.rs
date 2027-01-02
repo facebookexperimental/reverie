@@ -164,6 +164,20 @@ pub trait UserCpu: Send {
 
     /// Gives the guest the state a program starts with.
     fn reset_extended_state(&mut self);
+
+    /// Starts counting the guest's retired conditional branches, or says
+    /// this processor can't. Nobody counts until this is called, so a run
+    /// without slices pays nothing.
+    fn track_branches(&mut self) -> Result<()> {
+        Err(crate::Error::UnsupportedHost(
+            "this processor doesn't count branches".into(),
+        ))
+    }
+
+    /// Branches the guest has run since counting started.
+    fn branches(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Makes the processors of a run's guests, for every process and thread.
@@ -186,6 +200,8 @@ pub struct HostedVcpu {
     immediate_exit: Arc<AtomicU8>,
     /// Where KVM's hypercall exit has the place for the hypercall's result.
     hypercall_result: Box<u64>,
+    branches: Arc<std::sync::atomic::AtomicU64>,
+    counting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The registers a hosted processor has, and its user half.
@@ -229,7 +245,36 @@ impl HostedVcpu {
             }),
             immediate_exit,
             hypercall_result: Box::default(),
+            branches: Arc::default(),
+            counting: Arc::default(),
         })
+    }
+
+    pub fn track_branches(&self) -> Result<()> {
+        let result = self
+            .processor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .user
+            .track_branches();
+        if result.is_ok() {
+            self.counting
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+    pub fn branches_handle(
+        &self,
+    ) -> (
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        (self.branches.clone(), self.counting.clone())
+    }
+    pub fn branches(&self) -> Option<u64> {
+        self.counting
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| self.branches.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Runs the guest until the loop has something to do, as `KVM_RUN` does:
@@ -257,7 +302,11 @@ impl HostedVcpu {
                 Return::Halt => return Ok(VcpuExit::Hlt),
             }
         }
-        match processor.run_user()? {
+        let stop = processor.run_user()?;
+        if let Some(n) = processor.user.branches() {
+            self.branches.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        match stop {
             Stop::Syscall => {
                 let frame = processor.begin_syscall(&self.memory)?;
                 *self.hypercall_result = 0;

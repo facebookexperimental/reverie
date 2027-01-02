@@ -539,6 +539,10 @@ impl Window {
     /// As [`Self::run`], on a thread that keeps its own signal mask, with
     /// `traps` on while the guest runs, and with `overlap` if it meets another
     /// guest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the counter descriptor rides with the entry it counts"
+    )]
     pub(crate) fn run_interruptibly(
         &self,
         guest: &Arc<dyn WindowGuest>,
@@ -546,10 +550,11 @@ impl Window {
         cpu: &mut Cpu,
         memory: &GuestMemory,
         traps: Traps,
+        perf_fd: i64,
         overlap: Overlap,
-    ) -> Result<Trap> {
+    ) -> Result<(Trap, bool)> {
         // The turn lasts until the guest has stopped.
-        let trap = thread.run(cpu, &self.addresses, traps, || {
+        let trap = thread.run(cpu, &self.addresses, traps, perf_fd, || {
             let turn = match overlap {
                 Overlap::Waits => self.turn(guest),
                 Overlap::Fails => self.turns.take_alone(self, guest)?,
@@ -576,7 +581,12 @@ impl Window {
             .expect("housekeeping isn't pushed");
         turn.view(|view| assert!(view.shown.is_none(), "a guest in the window already"));
         let mut cpu = Cpu::at_entry(WINDOW_START, WINDOW_START);
-        match thread.run(&mut cpu, &self.addresses, Traps::default(), || Ok(Some(())))? {
+        match thread
+            .run(&mut cpu, &self.addresses, Traps::default(), -1, || {
+                Ok(Some(()))
+            })?
+            .0
+        {
             Trap::Fault(fault) if fault.address == WINDOW_START => Ok(cpu),
             other => Err(Error::Unsupported(format!(
                 "a host where an empty window stops a guest with {other:?}"

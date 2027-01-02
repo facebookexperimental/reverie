@@ -483,6 +483,7 @@ reverie-rpc-transport/tests/fixtures/owned_lifecycle.rs 6
 reverie-signal/src/unsafe.rs 1
 reverie-syscalls/src/unsafe.rs 15
 reverie-window-core/src/unsafe/addresses.rs 3
+reverie-window-core/src/unsafe/clock.rs 1
 reverie-window-core/src/unsafe/push.rs 3
 reverie-window-core/src/unsafe/trap.rs 32
 reverie/src/backtrace/symbols.rs 3
@@ -627,6 +628,7 @@ justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three
 justify reverie-signal/src/unsafe.rs 1 P1 moves reverie-signal's one unsafe operation, the _fxsave64 that saves the legacy FPU image, from src/frame.rs into src/unsafe.rs behind the safe save(); the crate's outside count falls from 1 to 0
 justify reverie-syscalls/src/unsafe.rs 15 R2 moves the crate's remaining production unsafe operations into the module, each with the justification it had before the move, including the unchecked guest reads that zerocopy's bounds left without a checked path; the crate's outside count falls to 0, and converting statx field by field then removed two more
 justify reverie-window-core/src/unsafe/addresses.rs 3 the mmap and mprotect calls in the range of addresses kept free for guests, and the copy of the vDSO into it; every range is checked to lie there, where nothing of this program's does
+justify reverie-window-core/src/unsafe/clock.rs 1 the perf_event_open and ioctls of the paused branch counter read at the guest border, behind functions that are safe to call
 justify reverie-window-core/src/unsafe/push.rs 3 the host signal that pushes one guest task, behind functions that are safe to call
 justify reverie-window-core/src/unsafe/trap.rs 32 the way into a guest and back: the two naked functions, the signal actions and seccomp filter that stop a guest, the actions of the signals that take its thread back from it, the traps of CPUID and the timestamp counter that are on only while it runs, the block of addresses each guest's thread has its signal stack in, that stack and the thread's signal mask until the thread gives both back, and reading the frame the kernel built on the stack, behind functions that are safe for guests that stay in their own addresses
 justify-allow experimental/nostd-print/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, while the rest of nostd-print is under deny(unsafe_code)

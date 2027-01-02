@@ -65,6 +65,15 @@ std::arch::global_asm!(
     "syscall",
     "2: .ascii \"hello\\n\"",
     "guest_write_end:",
+    // Runs exactly 1000 conditional branches, then exits.
+    "guest_branches:",
+    "mov ecx, 1000",
+    "1: dec ecx",
+    "jnz 1b",
+    "xor edi, edi",
+    "mov eax, 231",
+    "syscall",
+    "guest_branches_end:",
     // Sets the flag that says whether there is a CPUID instruction, reads two
     // of its leaves and the timestamp counter both ways, and writes all it
     // read and its flags.
@@ -576,6 +585,7 @@ macro_rules! guests {
 
 guests! {
     writes_and_exits: guest_write..guest_write_end;
+    counts_branches: guest_branches..guest_branches_end;
     reads_its_processor: guest_processor..guest_processor_end;
     forks_and_waits: guest_fork..guest_fork_end;
     takes_a_signal: guest_signal..guest_signal_end;
@@ -620,7 +630,7 @@ struct Events(Mutex<Vec<(i32, String)>>);
 impl GlobalTool for Events {
     type Request = String;
     type Response = ();
-    type Config = ();
+    type Config = bool;
 
     async fn receive_rpc(&self, from: Tid, event: String) {
         self.0.lock().unwrap().push((from.as_raw(), event));
@@ -642,7 +652,7 @@ impl Tool for Recorder {
     type GlobalState = Events;
     type ThreadState = ();
 
-    fn subscriptions(_: &()) -> Subscription {
+    fn subscriptions(_: &bool) -> Subscription {
         let mut events = Subscription::all();
         events.cpuid().rdtsc();
         events
@@ -666,7 +676,8 @@ impl Tool for Recorder {
         guest: &mut G,
         syscall: Syscall,
     ) -> Result<i64, reverie::Error> {
-        record(guest, format!("call {syscall:?}")).await;
+        let clock = (*guest.config()).then(|| guest.read_clock());
+        record(guest, format!("call {syscall:?} clock={clock:?}")).await;
         if matches!(syscall, Syscall::Exit(_) | Syscall::ExitGroup(_)) {
             guest.tail_inject(syscall).await
         }
@@ -791,7 +802,7 @@ fn on_a_guests_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// Runs `program` on the processor that `backend` has, with `arguments`.
 fn run(backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
-    try_to_run(backend, program, arguments, directory).expect("run the guest")
+    try_to_run(backend, program, arguments, directory, false).expect("run the guest")
 }
 
 /// As [`run`], for a run that may fail.
@@ -800,12 +811,13 @@ fn try_to_run(
     program: &[u8],
     arguments: &[&str],
     directory: &Path,
+    clock: bool,
 ) -> reverie_kvm::Result<Shown> {
     backend
         .install_static_elf_with_context(program, arguments, &[], directory)
         .expect("load the guest");
     on_a_guests_thread(|| {
-        let run = backend.run_static_elf_with_tool::<Recorder>((), true);
+        let run = backend.run_static_elf_with_tool::<Recorder>(clock, true);
         let (events, code, stdout, stderr) = futures::executor::block_on(run)?;
         let mut threads = BTreeMap::<i32, Vec<String>>::new();
         for (thread, event) in events.0.into_inner().unwrap() {
@@ -845,7 +857,22 @@ fn run_in_the_window(program: &[u8], arguments: &[&str]) -> Shown {
 /// returns it.
 #[track_caller]
 fn compare(program: &[u8], arguments: &[&str]) -> Shown {
-    let window = run_in_the_window(program, arguments);
+    compare_clock(program, arguments, false)
+}
+fn compare_clock(program: &[u8], arguments: &[&str], clock: bool) -> Shown {
+    let window = if clock {
+        let _o = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+        try_to_run(
+            in_the_window(PROCESSORS.clone()),
+            program,
+            arguments,
+            &std::env::temp_dir(),
+            true,
+        )
+        .expect("run")
+    } else {
+        run_in_the_window(program, arguments)
+    };
     if let Err(error) = std::fs::File::open("/dev/kvm") {
         assert!(
             std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
@@ -854,12 +881,14 @@ fn compare(program: &[u8], arguments: &[&str]) -> Shown {
         reverie::cargo_layout::report_skip(&format!("the comparison with KVM: {error}"));
         return window;
     }
-    let kvm = run(
+    let kvm = try_to_run(
         KvmBackend::new_placed(MEMORY_BYTES, PLACEMENT, None).expect("make a KVM backend"),
         program,
         arguments,
         &std::env::temp_dir(),
-    );
+        clock,
+    )
+    .expect("run");
     for (thread, events) in &kvm.events {
         let other = window.events.get(thread).map_or(&[][..], Vec::as_slice);
         for (index, event) in events.iter().enumerate() {
@@ -1076,6 +1105,7 @@ fn a_second_guest_where_only_one_may_run() {
             program,
             &["guest"],
             &directory,
+            false,
         )
     };
     let alone = run(&writes_and_exits()).expect("run a guest on its own");
@@ -1147,4 +1177,62 @@ fn a_guest_that_reads_past_the_end_of_a_mapped_file() {
         .collect();
     assert_eq!(words, [2, 4096, 14, 4, 4096, 2, 4096, 14, 6, 4096]);
     assert_eq!((shown.code, &shown.stdout), (0, &handles.stdout));
+}
+
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_known_number_of_branches_counts_the_same() {
+    let shown = compare_clock(&counts_branches(), &["branches"], true);
+    assert_eq!(shown.code, 0);
+    assert!(
+        shown
+            .events
+            .values()
+            .flatten()
+            .any(|e| e.contains("clock=Some(Ok(1000))")),
+        "the loop's thousand branches, counted exactly: {:?}",
+        shown.events
+    );
+}
+
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_signal_during_an_entry_counts_the_same_branches() {
+    let shown = compare_clock(&takes_a_signal(), &["signals"], true);
+    assert_eq!(count(&shown, "signal "), 1);
+    assert!(
+        shown
+            .events
+            .values()
+            .flatten()
+            .any(|e| e.contains("clock=Some(Ok(")),
+        "clock at every call: {:?}",
+        shown.events
+    );
+}
+
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_on_another_host_thread_counts_exactly() {
+    // The whole guest runs from a fresh host thread, so its clock opens
+    // there; the clock unit test covers moving one clock between threads.
+    let shown = std::thread::spawn(|| compare_clock(&counts_branches(), &["branches"], true))
+        .join()
+        .expect("host thread");
+    assert!(
+        shown
+            .events
+            .values()
+            .flatten()
+            .any(|e| e.contains("clock=Some(Ok(1000))"))
+    );
 }
