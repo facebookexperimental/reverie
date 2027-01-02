@@ -8,6 +8,8 @@
 
 //! Copying values in and out of guest memory (gVisor: pkg/usermem).
 
+use reverie::provider::exec::StringRoom;
+
 use super::*;
 
 pub(super) fn write_u64<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
@@ -418,62 +420,201 @@ pub(super) fn read_c_string<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     address: u64,
     limit: usize,
 ) -> Result<Vec<u8>, ReadCStringError> {
+    // Aligned blocks never cross into the next page, which may not be mapped
+    // when the string ends before it.
+    const BLOCK: u64 = 64;
     let mut result = Vec::new();
-    for offset in 0..limit {
+    while result.len() < limit {
         let address = address
-            .checked_add(offset as u64)
+            .checked_add(result.len() as u64)
             .ok_or(ReadCStringError::Fault)?;
-        let mut byte = [0];
+        let block = (BLOCK - address % BLOCK) as usize;
+        let start = result.len();
+        result.resize(start + block.min(limit - start), 0);
         memory
-            .read_exact(address, &mut byte)
+            .read_exact(address, &mut result[start..])
             .map_err(|_| ReadCStringError::Fault)?;
-        if byte[0] == 0 {
+        if let Some(end) = result[start..].iter().position(|byte| *byte == 0) {
+            result.truncate(start + end);
             return Ok(result);
         }
-        result.push(byte[0]);
     }
     Err(ReadCStringError::NameTooLong)
 }
 
-pub(super) fn read_string_array<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
+/// The argument and environment strings of an exec of `filename`, within
+/// Linux's room for them, and what they leave of it. Every stack here has the
+/// limit [`crate::elf::STACK_LIMIT`].
+///
+/// Where several strings are bad, the errno is for the one that Linux reads
+/// first: it goes from the last environment string to the first, and then the
+/// same way through the arguments.
+pub(super) fn read_exec_strings<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
+    memory: &M,
+    filename: &[u8],
+    argv: u64,
+    envp: u64,
+) -> Result<(Vec<String>, Vec<String>, StringRoom), i64> {
+    use crate::elf::STACK_LIMIT;
+
+    let errno = |errno: reverie::Errno| negative_errno(errno.into_raw());
+    let most = StringRoom::total(STACK_LIMIT) / 8;
+    let argv = read_pointers(memory, argv, most)?;
+    let envp = read_pointers(memory, envp, most)?;
+    let mut room = StringRoom::new(STACK_LIMIT, filename, argv.len(), envp.len()).map_err(errno)?;
+    let mut read = |pointers: Vec<u64>| {
+        let strings = pointers.into_iter().rev().map(|pointer| {
+            let bytes =
+                read_c_string(memory, pointer, room.next()).map_err(|error| match error {
+                    ReadCStringError::Fault => negative_errno(libc::EFAULT),
+                    ReadCStringError::NameTooLong => negative_errno(libc::E2BIG),
+                })?;
+            room.take(bytes.len()).map_err(errno)?;
+            String::from_utf8(bytes).map_err(|_| negative_errno(libc::EINVAL))
+        });
+        strings
+            .collect::<Result<Vec<String>, i64>>()
+            .map(|mut strings| {
+                strings.reverse();
+                strings
+            })
+    };
+    let envp = read(envp)?;
+    let argv = read(argv)?;
+    Ok((argv, envp, room))
+}
+
+/// The pointers of a NULL-terminated array, E2BIG past `limit` of them. A null
+/// `address` is an empty array, as Linux takes it for an exec.
+fn read_pointers<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
-) -> Result<Vec<String>, i64> {
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_STRING_BYTES: usize = 128 * 1024;
-
-    if address == 0 {
-        return Ok(Vec::new());
-    }
+    limit: usize,
+) -> Result<Vec<u64>, i64> {
     let mut result = Vec::new();
-    let mut total_bytes = 0;
-    for index in 0..MAX_ENTRIES {
-        let pointer_address = address
-            .checked_add((index * std::mem::size_of::<u64>()) as u64)
+    if address == 0 {
+        return Ok(result);
+    }
+    while result.len() <= limit {
+        let pointer = address
+            .checked_add(8 * result.len() as u64)
             .ok_or_else(|| negative_errno(libc::EFAULT))?;
-        let mut pointer = [0; 8];
-        memory
-            .read_exact(pointer_address, &mut pointer)
-            .map_err(|_| negative_errno(libc::EFAULT))?;
-        let pointer = u64::from_le_bytes(pointer);
-        if pointer == 0 {
-            return Ok(result);
+        match read_guest_struct::<u64>(memory, pointer)? {
+            0 => return Ok(result),
+            pointer => result.push(pointer),
         }
-        let remaining = MAX_STRING_BYTES
-            .checked_sub(total_bytes)
-            .ok_or_else(|| negative_errno(libc::E2BIG))?;
-        let bytes = read_c_string(memory, pointer, remaining).map_err(read_c_string_errno)?;
-        total_bytes = total_bytes
-            .checked_add(bytes.len() + 1)
-            .ok_or_else(|| negative_errno(libc::E2BIG))?;
-        result.push(String::from_utf8(bytes).map_err(|_| negative_errno(libc::EINVAL))?);
     }
     Err(negative_errno(libc::E2BIG))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::struct_bytes;
+    use super::*;
+
+    /// The reader takes blocks, and answers as one that takes single bytes.
+    #[test]
+    fn a_c_string_is_read_to_its_nul_and_no_further_than_its_page() {
+        let size = 2 * PAGE_SIZE as usize;
+        let memory = GuestMemory::new(0, size).unwrap();
+        // NULs at the end of a page, at the start of one, and close to the end
+        // of the memory, past which a read fails.
+        let mut bytes: Vec<u8> = (0..size).map(|at| (at % 251) as u8 + 1).collect();
+        for nul in [0, 7, 4095, 4096, 4100, size - 9] {
+            bytes[nul] = 0;
+        }
+        assert_eq!(write_bytes(&ProviderMemory(&memory), 0, &bytes), 0);
+        let mut answers = [0; 3];
+        for address in 0..size + 2 {
+            for limit in [0, 1, 5, 4096, 5000] {
+                let mut expected = Err(ReadCStringError::NameTooLong);
+                for length in 0..limit {
+                    match bytes.get(address + length) {
+                        None => expected = Err(ReadCStringError::Fault),
+                        Some(0) => expected = Ok(bytes[address..address + length].to_vec()),
+                        Some(_) => continue,
+                    }
+                    break;
+                }
+                let read = read_c_string(&ProviderMemory(&memory), address as u64, limit);
+                answers[match &read {
+                    Ok(_) => 0,
+                    Err(ReadCStringError::Fault) => 1,
+                    Err(ReadCStringError::NameTooLong) => 2,
+                }] += 1;
+                let plain = |answer: Result<Vec<u8>, _>| answer.map_err(read_c_string_errno);
+                assert_eq!(plain(read), plain(expected), "{address:#x} {limit}");
+            }
+        }
+        assert!(answers.iter().all(|count| *count > 10), "{answers:?}");
+    }
+
+    /// The limits to the byte. Linux 7.1 was seen to start a program at each
+    /// of these sizes and to refuse one byte more, with the same stack limit.
+    #[test]
+    fn exec_strings_fit_up_to_linux_limits() {
+        const TEXT: u64 = 0x10_0000;
+        const LONGEST: u64 = 128 * 1024;
+        const ARGV: u64 = 0x1000;
+        const ENVP: u64 = 0x20_0000;
+        let memory = GuestMemory::new(0, 0x60_0000).unwrap();
+        let text = vec![b'a'; LONGEST as usize];
+        assert_eq!(write_bytes(&ProviderMemory(&memory), TEXT, &text), 0);
+        // A string of `size` bytes with its NUL.
+        let string = |size: u64| TEXT + LONGEST + 1 - size;
+        let read = |argv: &[u64], envp: &[u64]| {
+            for (at, pointers) in [(ARGV, argv), (ENVP, envp)] {
+                let words = pointers.iter().chain(&[0]);
+                let words: Vec<u8> = words.flat_map(|word| word.to_le_bytes()).collect();
+                assert_eq!(write_bytes(&ProviderMemory(&memory), at, &words), 0);
+            }
+            read_exec_strings(&ProviderMemory(&memory), b"f", ARGV, ENVP)
+                .map(|(argv, envp, _)| (argv.len(), envp.len()))
+        };
+        let too_big = Err(negative_errno(libc::E2BIG));
+
+        assert_eq!(read(&[string(LONGEST)], &[]), Ok((1, 0)));
+        assert_eq!(read(&[string(LONGEST + 1)], &[]), too_big);
+        assert_eq!(read(&[], &[string(LONGEST + 1)]), too_big);
+        // 2 MiB: the name's 2 bytes, 17 pointers, 15 of the longest strings,
+        // one of 100 bytes, and the rest.
+        let argv = [vec![string(LONGEST); 15], vec![string(100)]].concat();
+        let rest = (2 << 20) - 2 - 17 * 8 - 15 * LONGEST - 100;
+        assert_eq!(read(&argv, &[string(rest)]), Ok((16, 1)));
+        assert_eq!(read(&argv, &[string(rest + 1)]), too_big);
+        assert_eq!(read(&[string(rest)], &argv), Ok((1, 16)));
+        assert_eq!(read(&[string(rest + 1)], &argv), too_big);
+        let arrays = |argv, envp| {
+            read_exec_strings(&ProviderMemory(&memory), b"f", argv, envp)
+                .map(|(argv, envp, _)| (argv, envp))
+        };
+        assert_eq!(arrays(0, 0), Ok((Vec::new(), Vec::new())));
+        let fault = Err(negative_errno(libc::EFAULT));
+        assert_eq!(read(&[0x60_0000], &[]), fault);
+        assert_eq!(arrays(0x60_0000, 0), Err(negative_errno(libc::EFAULT)));
+
+        // The strings keep their order, though the last is read first.
+        assert_eq!(
+            read(&[string(3), string(2)], &[string(1), string(4)]),
+            Ok((2, 2))
+        );
+        let text = |strings: [&str; 2]| strings.map(str::to_owned).to_vec();
+        assert_eq!(
+            arrays(ARGV, ENVP),
+            Ok((text(["aa", "a"]), text(["", "aaa"])))
+        );
+        // Of two bad strings, the later one gives the errno, and any in the
+        // environment before those in the arguments.
+        let (bad, long) = (0x60_0000, string(LONGEST + 1));
+        assert_eq!(read(&[bad, long], &[]), too_big);
+        assert_eq!(read(&[long, bad], &[]), fault);
+        assert_eq!(read(&[bad], &[long]), too_big);
+        assert_eq!(read(&[long], &[bad]), fault);
+
+        // Empty strings, 9 bytes each with their pointers.
+        let most = ((2 << 20) - 2) / 9;
+        assert_eq!(read(&vec![string(1); most], &[]), Ok((most, 0)));
+        assert_eq!(read(&vec![string(1); most + 1], &[]), too_big);
+    }
 
     #[test]
     fn struct_bytes_are_the_value_bytes() {

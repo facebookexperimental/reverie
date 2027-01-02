@@ -1731,14 +1731,6 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                 Err(error) => return read_c_string_errno(error),
             }
         };
-        let argv = match read_string_array(&memory.view(), argv_address) {
-            Ok(argv) => argv,
-            Err(error) => return error,
-        };
-        let envp = match read_string_array(&memory.view(), envp_address) {
-            Ok(envp) => envp,
-            Err(error) => return error,
-        };
         let executable = match retained {
             Some(executable) => {
                 // Admission proves a supported target, not guaranteed exec
@@ -1780,6 +1772,12 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         } else {
             path
         };
+        // Linux reads the strings once it has opened the file.
+        let strings = read_exec_strings(&memory.view(), &execfn, argv_address, envp_address);
+        let (argv, envp, room) = match strings {
+            Ok(strings) => strings,
+            Err(error) => return error,
+        };
         let path = executable.path;
         let image = executable.image;
         let mut executable_file = executable.file;
@@ -1800,7 +1798,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             (image, argv)
         } else {
             let script_name = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&execfn));
-            match resolve_exec_shebang(script_name, image, argv, |interpreter| {
+            match resolve_exec_shebang(script_name, image, argv, room, |interpreter| {
                 let resolved =
                     read_executable_file(&self.state, interpreter, &mut self.unsupported_refusal)?;
                 executable_file = resolved.file;

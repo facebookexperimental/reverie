@@ -25,8 +25,6 @@ const DEATH_SIGNAL: &str = "the executor refuses PR_SET_PDEATHSIG for this proce
 const SHARED_PENDING: &str =
     "a process with two threads gets no process-wide signal: nothing picks the thread yet";
 const WORKER: &str = "an exec by a thread that isn't the first is refused, by name";
-const LONG_ARGUMENT: &str =
-    "the executor's reader of the arguments answers ENAMETOOLONG, not E2BIG";
 
 const GAPS: &[Gap] = &[
     Gap {
@@ -88,11 +86,6 @@ const GAPS: &[Gap] = &[
         rule: "after-posix-timer",
         answer: "-38",
         why: TIMERS,
-    },
-    Gap {
-        rule: "failed-long-argument",
-        answer: "errno=-36 changed=none",
-        why: LONG_ARGUMENT,
     },
     Gap {
         rule: "worker-exec",

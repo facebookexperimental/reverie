@@ -10,8 +10,8 @@
 //! backend: a guest under a backend gets the answers that Linux gives.
 //!
 //! The guest (`exec_rules.c`) writes one answer per rule. It covers the errno
-//! of an exec that fails, for 14 reasons, and the state that such an exec
-//! changed, which must be none. It covers the same state in the new image
+//! of 19 execs that fail, and the state that each of them changed, which must
+//! be none. It covers the same state in the new image
 //! after an exec that succeeds, and after one by a thread that isn't the
 //! first. The expected answers are not written down here. They come from a
 //! native run of the same guest on the same host.

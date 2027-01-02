@@ -48047,6 +48047,11 @@ mod tests {
         *state.thread_group_leader_name.lock().unwrap() = state.thread_name;
     }
 
+    /// Room for any script's line.
+    fn script_room() -> reverie::provider::exec::StringRoom {
+        reverie::provider::exec::StringRoom::new(crate::elf::STACK_LIMIT, b"", 1, 0).unwrap()
+    }
+
     #[test]
     fn resolve_exec_shebang_plain_elf_is_unchanged() {
         let dir = TestDir::new();
@@ -48057,6 +48062,7 @@ mod tests {
             prog.clone(),
             FAKE_ELF.to_vec(),
             vec!["prog".to_owned(), "-a".to_owned()],
+            script_room(),
             |path| std::fs::read(path).map_err(io_error),
         )
         .unwrap();
@@ -48077,6 +48083,7 @@ mod tests {
             script.clone(),
             script_body.into_bytes(),
             vec!["script".to_owned(), "arg1".to_owned()],
+            script_room(),
             |path| std::fs::read(path).map_err(io_error),
         )
         .unwrap();
@@ -48106,6 +48113,7 @@ mod tests {
             a.clone(),
             std::fs::read(&a).unwrap(),
             vec!["a".to_owned()],
+            script_room(),
             |path| std::fs::read(path).map_err(io_error),
         )
         .unwrap_err();

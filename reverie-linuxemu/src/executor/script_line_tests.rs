@@ -16,6 +16,7 @@ fn script_line_resolve(path: &std::path::Path) -> Result<(std::path::PathBuf, Ve
         path.to_owned(),
         std::fs::read(path).unwrap(),
         vec![path.to_str().unwrap().to_owned(), "tail".to_owned()],
+        script_room(),
         |interpreter| std::fs::read(interpreter).map_err(io_error),
     )
     .map(|(interpreter, _, argv)| (interpreter, argv))

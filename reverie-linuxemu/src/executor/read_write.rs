@@ -10,6 +10,7 @@
 
 use reverie::provider::exec::BINPRM_BUF_SIZE;
 use reverie::provider::exec::ScriptFailure;
+use reverie::provider::exec::StringRoom;
 use reverie::provider::exec::follow_script_lines;
 
 use super::*;
@@ -704,11 +705,13 @@ pub(super) fn resolve_guest_exec_image<S: reverie::provider::AddressSpaceOwner>(
 /// `[interp, optional argument, script_path, <original argv[1..]>]`. Each
 /// level therefore replaces `argv[0]` with at most two entries made from at
 /// most 253 bytes of the line each, and the script's path, and there are at
-/// most five levels. Errors are returned as negative errnos.
+/// most five levels. They must fit in `room`, what the arguments and the
+/// environment left of Linux's. Errors are returned as negative errnos.
 pub(super) fn resolve_exec_shebang(
     mut path: std::path::PathBuf,
     image: Vec<u8>,
     mut argv: Vec<String>,
+    mut room: StringRoom,
     mut read_interpreter: impl FnMut(&std::path::Path) -> Result<Vec<u8>, i64>,
 ) -> Result<(std::path::PathBuf, Vec<u8>, Vec<String>), i64> {
     let read_head = |image: &Vec<u8>, head: &mut [u8; BINPRM_BUF_SIZE]| {
@@ -717,11 +720,13 @@ pub(super) fn resolve_exec_shebang(
         Ok(length)
     };
     let image = follow_script_lines(image, read_head, |line| {
+        let first = argv.first().map_or(0, String::len);
+        room.take_script(first, path.as_os_str().as_bytes(), &line)
+            .map_err(|errno| negative_errno(errno.into_raw()))?;
         let interpreter = std::path::PathBuf::from(std::ffi::OsString::from_vec(line.interpreter));
-        // The guest's argv was read under the executor's limits (4096 entries,
-        // 128 KiB in all); this level replaces argv[0] with at most two entries
-        // made from at most 253 bytes of the line each, and the script's path,
-        // and moves the rest. Allocated fallibly all the same: one this process
+        // The guest's argv was read under Linux's limits
+        // (`read_exec_strings`), and this level stays within them.
+        // Allocated fallibly all the same: one this process
         // cannot allocate is ENOMEM, which an exec refuses as this backend's
         // own (`exec_host_memory_refusal`). An empty argv still gets all three.
         let mut rewritten = Vec::new();

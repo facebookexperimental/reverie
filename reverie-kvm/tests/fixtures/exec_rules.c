@@ -50,6 +50,7 @@ typedef unsigned long u64;
 #define SYS_timer_gettime 224
 #define SYS_exit_group 231
 #define SYS_tgkill 234
+#define SYS_prlimit64 302
 
 static i64 raw(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     i64 r;
@@ -98,6 +99,13 @@ static u64 number(const char *s) {
     while (*s >= '0' && *s <= '9')
         v = v * 10 + (u64)(*s++ - '0');
     return v;
+}
+
+static i64 length_of(const char *s) {
+    i64 n = 0;
+    while (s[n])
+        n++;
+    return n;
 }
 
 static int same(const char *a, const char *b) {
@@ -232,7 +240,35 @@ static void wait_forever(void) {
         CALL(SYS_pause, 0, 0, 0, 0);
 }
 
+/* One byte too long for an argument; from its second byte on, the longest. */
 static char long_argument[131073];
+static char *many[6001];
+
+/* `many`, as `count` arguments of which the first `longest` are the longest. */
+static char **arguments(int count, int longest) {
+    int i;
+    for (i = 0; i < count; i++)
+        many[i] = i < longest ? long_argument + 1 : (char *)"a";
+    many[count] = 0;
+    return many;
+}
+
+/* `many`, as 6000 strings that take `room` bytes with their NULs. */
+static char **filling(i64 room) {
+    i64 longest = (room - 6000 * 2) / (131072 - 2);
+    i64 last = room - longest * 131072 - (5999 - longest) * 2;
+    arguments(6000, (int)longest);
+    many[5999] = long_argument + 131072 - (last - 1);
+    return many;
+}
+
+/* The same strings, with a short one first. */
+static char **small_first(char **strings) {
+    char *first = strings[0];
+    strings[0] = strings[5998];
+    strings[5998] = first;
+    return strings;
+}
 
 /* Reports how a step of the set-up went. */
 static void step(const char *name, i64 result) {
@@ -290,14 +326,14 @@ static void line_of(const char *name, i64 value) {
     send();
 }
 
-static void failing(const char *name, const char *path, char **argv) {
+static void failing(const char *name, const char *path, char **argv, char **envp) {
     char *none[1] = {0};
     char *own[2] = {(char *)path, 0};
     i64 before[FIELDS], after[FIELDS];
     i64 r;
     int field, changed = 0;
     observe(before);
-    r = CALL(SYS_execve, path, argv ? argv : own, none, 0);
+    r = CALL(SYS_execve, path, argv ? argv : own, envp ? envp : none, 0);
     observe(after);
     put("W failed-");
     put(name);
@@ -361,18 +397,23 @@ void entry(long *stack) {
     long argc = stack[0];
     char **argv = (char **)(stack + 1);
     char texts[4][24];
-    char *next[9];
+    char **next;
     char *none[1] = {0};
-    char *long_argv[3];
-    i64 r;
+    char *long_argv[3], *long_envp[2] = {long_argument, 0};
+    i64 r, length, room;
+    u64 stack_limit[2] = {8 << 20, 8 << 20};
 
-    if (argc == 8 && same(argv[1], "after")) {
+    if (argc > 7 && same(argv[1], "after")) {
         directory = argv[2];
         pid = number(argv[3]);
         sibling = number(argv[4]);
         mapped = number(argv[5]);
         timer = number(argv[6]);
         report("after");
+        line_of("after-argument-count", argc);
+        for (r = 7, length = 0; r < argc; r++)
+            length += length_of(argv[r]);
+        line_of("after-argument-bytes", length);
         /* Ignoring the pending signals drops them: see set_up. */
         {
             struct action ignore = {1, 0x04000000, (u64)restore, 0};
@@ -401,26 +442,56 @@ void entry(long *stack) {
     set_up();
     report("before");
 
-    failing("missing", "missing", 0);
-    failing("forbidden", "forbidden", 0);
-    failing("directory", ".", 0);
-    failing("below-a-file", "data/x", 0);
-    failing("empty-path", "", 0);
-    failing("text", "text", 0);
-    failing("cut", "cut", 0);
-    failing("no-machine", "no-machine", 0);
-    failing("lost-loader", "lost-loader", 0);
-    failing("orphan-script", "orphan-script", 0);
-    failing("script-loop", "script-loop", 0);
-    failing("bad-path", (char *)8, 0);
-    failing("bad-argv", argv[1], (char **)8);
+    failing("missing", "missing", 0, 0);
+    failing("forbidden", "forbidden", 0, 0);
+    failing("directory", ".", 0, 0);
+    failing("below-a-file", "data/x", 0, 0);
+    failing("empty-path", "", 0, 0);
+    failing("text", "text", 0, 0);
+    failing("cut", "cut", 0, 0);
+    failing("no-machine", "no-machine", 0, 0);
+    failing("lost-loader", "lost-loader", 0, 0);
+    failing("orphan-script", "orphan-script", 0, 0);
+    failing("script-loop", "script-loop", 0, 0);
+    failing("bad-path", (char *)8, 0, 0);
+    failing("bad-argv", argv[1], (char **)8, 0);
     for (r = 0; r + 1 < (i64)sizeof long_argument; r++)
         long_argument[r] = 'a';
     long_argv[0] = argv[1];
     long_argv[1] = long_argument;
     long_argv[2] = 0;
-    failing("long-argument", argv[1], long_argv);
+    failing("long-argument", argv[1], long_argv, 0);
+    /* A file whose loader is missing: Linux reads the arguments first. */
+    failing("many-arguments", "lost-loader", arguments(6000, 0), 0);
+    failing("much-argument-text", "lost-loader", arguments(6000, 12), 0);
+    failing("too-much-argument-text", "lost-loader", arguments(6000, 50), 0);
+    /* The exact limit: with a stack of 8 MiB, 2 MiB for the file name, the
+     * pointers and the strings. KVM's stack is always 8 MiB, and it refuses
+     * the call that says so. */
+    CALL(SYS_prlimit64, 0, 3, stack_limit, 0);
+    room = (2 << 20) - 12 - 6000 * 8;
+    failing("fullest-arguments", "lost-loader", filling(room), 0);
+    failing("one-byte-over", "lost-loader", filling(room + 1), 0);
+    /* Without arguments there is an empty one: a pointer and a NUL. */
+    failing("fullest-environment", "lost-loader", none, filling(room - 9));
+    failing("environment-over", "lost-loader", none, filling(room - 8));
+    /* A script's name and its interpreter take the place of the first
+     * argument, here "a". */
+    room = (2 << 20) - 14 - 6000 * 8 + 2 - 14 - (length_of(directory) + 9);
+    failing("fullest-script", "orphan-script", small_first(filling(room)), 0);
+    failing("script-over", "orphan-script", small_first(filling(room + 1)), 0);
+    /* Where two things are wrong, the first that Linux looks at counts: the
+     * file, the environment from its end, the arguments from theirs. */
+    failing("missing-and-long", "missing", long_argv, 0);
+    long_argv[0] = (char *)8;
+    failing("bad-then-long", argv[1], long_argv, 0);
+    long_argv[0] = long_argument;
+    long_argv[1] = (char *)8;
+    failing("long-then-bad", argv[1], long_argv, 0);
+    failing("bad-and-long-environment", argv[1], long_argv, long_envp);
 
+    /* The first seven are replaced, so eight of the longest stay. */
+    next = arguments(6000, 15);
     next[0] = argv[1];
     next[1] = (char *)"after";
     next[2] = directory;
@@ -428,8 +499,6 @@ void entry(long *stack) {
     next[4] = decimal(sibling, texts[1] + sizeof texts[1]);
     next[5] = decimal(mapped, texts[2] + sizeof texts[2]);
     next[6] = decimal(timer, texts[3] + sizeof texts[3]);
-    next[7] = (char *)"end";
-    next[8] = 0;
     r = CALL(SYS_execve, argv[1], next, none, 0);
     line_of("exec-returned", r);
     CALL(SYS_exit_group, 24, 0, 0, 0);

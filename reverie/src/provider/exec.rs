@@ -1236,6 +1236,74 @@ pub fn follow_script_lines<F, E>(
     }
 }
 
+/// The room that Linux leaves for the strings of an exec: the file name, the
+/// arguments and the environment (`bprm_stack_limits` and `copy_strings` in
+/// fs/exec.c). An exec that needs more fails with E2BIG.
+///
+/// One argument or environment string takes at most [`Self::LONGEST`] bytes.
+/// All strings, and 8 bytes for each pointer to an argument or environment
+/// string, take at most [`Self::total`]. Each string counts its NUL.
+#[derive(Debug)]
+pub struct StringRoom(usize);
+
+impl StringRoom {
+    /// The longest string (MAX_ARG_STRLEN).
+    pub const LONGEST: usize = 128 * 1024;
+
+    /// A quarter of the soft stack limit, between 128 KiB and 6 MiB.
+    pub fn total(stack_limit: u64) -> usize {
+        (stack_limit / 4).clamp(128 << 10, 6 << 20) as usize
+    }
+
+    /// What an exec of `filename` with `argc` arguments and `envc` environment
+    /// strings leaves for those strings. One without arguments gets an empty
+    /// one, which is taken here.
+    pub fn new(
+        stack_limit: u64,
+        filename: &[u8],
+        argc: usize,
+        envc: usize,
+    ) -> std::result::Result<Self, Errno> {
+        let pointers = argc.max(1).saturating_add(envc).saturating_mul(8);
+        Self::total(stack_limit)
+            .checked_sub(pointers)
+            .and_then(|room| room.checked_sub(filename.len() + 1 + usize::from(argc == 0)))
+            .map(Self)
+            .ok_or(Errno::E2BIG)
+    }
+
+    /// The most bytes that the next string can take, its NUL included.
+    pub fn next(&self) -> usize {
+        self.0.min(Self::LONGEST)
+    }
+
+    /// Takes the room for a string of `length` bytes without its NUL.
+    pub fn take(&mut self, length: usize) -> std::result::Result<(), Errno> {
+        if length >= self.next() {
+            return Err(Errno::E2BIG);
+        }
+        self.0 -= length + 1;
+        Ok(())
+    }
+
+    /// Exchanges the first argument, of `first` bytes, for what the exec of
+    /// the script named `script` passes instead: that name, the argument on
+    /// its `line` and the interpreter (`load_script`).
+    pub fn take_script(
+        &mut self,
+        first: usize,
+        script: &[u8],
+        line: &ScriptLine,
+    ) -> std::result::Result<(), Errno> {
+        self.0 += first + 1;
+        self.take(script.len())?;
+        if let Some(argument) = &line.argument {
+            self.take(argument.len())?;
+        }
+        self.take(line.interpreter.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1465,6 +1533,49 @@ mod tests {
             matches!(&error, ExecImageError::Unsupported(message) if message == expected),
             "{name}: {error}"
         );
+    }
+
+    #[test]
+    fn exec_strings_have_linux_room() {
+        for (stack, total) in [
+            (0, 128 << 10),
+            (512 << 10, 128 << 10),
+            (1 << 20, 256 << 10),
+            (8 << 20, 2 << 20),
+            (24 << 20, 6 << 20),
+            (u64::MAX, 6 << 20),
+        ] {
+            assert_eq!(StringRoom::total(stack), total, "{stack}");
+        }
+        let stack = 1 << 20; // 262144 bytes in all.
+        let new = |name: &[u8], argc, envc| StringRoom::new(stack, name, argc, envc);
+        // The name's 4 bytes and 3 pointers, then two strings that take the rest.
+        let mut room = new(b"abc", 2, 1).unwrap();
+        assert_eq!(room.next(), 131_072);
+        assert_eq!(room.take(131_072), Err(Errno::E2BIG));
+        assert_eq!(room.take(131_071), Ok(()));
+        assert_eq!(room.next(), 262_144 - 4 - 24 - 131_072);
+        assert_eq!(room.take(131_044), Err(Errno::E2BIG));
+        assert_eq!(room.take(131_043), Ok(()));
+        assert_eq!(room.take(0), Err(Errno::E2BIG));
+        // No arguments count as an empty one.
+        let mut one = new(b"", 1, 1).unwrap();
+        one.take(0).unwrap();
+        assert_eq!(new(b"", 0, 1).unwrap().0, one.0);
+        // A script's line: "/s", "-x" and "/i" for an argument of 4 bytes.
+        let line = || parse_script_line(b"#!/i -x\n").unwrap().unwrap();
+        for (left, fits) in [(4, true), (3, false)] {
+            let mut room = StringRoom(left);
+            assert_eq!(room.take_script(4, b"/s", &line()).is_ok(), fits);
+        }
+        let mut room = StringRoom(1);
+        let bare = parse_script_line(b"#!/i\n").unwrap().unwrap();
+        assert_eq!(room.take_script(4, b"/s", &bare), Ok(()));
+        assert_eq!(room.0, 0);
+        // Pointers alone can be too many.
+        assert!(new(b"", 32_767, 0).is_ok());
+        assert_eq!(new(b"", 32_768, 0).unwrap_err(), Errno::E2BIG);
+        assert_eq!(new(b"", usize::MAX, 1).unwrap_err(), Errno::E2BIG);
     }
 
     #[test]
