@@ -809,7 +809,7 @@ fn access_check_effective(credentials: &crate::elf::Credentials, flags: libc::c_
 
 /// The host kernel's answer to `faccessat2(host_fd, "", mode, host_flags)`,
 /// decided with the calling thread's credentials.
-fn host_access_check(host_fd: RawFd, mode: libc::c_int, host_flags: libc::c_int) -> i64 {
+pub(super) fn host_access_check(host_fd: RawFd, mode: libc::c_int, host_flags: libc::c_int) -> i64 {
     let empty_path = b"\0";
     // SAFETY: empty_path is NUL-terminated, and the caller keeps host_fd open
     // for the call.

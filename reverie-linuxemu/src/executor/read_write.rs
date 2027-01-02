@@ -519,24 +519,15 @@ fn exec_open_errno(
 /// execute check is faccessat2 with AT_EACCESS, so it judges this process's
 /// credentials, as every guest open does; a host that refuses faccessat2
 /// (ENOSYS or EPERM) gives the exec that errno.
-fn check_executable_regular_file(pinned: &std::fs::File) -> Result<(), i64> {
+pub(crate) fn check_executable_regular_file(pinned: &std::fs::File) -> Result<(), i64> {
     if file_mode(pinned)? & libc::S_IFMT != libc::S_IFREG {
         return Err(negative_errno(libc::EACCES));
     }
-    // SAFETY: the empty path is NUL-terminated and pinned's descriptor is live.
-    let access = unsafe {
-        libc::syscall(
-            libc::SYS_faccessat2,
-            pinned.as_raw_fd(),
-            c"".as_ptr(),
-            libc::X_OK,
-            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-        )
-    };
-    if access != 0 {
-        return Err(io_error(std::io::Error::last_os_error()));
+    let own = libc::AT_EMPTY_PATH | libc::AT_EACCESS;
+    match host_access_check(pinned.as_raw_fd(), libc::X_OK, own) {
+        0 => Ok(()),
+        errno => Err(errno),
     }
-    Ok(())
 }
 
 /// Reads the file `pinned` holds, through a descriptor of its own that is
@@ -650,18 +641,7 @@ pub(super) fn resolve_guest_exec_image<S: reverie::provider::AddressSpaceOwner>(
                 .executable_file
                 .as_ref()
                 .ok_or_else(|| negative_errno(libc::ENOENT))?;
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_faccessat2,
-                    file.as_raw_fd(),
-                    c"".as_ptr(),
-                    libc::X_OK,
-                    libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-                )
-            };
-            if result != 0 {
-                return Err(io_error(std::io::Error::last_os_error()));
-            }
+            check_executable_regular_file(file)?;
             let mut image = Vec::new();
             if image
                 .try_reserve_exact(state.executable_image.len())

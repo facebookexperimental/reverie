@@ -1740,17 +1740,8 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                     .file
                     .as_ref()
                     .expect("retained exec owns its image file");
-                let access = unsafe {
-                    libc::syscall(
-                        libc::SYS_faccessat2,
-                        file.as_raw_fd(),
-                        c"".as_ptr(),
-                        libc::X_OK,
-                        libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-                    )
-                };
-                if access != 0 {
-                    return io_error(std::io::Error::last_os_error());
+                if let Err(errno) = check_executable_regular_file(file) {
+                    return errno;
                 }
                 executable
             }
@@ -1772,7 +1763,8 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         } else {
             path
         };
-        // Linux reads the strings once it has opened the file.
+        // Linux opens the file first and reads the strings after that. Kernels
+        // before 6.8 read the strings first.
         let strings = read_exec_strings(&memory.view(), &execfn, argv_address, envp_address);
         let (argv, envp, room) = match strings {
             Ok(strings) => strings,

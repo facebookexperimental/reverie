@@ -1,0 +1,5 @@
+- reverie-linuxemu, reverie-kvm: a run's first program opens its interpreters, the one a `#!` line names and the one in `PT_INTERP`, as Linux's exec does.
+  - Both are looked up from the working directory. A script's interpreter is no longer searched for in `PATH`.
+  - Both have to be regular files that this process may execute. Until now a file without execute permission ran, and a FIFO made the start wait for a writer.
+  - An interpreter that may be executed but not read (mode 111) runs on Linux. Here it is still refused.
+  - A script's interpreter gets the name that the `#!` line gives it as `argv[0]`, where it used to get the path with its symbolic links resolved. So `#!/bin/sh` starts a shell as `/bin/sh`.

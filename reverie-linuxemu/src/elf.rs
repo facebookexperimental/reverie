@@ -3262,6 +3262,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         .ok_or_else(|| Error::UnsupportedElf("argv must contain at least argv[0]".to_string()))?;
     let execfn = execfn.unwrap_or(argv0.as_bytes());
     let mut script_name = script_name.map(str::to_owned);
+    let mut script_interpreter = None;
     let mut argv: Vec<String> = argv.iter().map(|entry| (*entry).to_owned()).collect();
     let read_head = |image: &Cow<'_, [u8]>, head: &mut [u8; BINPRM_BUF_SIZE]| {
         let length = image.len().min(head.len());
@@ -3284,42 +3285,32 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         };
         let interpreter = utf8(line.interpreter)?;
         let optional_argument = line.argument.map(utf8).transpose()?;
-        let script_path = if let Some(name) = script_name.as_ref() {
-            PathBuf::from(name)
-        } else if let Some(file) = executable_file.as_ref() {
-            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
-        } else {
-            resolve_executable_path(&argv[0], envp, cwd.path())?
+        let name = match (script_name.replace(interpreter.clone()), &executable_file) {
+            (Some(name), _) => name,
+            (None, Some(file)) => {
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                path.to_string_lossy().into_owned()
+            }
+            (None, None) => {
+                let path = resolve_executable_path(&argv[0], envp, cwd.path())?;
+                path.to_string_lossy().into_owned()
+            }
         };
-        let interpreter_path = resolve_executable_path(&interpreter, envp, cwd.path())?;
-        let read_error = |error| {
-            Error::UnsupportedElf(format!(
-                "cannot read script interpreter {interpreter_path:?}: {error}"
-            ))
-        };
-        let interpreter_image = if executable_file.is_some() {
-            let file = File::open(&interpreter_path).map_err(read_error)?;
-            let image = read_file_image(&file).map_err(read_error)?;
-            executable_file = Some(Arc::new(file));
-            image
-        } else {
-            std::fs::read(&interpreter_path).map_err(read_error)?
-        };
-        if interpreter_image.len() as u64 > MAX_INTERPRETER_BYTES {
-            return Err(Error::UnsupportedElf(format!(
-                "script interpreter {interpreter_path:?} exceeds {MAX_INTERPRETER_BYTES} bytes"
-            )));
-        }
-        // This level replaces argv[0].
+        // From the working directory, as any path: only a shell reads PATH.
+        let (image, file) = read_interpreter(&cwd.path().join(&interpreter))?;
+        // A run started from bytes still has no file of its own.
+        executable_file = executable_file.take().map(|_| file.clone());
+        script_interpreter = Some(file);
+        // This level replaces argv[0]. Linux passes both names as they were
+        // given: a shell goes by the name it is run as.
         argv.splice(
             ..1,
-            [interpreter_path.to_string_lossy().into_owned()]
+            [interpreter]
                 .into_iter()
                 .chain(optional_argument)
-                .chain([script_path.to_string_lossy().into_owned()]),
+                .chain([name]),
         );
-        script_name = script_name.take().map(|_| interpreter);
-        Ok(Cow::Owned(interpreter_image))
+        Ok(Cow::Owned(image))
     })
     .map_err(|failure| match failure {
         ScriptFailure::Rule(Errno::ELOOP) => {
@@ -3361,7 +3352,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             ));
         }
         (Some(path), InterpreterSource::HostPath) => {
-            let (image, file) = read_interpreter(&path)?;
+            let (image, file) = read_interpreter(&cwd.path().join(path))?;
             staged_interpreter = image;
             (Some(staged_interpreter.as_slice()), Some(file))
         }
@@ -3571,7 +3562,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     // final interpreter's file is the one named and image refusals keep
     // their order. Its handles live in one value, which is what closes them
     // on any later refusal.
-    let resolved = resolve_load(cwd, executable_file.as_ref(), argv0, envp, execfn)?;
+    let program_file = script_interpreter.as_ref().or(executable_file.as_ref());
+    let resolved = resolve_load(cwd, program_file, argv0, envp, execfn)?;
     let (cwd_fd, executable_path, thread_name) = (
         resolved.cwd_fd,
         resolved.executable_path,
@@ -3876,7 +3868,11 @@ fn copy_image(image: &[u8]) -> Result<std::sync::Arc<Vec<u8>>> {
 /// file-table entry this process could not get (EMFILE, ENOMEM, ENFILE) is
 /// this backend's own: the host error itself, which an exec refuses by name.
 /// Any other failure stays the image's (ENOEXEC), as before.
-fn interpreter_open_error(path: &str, action: &str, error: std::io::Error) -> Error {
+fn interpreter_open_error(
+    path: impl std::fmt::Debug,
+    action: &str,
+    error: std::io::Error,
+) -> Error {
     if reverie_kvm_core::host_limits::HostResourceExhaustion::of(&error).is_some() {
         Error::HostIo(error)
     } else {
@@ -3886,22 +3882,29 @@ fn interpreter_open_error(path: &str, action: &str, error: std::io::Error) -> Er
 
 #[cfg(test)]
 fn read_interpreter_image(path: &str) -> Result<Vec<u8>> {
-    read_interpreter(path).map(|(image, _)| image)
+    read_interpreter(Path::new(path)).map(|(image, _)| image)
 }
 
-/// The image of the program interpreter at `path`, and the file it was read
-/// from, which the interpreter's mappings map.
-fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
-    let file =
-        std::fs::File::open(path).map_err(|error| interpreter_open_error(path, "open", error))?;
+/// Opens the host's file at `path` for reading where Linux would exec it, and
+/// refuses it with EACCES otherwise. The check comes before the open, which
+/// for a FIFO would wait for a writer.
+fn open_program(path: &Path) -> std::io::Result<File> {
+    let found = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)?;
+    crate::executor::check_executable_regular_file(&found)
+        .map_err(|errno| std::io::Error::from_raw_os_error(-errno as i32))?;
+    File::open(format!("/proc/self/fd/{}", found.as_raw_fd()))
+}
+
+/// The image of the interpreter at `path`, a program's or a script's, and the
+/// file it was read from, which the interpreter's mappings map.
+fn read_interpreter(path: &Path) -> Result<(Vec<u8>, Arc<File>)> {
+    let file = open_program(path).map_err(|error| interpreter_open_error(path, "open", error))?;
     let metadata = file
         .metadata()
         .map_err(|error| interpreter_open_error(path, "stat", error))?;
-    if !metadata.is_file() {
-        return Err(Error::UnsupportedElf(format!(
-            "interpreter {path:?} is not a regular file",
-        )));
-    }
     if metadata.len() > MAX_INTERPRETER_BYTES {
         return Err(Error::UnsupportedElf(format!(
             "interpreter {path:?} exceeds {MAX_INTERPRETER_BYTES} bytes",
@@ -5416,12 +5419,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             argv,
-            [
-                interpreter.canonicalize().unwrap().to_str().unwrap(),
-                inner_name,
-                "./outer",
-                "a"
-            ]
+            [interpreter.to_str().unwrap(), inner_name, "./outer", "a"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5795,7 +5793,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ld.so");
-        std::fs::write(&path, test_elf(ET_DYN, vaddr, memsz, None, &[0x0f, 0x0b])).unwrap();
+        let image = test_elf(ET_DYN, vaddr, memsz, None, &[0x0f, 0x0b]);
+        write_program(&path, 0o755, &image);
         let main = test_elf(
             ET_EXEC,
             TEST_LOAD_ADDRESS,
@@ -6183,7 +6182,7 @@ mod tests {
         let path = dir.join("ld.so");
         let mut interpreter = test_elf(ET_DYN, 0, 0x2000, None, &[0x0f, 0x0b]);
         interpreter[72..80].copy_from_slice(&0x9000_u64.to_le_bytes());
-        std::fs::write(&path, interpreter).unwrap();
+        write_program(&path, 0o755, &interpreter);
         let malformed = test_elf(
             ET_EXEC,
             TEST_LOAD_ADDRESS,
@@ -6314,7 +6313,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ld.so");
-        std::fs::write(&path, test_elf(ET_DYN, 0, 0x2000, None, &[0x0f, 0x0b])).unwrap();
+        let interpreter = test_elf(ET_DYN, 0, 0x2000, None, &[0x0f, 0x0b]);
+        write_program(&path, 0o755, &interpreter);
         let mut main = test_elf(ET_DYN, vaddr, memsz, Some(&path), &[0x0f, 0x0b]);
         // The PT_LOAD header follows the PT_INTERP one; p_align is its last word.
         let align_at = 64 + 56 + 48;
@@ -6799,6 +6799,77 @@ mod tests {
         );
     }
 
+    fn write_program(path: impl AsRef<Path>, mode: u32, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = path.as_ref();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A run's first program opens an interpreter, a script's or its own, as
+    /// an exec does: from the working directory and never by PATH, and only a
+    /// regular file that it may execute. A script's interpreter is then run
+    /// by the name that the script gave it, which a shell goes by.
+    #[test]
+    fn a_first_programs_interpreters_are_opened_as_an_exec_opens_them() {
+        let directory = std::env::temp_dir().canonicalize().unwrap();
+        let directory = directory.join(format!("reverie-kvm-interpreters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("bin")).unwrap();
+        let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
+        let program = test_static_elf(&[0x0f, 0x0b]);
+        let loader = minimal_test_interpreter(&[0x0f, 0x0b], 1);
+        write_program(path("first"), 0o755, b"");
+        for (kind, image) in [("script", &program), ("program", &loader)] {
+            write_program(path(&format!("{kind}-good")), 0o755, image);
+            write_program(path(&format!("{kind}-forbidden")), 0o644, image);
+            write_program(path(&format!("bin/{kind}-on-path")), 0o755, image);
+            let link = path(&format!("{kind}-link"));
+            std::os::unix::fs::symlink(path(&format!("{kind}-good")), link).unwrap();
+            let pipe = std::ffi::CString::new(path(&format!("{kind}-pipe"))).unwrap();
+            // SAFETY: mkfifo only reads the NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o755) }, 0);
+            std::fs::create_dir(path(&format!("{kind}-directory"))).unwrap();
+        }
+        let search = format!("PATH={}", path("bin"));
+        // The interpreter's name to argv[0] and the executable, or the error.
+        let load = |kind: &str, name: &str| {
+            let image = match kind {
+                "script" => format!("#!{name}\n").into_bytes(),
+                _ => minimal_test_elf_with_interpreter(&[0xf4], format!("{name}\0").as_bytes()),
+            };
+            let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+            let first = path("first");
+            load_static_elf(&mut memory, &image, &[&first], &[&search], &directory)
+                .map(|loaded| {
+                    let argv0 = String::from_utf8(loaded.argv0).unwrap();
+                    (argv0, loaded.executable_path.to_str().unwrap().to_owned())
+                })
+                .map_err(|error| error.to_string())
+        };
+        for name in ["script-good", "script-link", "./script-good"] {
+            let expected = (name.to_owned(), path("script-good"));
+            assert_eq!(load("script", name), Ok(expected), "{name}");
+        }
+        let first = (path("first"), path("first"));
+        for name in ["program-good", "program-link", "./program-good"] {
+            assert_eq!(load("program", name), Ok(first.clone()), "{name}");
+        }
+        for kind in ["script", "program"] {
+            for (name, why) in [
+                ("forbidden", "Permission denied"),
+                ("pipe", "Permission denied"),
+                ("directory", "Permission denied"),
+                ("on-path", "No such file"),
+            ] {
+                let name = format!("{kind}-{name}");
+                let error = load(kind, &name).unwrap_err();
+                assert!(error.contains(&name) && error.contains(why), "{error}");
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// A run's first program follows nested scripts as an exec does: five
     /// levels, then the limit, but only once the sixth script's own
     /// interpreter has been opened.
@@ -6810,11 +6881,12 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
         // "0" is a program, and every script names the one before it.
-        std::fs::write(path("0"), test_static_elf(&[0x0f, 0x0b])).unwrap();
+        write_program(path("0"), 0o755, &test_static_elf(&[0x0f, 0x0b]));
         for level in 1..=6 {
-            let line = |before: &str| format!("#!{} -{level}\n", path(before));
-            std::fs::write(path(&level.to_string()), line(&(level - 1).to_string())).unwrap();
-            std::fs::write(path(&format!("m{level}")), line(&format!("m{}", level - 1))).unwrap();
+            for kind in ["", "m"] {
+                let line = format!("#!{} -{level}\n", path(&format!("{kind}{}", level - 1)));
+                write_program(path(&format!("{kind}{level}")), 0o755, line.as_bytes());
+            }
         }
         // Loads `name` from its bytes, or from its file, and returns its argv.
         let load = |name: &str, from_file: bool| -> Result<Vec<String>> {
@@ -6874,10 +6946,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
-        std::fs::write(path("0"), test_static_elf(&[0x0f, 0x0b])).unwrap();
+        write_program(path("0"), 0o755, &test_static_elf(&[0x0f, 0x0b]));
         for level in 1..=5 {
             let line = format!("#!{}\n", path(&(level - 1).to_string()));
-            std::fs::write(path(&level.to_string()), line).unwrap();
+            write_program(path(&level.to_string()), 0o755, line.as_bytes());
         }
         let mut wrong = Vec::new();
         for from_file in [false, true] {

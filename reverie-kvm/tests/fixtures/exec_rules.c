@@ -453,6 +453,10 @@ void entry(long *stack) {
     failing("lost-loader", "lost-loader", 0, 0);
     failing("orphan-script", "orphan-script", 0, 0);
     failing("script-loop", "script-loop", 0, 0);
+    failing("forbidden-loader", "forbidden-loader", 0, 0);
+    failing("forbidden-script", "forbidden-script", 0, 0);
+    failing("directory-script", "directory-script", 0, 0);
+    failing("pipe", "pipe", 0, 0);
     failing("bad-path", (char *)8, 0, 0);
     failing("bad-argv", argv[1], (char **)8, 0);
     for (r = 0; r + 1 < (i64)sizeof long_argument; r++)

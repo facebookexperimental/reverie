@@ -161,6 +161,8 @@ impl Programs {
         compile("exec_rules_guest", &["-static", "-no-pie"]);
         let loader = format!("-Wl,--dynamic-linker={}", at("missing").display());
         compile("lost-loader", &["-fPIE", "-pie", &loader]);
+        let loader = format!("-Wl,--dynamic-linker={}", at("forbidden").display());
+        compile("forbidden-loader", &["-fPIE", "-pie", &loader]);
 
         let write = |name: &str, mode: u32, bytes: &[u8]| {
             std::fs::write(at(name), bytes).unwrap();
@@ -174,11 +176,21 @@ impl Programs {
         write("text", 0o755, b"echo\n");
         write("cut", 0o755, &image[..100]);
         write("no-machine", 0o755, &no_machine);
-        for (script, interpreter) in [("orphan-script", "missing"), ("script-loop", "script-loop")]
-        {
+        for (script, interpreter) in [
+            ("orphan-script", "missing"),
+            ("script-loop", "script-loop"),
+            ("forbidden-script", "forbidden"),
+            ("directory-script", "."),
+        ] {
             let line = format!("#!{}\n", at(interpreter).display());
             write(script, 0o755, line.as_bytes());
         }
+        // Nobody writes to it, so that opening it to read would never return.
+        let pipe = std::process::Command::new("mkfifo")
+            .args(["-m", "755"])
+            .arg(at("pipe"))
+            .status();
+        assert!(pipe.expect("run mkfifo").success());
     }
 
     /// The guest's path.

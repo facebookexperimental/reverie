@@ -148,6 +148,7 @@ use vfs_file::FileDescription as _FileDescriptionUnused;
 mod proc;
 use proc::*;
 mod read_write;
+pub(crate) use read_write::check_executable_regular_file;
 use read_write::*;
 mod file;
 use file::*;

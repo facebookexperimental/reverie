@@ -18,11 +18,11 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7542
+total 7539
 total-allow 16
 total-test-only 0
 total-unreached 389
-total-outside 7410
+total-outside 7407
 total-external-root 0
 experimental/nostd-print/src/unsafe.rs 1
 experimental/reverie-rpc-macros/src/expand.rs 2
@@ -349,13 +349,13 @@ reverie-linuxemu/src/executor/pipe_owner.rs 2
 reverie-linuxemu/src/executor/poll.rs 15
 reverie-linuxemu/src/executor/proc.rs 11
 reverie-linuxemu/src/executor/random.rs 1
-reverie-linuxemu/src/executor/read_write.rs 47
+reverie-linuxemu/src/executor/read_write.rs 45
 reverie-linuxemu/src/executor/shared_file.rs 3
 reverie-linuxemu/src/executor/socket.rs 46
 reverie-linuxemu/src/executor/stat.rs 14
 reverie-linuxemu/src/executor/syncfs.rs 1
 reverie-linuxemu/src/executor/sys_signal.rs 3
-reverie-linuxemu/src/executor/task.rs 4
+reverie-linuxemu/src/executor/task.rs 3
 reverie-linuxemu/src/executor/time.rs 5
 reverie-linuxemu/src/executor/uaccess.rs 36
 reverie-linuxemu/src/executor/vfs_file.rs 2
@@ -608,7 +608,7 @@ outside reverie-examples 44
 outside reverie-inguest 2057
 outside reverie-kvm 103
 outside reverie-kvm-core 87
-outside reverie-linuxemu 770
+outside reverie-linuxemu 767
 outside reverie-liteinst 1337
 outside reverie-liteinst-artifact 13
 outside reverie-liteinst-preload 40
