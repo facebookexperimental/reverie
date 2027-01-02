@@ -231,7 +231,6 @@ fn unanswered_standalone_calls_keep_their_typed_names() {
     for (number, expected) in [
         (libc::SYS_seccomp, Some(UnsupportedOperation::Seccomp)),
         (libc::SYS_setsid, Some(UnsupportedOperation::ProcessGroups)),
-        (libc::SYS_setpgid, Some(UnsupportedOperation::ProcessGroups)),
         // A known call nobody answers, now that getrusage has a handler.
         (
             libc::SYS_acct,

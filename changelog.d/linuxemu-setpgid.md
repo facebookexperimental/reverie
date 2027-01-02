@@ -1,0 +1,1 @@
+- LinuxEmu: `setpgid` moves a standalone process or its child to a group, and `getpgrp` reads the shared table.

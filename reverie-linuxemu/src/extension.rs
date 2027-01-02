@@ -1416,10 +1416,6 @@ mod tests {
                 Some(UnsupportedOperation::ProcessGroups),
             ),
             (
-                libc::SYS_setpgid as u64,
-                Some(UnsupportedOperation::ProcessGroups),
-            ),
-            (
                 libc::SYS_userfaultfd as u64,
                 Some(UnsupportedOperation::Userfaultfd),
             ),
@@ -1494,10 +1490,6 @@ mod tests {
             // names; the general one must not overwrite them.
             (
                 libc::SYS_setsid as u64,
-                Some(UnsupportedOperation::ProcessGroups),
-            ),
-            (
-                libc::SYS_setpgid as u64,
                 Some(UnsupportedOperation::ProcessGroups),
             ),
             (

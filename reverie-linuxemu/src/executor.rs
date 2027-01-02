@@ -42863,6 +42863,7 @@ mod tests {
             size: 16,
         });
         previous.pgid = 55;
+        previous.task_lifecycle.lock().unwrap().set_task_pgid(previous.tid, 55);
         let mut ignored = [0x7f; KERNEL_SIGACTION_SIZE];
         ignored[..std::mem::size_of::<usize>()].copy_from_slice(&libc::SIG_IGN.to_ne_bytes());
         let mut canonical_ignored = [0; KERNEL_SIGACTION_SIZE];

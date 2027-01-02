@@ -2783,3 +2783,83 @@ fn a_large_machine_renders_siblings_and_a_file_is_not_a_pipe() {
         negative_errno(libc::EBADF)
     );
 }
+
+#[test]
+fn a_standalone_parent_puts_its_child_in_its_own_group() {
+    let root = TestDir::new();
+    let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111])).build());
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let child_pid = child.state.pid;
+    assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_setpgid as u64, [child_pid as u64, child_pid as u64, 0, 0, 0, 0]), &memory), 0);
+    assert_eq!(child.execute(&SyscallRequest::new(libc::SYS_getpgrp as u64, [0; 6]), &memory), child_pid as i64);
+    assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_setpgid as u64, [9999, 9999, 0, 0, 0, 0]), &memory), negative_errno(libc::ESRCH));
+    assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_setpgid as u64, [0, u64::MAX, 0, 0, 0, 0]), &memory), negative_errno(libc::EINVAL));
+}
+
+#[test]
+fn setpgid_refuses_what_linux_refuses() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let sibling = parent
+        .fork_child(parent.state.pid + 2, false, false)
+        .unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    macro_rules! call {
+        ($e:expr, $pid:expr, $pgid:expr) => {
+            $e.execute(
+                &SyscallRequest::new(libc::SYS_setpgid as u64, [$pid, $pgid, 0, 0, 0, 0]),
+                &memory,
+            )
+        };
+    }
+    let child_pid = child.state.pid as u64;
+    // A sibling isn't the caller's child, and neither is its parent.
+    assert_eq!(
+        call!(&mut child, sibling.state.pid as u64, sibling.state.pid as u64),
+        negative_errno(libc::ESRCH)
+    );
+    assert_eq!(
+        call!(&mut child, parent.state.pid as u64, parent.state.pid as u64),
+        negative_errno(libc::ESRCH)
+    );
+    // A group that doesn't exist can't be joined.
+    assert_eq!(
+        call!(&mut parent, child_pid, 9999),
+        negative_errno(libc::EPERM)
+    );
+    // A child that execed is its own to regroup.
+    parent
+        .state
+        .task_lifecycle
+        .lock()
+        .unwrap()
+        .reset_after_exec_with_signals(
+            child.state.tid,
+            child.state.pid,
+            child.state.pgid,
+            &crate::credentials::CapabilitySets {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+                bounding: 0,
+                ambient: 0,
+            },
+            &child.state.thread_signals.clone(),
+        );
+    assert_eq!(
+        call!(&mut parent, child_pid, child_pid),
+        negative_errno(libc::EACCES)
+    );
+    assert_eq!(call!(&mut child, 0, 0), 0);
+}

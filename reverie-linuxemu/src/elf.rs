@@ -465,6 +465,10 @@ pub struct TaskLifecycleState {
     pub process_generation: u64,
     pub tgid: i32,
     pub pgid: i32,
+    pub sid: i32,
+    /// Whether this process execed since its fork; a parent may
+    /// regroup only a child that hasn't.
+    pub execed: bool,
     pub robust_list_head: u64,
     pub dumpable: bool,
     /// This task's own permitted capability set (Linux: capabilities
@@ -586,6 +590,12 @@ impl TaskLifecycleTable {
                 process_generation,
                 tgid,
                 pgid,
+                sid: self
+                    .tasks
+                    .values()
+                    .find(|t| t.tgid == tgid)
+                    .map_or(if pgid == tgid && tgid != 1 { 1 } else { pgid }, |t| t.sid),
+                execed: false,
                 robust_list_head: 0,
                 dumpable,
                 capability_permitted: crate::credentials::capability_mask(),
@@ -634,6 +644,11 @@ impl TaskLifecycleTable {
             state.dumpable,
             &state.thread_signals,
         );
+        if let Some(sid) = self.tasks.values().find(|t| t.tgid == state.ppid).map(|t| t.sid)
+            && let Some(task) = self.tasks.get_mut(&state.tid)
+        {
+            task.sid = sid;
+        }
         self.bind_fs_context(state.tid, generation, &state.fs_context);
         generation
     }
@@ -942,8 +957,11 @@ impl TaskLifecycleTable {
             self.process_exits
                 .remove(&(task.tgid, task.process_generation));
             task.tgid = tgid;
-            task.pgid = pgid;
+            // The table's pgid wins: a parent may have moved this
+            // child between the exec's entry sync and here.
+            let _ = pgid;
             task.robust_list_head = 0;
+            task.execed = true;
             task.dumpable = true;
             // The exec's computed permitted set, published with the
             // transition: an access check after the exec reads the new
@@ -1073,6 +1091,57 @@ impl TaskLifecycleTable {
             }
         }
         processes.into_iter()
+    }
+
+    /// Linux's `setpgid` checks, where parentage already lives.
+    /// The caller moves itself or a child that hasn't execed;
+    /// anything else is ESRCH, an execed child EACCES. A session
+    /// leader can't move, a child in another session gives EPERM,
+    /// and a target group other than the moved process itself has
+    /// to exist in the same session.
+    #[cfg(test)]
+    pub(crate) fn set_task_pgid(&mut self, tid: i32, pgid: i32) {
+        if let Some(task) = self.tasks.get_mut(&tid) {
+            task.pgid = pgid;
+        }
+    }
+
+    pub(crate) fn set_pgid(&mut self, caller: i32, tgid: i32, pgid: i32) -> std::result::Result<(), i32> {
+        let Some(target) = self.tasks.values().find(|t| t.tgid == tgid).copied() else {
+            return Err(libc::ESRCH);
+        };
+        let Some(own) = self.tasks.values().find(|t| t.tgid == caller).copied() else {
+            return Err(libc::ESRCH);
+        };
+        if tgid != caller {
+            let child = target
+                .real_parent
+                .is_some_and(|parent| parent.process.tgid.as_raw() == caller);
+            if !child {
+                return Err(libc::ESRCH);
+            }
+            if target.execed {
+                return Err(libc::EACCES);
+            }
+            if target.sid != own.sid {
+                return Err(libc::EPERM);
+            }
+        }
+        if target.sid == tgid {
+            return Err(libc::EPERM);
+        }
+        if pgid != tgid
+            && !self
+                .tasks
+                .values()
+                .any(|t| t.pgid == pgid && t.sid == target.sid)
+        {
+            return Err(libc::EPERM);
+        }
+        for task in self.tasks.values_mut().filter(|task| task.tgid == tgid) {
+            task.pgid = pgid;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_dumpable(&mut self, tgid: i32, dumpable: bool) -> bool {

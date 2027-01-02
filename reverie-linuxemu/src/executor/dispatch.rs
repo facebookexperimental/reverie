@@ -1083,6 +1083,37 @@ fn execute_basic_syscall_inner<
             // AUTONOMOUS-BOT-IMPLEMENTED
             personality(state, args[0])
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW: Review standalone setpgid.
+        _ if number == libc::SYS_setpgid as u64
+            && state.extension_table.mode() == crate::extension::CompositionMode::Standalone =>
+        {
+            let pid = if args[0] == 0 { state.pid } else { args[0] as i32 };
+            let pgid = if args[1] == 0 { pid } else { args[1] as i32 };
+            if pid < 0 || pgid < 0 {
+                negative_errno(libc::EINVAL)
+            } else {
+                match state
+                    .task_lifecycle
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set_pgid(state.pid, pid, pgid)
+                {
+                    Ok(()) => {
+                        if pid == state.pid {
+                            state.pgid = pgid;
+                        }
+                        0
+                    }
+                    Err(errno) => negative_errno(errno),
+                }
+            }
+        }
+        _ if number == libc::SYS_getpgrp as u64
+            && state.extension_table.mode() == crate::extension::CompositionMode::Standalone =>
+        {
+            state.pgid as i64
+        }
         _ if number == libc::SYS_uname as u64 => uname(&mut view, state, args[0]),
         _ if number == libc::SYS_rt_sigaction as u64 => rt_sigaction(&mut view, state, args),
         _ if number == libc::SYS_rt_sigprocmask as u64 => rt_sigprocmask(&mut view, state, args),
@@ -1396,6 +1427,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         };
         if let Some(record) = &mut lifecycle {
             record.issue();
+        }
+        if let Some(task) = self.state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner()).get(self.state.tid) {
+            self.state.pgid = task.pgid;
         }
         let staged_before = self.process_action.is_some();
         // AUTONOMOUS-BOT-IMPLEMENTED
