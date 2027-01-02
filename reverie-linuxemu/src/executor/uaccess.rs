@@ -472,18 +472,20 @@ impl<'m, M: GuestMemoryAccess<Error: crate::RunMemoryError>> PageReader<'m, M> {
         Err(ReadCStringError::NameTooLong)
     }
 
-    /// The pointers of a NULL-terminated array, E2BIG past `limit` of them. A
-    /// null `address` is an empty array, as Linux takes it for an exec.
+    /// The pointers of a NULL-terminated array. Where there are more than
+    /// `limit`, the ones past the first `limit + 1` are read but left out:
+    /// Linux counts to the end, and an array that runs into memory it can't
+    /// read is EFAULT at any length. A null `address` is an empty array, as
+    /// Linux takes it for an exec.
     fn pointers(&mut self, address: u64, limit: usize) -> Result<Vec<u64>, i64> {
         let mut result = Vec::new();
         if address == 0 {
             return Ok(result);
         }
         let fault = || negative_errno(libc::EFAULT);
-        while result.len() <= limit {
-            let address = address
-                .checked_add(8 * result.len() as u64)
-                .ok_or_else(fault)?;
+        let mut next = Some(address);
+        loop {
+            let address = next.ok_or_else(fault)?;
             let rest = self.rest_of_page(address).map_err(|_| fault())?;
             let pointer = match rest.first_chunk() {
                 Some(pointer) => u64::from_le_bytes(*pointer),
@@ -493,9 +495,11 @@ impl<'m, M: GuestMemoryAccess<Error: crate::RunMemoryError>> PageReader<'m, M> {
             if pointer == 0 {
                 return Ok(result);
             }
-            result.push(pointer);
+            if result.len() <= limit {
+                result.push(pointer);
+            }
+            next = address.checked_add(8);
         }
-        Err(negative_errno(libc::E2BIG))
     }
 }
 
@@ -503,9 +507,10 @@ impl<'m, M: GuestMemoryAccess<Error: crate::RunMemoryError>> PageReader<'m, M> {
 /// Linux's room for them, and what they leave of it. Every stack here has the
 /// limit [`crate::elf::STACK_LIMIT`].
 ///
-/// Where several strings are bad, the errno is for the one that Linux reads
-/// first: it goes from the last environment string to the first, and then the
-/// same way through the arguments.
+/// Where several things are bad, the errno is for the one that Linux reads
+/// first: both arrays to their ends, then whether their pointers fit, then the
+/// strings, from the last of the environment to the first and the same way
+/// through the arguments.
 pub(super) fn read_exec_strings<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     filename: &[u8],
@@ -616,7 +621,12 @@ mod tests {
             reader.pointers(0x1ffc, 2),
             Ok(vec![0x1122_3344_5566_7788, 7])
         );
-        assert_eq!(reader.pointers(0x1ffc, 1), Err(negative_errno(libc::E2BIG)));
+        // One too many is kept, for the caller to see, and no more than one.
+        assert_eq!(
+            reader.pointers(0x1ffc, 1),
+            Ok(vec![0x1122_3344_5566_7788, 7])
+        );
+        assert_eq!(reader.pointers(0x1ffc, 0), Ok(vec![0x1122_3344_5566_7788]));
         assert_eq!(
             reader.pointers(0x3ffc, 10),
             Err(negative_errno(libc::EFAULT))
@@ -684,6 +694,17 @@ mod tests {
         assert_eq!(read(&[long, bad], &[]), fault);
         assert_eq!(read(&[bad], &[long]), too_big);
         assert_eq!(read(&[long], &[bad]), fault);
+
+        // Both arrays are read to their ends before their pointers are found
+        // too many: one that runs into unreadable memory, and one behind it.
+        let crowd = string(1).to_le_bytes().repeat((2 << 20) / 8 + 2);
+        let end = 0x60_0000;
+        let at = end - crowd.len() as u64;
+        assert_eq!(write_bytes(&ProviderMemory(&memory), at, &crowd), 0);
+        assert_eq!(arrays(at, 0), Err(negative_errno(libc::EFAULT)));
+        assert_eq!(write_bytes(&ProviderMemory(&memory), end - 8, &[0; 8]), 0);
+        assert_eq!(arrays(at, 0), Err(negative_errno(libc::E2BIG)));
+        assert_eq!(arrays(at, end), Err(negative_errno(libc::EFAULT)));
 
         // Empty strings, 9 bytes each with their pointers.
         let most = ((2 << 20) - 2) / 9;

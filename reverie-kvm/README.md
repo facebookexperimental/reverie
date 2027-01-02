@@ -676,15 +676,14 @@ process tree and host thread scheduling decide:
 - a fork whose child memory the host refuses ends the run with
   `Error::MemoryMapping`;
 - the rest of what an exec allocates is bounded, and not fallible: buffers
-  of a fixed size; the path (at most 4 KiB); `argv` and `envp` (each at most
-  4096 entries and 128 KiB in all); what a `#!` line adds to `argv` (Linux
-  reads only the line's first 256 bytes and passes at most one optional
-  argument, so each level replaces `argv[0]` with at most two entries made
-  from at most 253 bytes of the line each, and the script's path, at each of
-  at most four levels); the PT_INTERP path (at most 4 KiB, as Linux bounds
-  it); the program-header table (at most 64 KiB, as Linux bounds it since
-  6.17; see "ELF execution" for the main image's one-page limit); and the
-  initial stack built from these. The loader reads no section header and
+  of a fixed size; the path (at most 4 KiB); `argv` and `envp`, which
+  together take at most 2 MiB with their pointers, as Linux allows with a
+  stack limit of 8 MiB, and that counts what `#!` lines add to `argv`; the
+  PT_INTERP path (at most 4 KiB, as Linux bounds it); the program-header
+  table (at most 64 KiB, as Linux bounds it since 6.17; see "ELF execution"
+  for the main image's one-page limit); and the initial stack built from
+  these. Of a list with more pointers than fit, only the first 262,145 are
+  kept, and the rest are only read. The loader reads no section header and
   no string table, as Linux's ELF loader does not. When one of these bounded
   allocations fails, the process is out of memory everywhere, and it aborts.
 

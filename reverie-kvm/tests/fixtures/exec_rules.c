@@ -29,6 +29,7 @@ typedef unsigned long u64;
 #define SYS_close 3
 #define SYS_lseek 8
 #define SYS_mmap 9
+#define SYS_mprotect 10
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
 #define SYS_dup2 33
@@ -493,6 +494,18 @@ void entry(long *stack) {
     long_argv[1] = (char *)8;
     failing("long-then-bad", argv[1], long_argv, 0);
     failing("bad-and-long-environment", argv[1], long_argv, long_envp);
+    /* More pointers than there is room for, up to a page that can't be read.
+     * Linux counts both lists to their ends before it says that they are too
+     * long. */
+    next = (char **)raw(SYS_mmap, 0, 514 * 4096, 3, 0x22, -1, 0);
+    step("crowd", (i64)next < 0 ? (i64)next
+                                : CALL(SYS_mprotect, next + 513 * 512, 4096, 0, 0));
+    for (r = 0; r < 513 * 512; r++)
+        next[r] = (char *)"a";
+    failing("endless-arguments", "lost-loader", next, 0);
+    next[513 * 512 - 1] = 0;
+    failing("crowd", "lost-loader", next, 0);
+    failing("crowd-and-bad-environment", "lost-loader", next, (char **)8);
 
     /* The first seven are replaced, so eight of the longest stay. */
     next = arguments(6000, 15);
