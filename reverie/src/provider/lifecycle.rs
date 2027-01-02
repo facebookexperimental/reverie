@@ -378,6 +378,11 @@ impl CallRecord {
         }
     }
 
+    /// What kind of call this record covers.
+    pub fn kind(&self) -> CallKind {
+        self.kind
+    }
+
     /// Whether the call was issued.
     pub fn issued(&self) -> bool {
         self.state == CallState::Issued

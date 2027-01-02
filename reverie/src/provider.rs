@@ -528,4 +528,87 @@ mod lifecycle_outcome_tests {
             }
         }
     }
+    #[test]
+    fn the_sink_returns_what_completion_must_close() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = LifecycleSink {
+            observer: Some({
+                let seen = seen.clone();
+                std::sync::Arc::new(move |e| seen.lock().unwrap().push(e))
+            }),
+        };
+        for (n, issued, outcome, held_expected) in [
+            (0, true, ProviderOutcome::<()>::Return(3), true),
+            (1, true, ProviderOutcome::<()>::Cancelled, false),
+            (2, true, ProviderOutcome::<()>::Interrupted, false),
+            (3, false, ProviderOutcome::<()>::Cancelled, false),
+            (4, false, ProviderOutcome::<()>::Interrupted, false),
+        ] {
+            let mut record = sink.open(
+                CallKey {
+                    task: TaskKey::Slot(1),
+                    call: n,
+                },
+                CallKind::Fork,
+            );
+            if issued {
+                record.issue();
+            }
+            let result = sink.finish(record, &outcome);
+            assert_eq!(result.is_some(), held_expected, "case {n}");
+            if let Some(held) = result {
+                assert!(
+                    sink.finish(held, &ProviderOutcome::<()>::Return(-11))
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            10,
+            "every record opens and closes once"
+        );
+    }
+}
+
+/// What a run hands every provider, so each backend records into one
+/// place rather than its own. Nothing installs one yet.
+#[derive(Clone, Default)]
+pub struct LifecycleSink {
+    /// Who hears each record open and close.
+    pub observer: Option<lifecycle::LifecycleObserver>,
+}
+
+impl std::fmt::Debug for LifecycleSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifecycleSink")
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
+impl LifecycleSink {
+    /// Opens a call's record before the provider runs it.
+    pub fn open(
+        &self,
+        key: lifecycle::CallKey,
+        kind: lifecycle::CallKind,
+    ) -> lifecycle::CallRecord {
+        lifecycle::CallRecord::open(key, kind, self.observer.clone())
+    }
+    /// Closes a record by its outcome, where the outcome decides, and returns
+    /// `None`. Returns the record where completion still has to close it.
+    pub fn finish<Plan>(
+        &self,
+        record: lifecycle::CallRecord,
+        outcome: &ProviderOutcome<Plan>,
+    ) -> Option<lifecycle::CallRecord> {
+        match lifecycle_close(outcome, record.kind(), record.issued()) {
+            Some(close) => {
+                record.close(close);
+                None
+            }
+            None => Some(record),
+        }
+    }
 }
