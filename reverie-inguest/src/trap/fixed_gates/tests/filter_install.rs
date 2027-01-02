@@ -660,6 +660,63 @@ fn window_filter_strict_decoy_keeps_filter_mode() {
     assert_every_child_exited_zero(&[("declared", "prctl STRICT", status)]);
 }
 
+/// An older filter that errnos mprotect wherever it runs, the native gate
+/// included, so adoption's read-only step is the one call that can't succeed.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+const OLDER_MPROTECT_EPERM: [libc::sock_filter; 4] = [
+    libc::sock_filter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    },
+    libc::sock_filter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: 1,
+        k: libc::SYS_mprotect as u32,
+    },
+    libc::sock_filter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    },
+    libc::sock_filter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    },
+];
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+fn adoption_cannot_protect_its_page() {
+    let page = declared_answer_page();
+    // SAFETY: the forked child is the installing thread of its own image,
+    // with the gate and answer pages published by the harness.
+    match unsafe { super::super::adopt_successor_answer_page(&page) } {
+        Err(error) if error.to_string().contains("could not be made read-only") => {}
+        _ => window_exit(41),
+    }
+}
+
+/// Adoption refuses by name when it can't make the answer page read-only,
+/// rather than trusting a page that stays writable.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[test]
+fn adoption_refuses_a_page_it_cannot_make_read_only() {
+    let status = in_answer_window(
+        &declared_answer_page(),
+        Some(&OLDER_MPROTECT_EPERM),
+        adoption_cannot_protect_its_page,
+    );
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "status {status:#x}"
+    );
+}
+
 /// A newer filter that traps getppid but allows the native gate's address,
 /// so only the run's trap tag can tell its trap from the lineage filter's.
 /// Without the tag check the window would forward the call through the gate

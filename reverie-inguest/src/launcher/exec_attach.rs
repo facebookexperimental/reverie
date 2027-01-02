@@ -1625,6 +1625,198 @@ fn own_vdso_syscall_offset() -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("no syscall instruction in the vDSO"))
 }
 
+/// The service's loop, on real processes that execute real images.
 #[cfg(test)]
-#[path = "exec_attach/real_exec_tests.rs"]
 mod real_exec_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    use super::*;
+
+    fn image(started: bool) -> Prepared {
+        Prepared {
+            tgid: 7,
+            pidfd: crate::r#unsafe::open_pidfd(std::process::id() as libc::pid_t).unwrap(),
+            started,
+            looks: 0,
+        }
+    }
+
+    #[test]
+    fn only_a_signal_sent_to_a_started_runtime_is_the_guests_own_end() {
+        let exit = |code: i32| Some(ExitStatus::from_raw(code << 8));
+        let signal = |signal: i32| Some(ExitStatus::from_raw(signal));
+        let kind = |started: bool, status: Option<ExitStatus>| {
+            death_before_adoption(&image(started), status).map(|failure| failure.kind)
+        };
+        for (status, sent) in [
+            (exit(0), false),
+            (exit(127), false),
+            (signal(libc::SIGSEGV), false),
+            (signal(libc::SIGABRT | 0x80), false),
+            (signal(libc::SIGSYS), false),
+            (None, false),
+            (signal(libc::SIGKILL), true),
+            (signal(libc::SIGTERM), true),
+        ] {
+            assert_eq!(
+                kind(false, status),
+                Some(ExecAttachFailureKind::DiedBeforeRuntime),
+                "{status:?}"
+            );
+            assert_eq!(
+                kind(true, status),
+                (!sent).then_some(ExecAttachFailureKind::InstallFailed),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zombies_status_is_its_last_stat_field() {
+        let line = |state: &str, code: i32| {
+            format!("41 (a ) Z 9 (b) {state} 1{} {code}\n", " 0".repeat(47))
+        };
+        assert_eq!(
+            zombie_status(&line("Z", 0x1f)),
+            Some(ExitStatus::from_raw(0x1f))
+        );
+        assert_eq!(
+            zombie_status(&line("Z", 0x7f00)),
+            Some(ExitStatus::from_raw(0x7f00))
+        );
+        assert_eq!(zombie_status(&line("S", 0)), None);
+        assert_eq!(zombie_status("41 (short) Z 1 2"), None);
+    }
+
+    /// The two ways to a non-child's status, on a real process: this test's
+    /// own child, first as a zombie and then reaped.
+    #[test]
+    fn a_dead_processs_status_is_read_before_and_after_its_reaping() {
+        let mut child = Command::new("/bin/sh")
+            .arg0("sh")
+            .args(["-c", "exit 41"])
+            .spawn()
+            .unwrap();
+        let tgid = child.id() as libc::pid_t;
+        let pidfd = crate::r#unsafe::open_pidfd(tgid).unwrap();
+        let mut entry = [libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(crate::r#unsafe::poll_descriptors(&mut entry, -1), 1);
+        assert_eq!(
+            exit_status(&pidfd, tgid).and_then(|status| status.code()),
+            Some(41)
+        );
+        child.wait().unwrap();
+        // From Linux 6.15 the pidfd still knows; before that nothing does.
+        // Never another answer.
+        let reaped = exit_status(&pidfd, tgid).map(|status| status.code());
+        assert!(matches!(reaped, None | Some(Some(41))), "{reaped:?}");
+    }
+
+    #[test]
+    fn every_preload_has_to_name_the_runtime_first() {
+        let first =
+            |environment: &[u8]| preloads_runtime_first(environment, Path::new("/r/lib.so"));
+        for accepted in [
+            &b"A=1\0LD_PRELOAD=/r/lib.so\0B=2\0"[..],
+            b"LD_PRELOAD=/r/lib.so:/g/other.so\0",
+            b"LD_PRELOAD=/r/lib.so /g/other.so\0LD_PRELOAD=/r/lib.so\0",
+        ] {
+            assert!(first(accepted), "{}", String::from_utf8_lossy(accepted));
+        }
+        for refused in [
+            &b""[..],
+            b"A=1\0",
+            b"LD_PRELOAD=\0",
+            b"LD_PRELOAD=/g/other.so:/r/lib.so\0",
+            b"LD_PRELOAD=:/r/lib.so\0",
+            b"LD_PRELOAD=/r/lib.so.1\0",
+            b"LD_PRELOAD=/r/lib.so\0LD_PRELOAD=/g/other.so\0",
+            b"XLD_PRELOAD=/r/lib.so\0",
+        ] {
+            assert!(!first(refused), "{}", String::from_utf8_lossy(refused));
+        }
+    }
+
+    #[test]
+    fn an_audit_library_is_seen_in_the_environment_and_in_the_image() {
+        for (environment, asks) in [
+            (&b"A=1\0LD_AUDIT=/g/audit.so\0"[..], true),
+            (b"LD_AUDIT=\0A=1\0", false),
+            (b"XLD_AUDIT=/g/audit.so\0", false),
+            (b"", false),
+        ] {
+            let shown = String::from_utf8_lossy(environment);
+            assert_eq!(asks_for_audit(environment), asks, "{shown}");
+        }
+        let dynamic = |tags: &[u64]| -> Vec<u8> {
+            tags.iter()
+                .flat_map(|tag| [tag.to_le_bytes(), 9_u64.to_le_bytes()].concat())
+                .collect()
+        };
+        assert!(names_audit_library(&dynamic(&[1, 0x6fff_fefc, 0])));
+        assert!(names_audit_library(&dynamic(&[1, 0x6fff_fefb, 0])));
+        assert!(!names_audit_library(&dynamic(&[1, 0x6fff_fffb, 0])));
+        // The section ends at its first null entry.
+        assert!(!names_audit_library(&dynamic(&[1, 0, 0x6fff_fefc])));
+    }
+
+    /// What a connection has said, when its other end wrote `bytes` and closed.
+    fn heard(bytes: &[u8]) -> (Heard, Vec<u8>) {
+        let (stream, mut other) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut connection = Connection {
+            stream,
+            tgid: 7,
+            bytes: Vec::new(),
+        };
+        let (first, rest) = bytes.split_at(bytes.len().min(5));
+        other.write_all(first).unwrap();
+        assert!(matches!(connection.hear(), Heard::Unfinished));
+        other.write_all(rest).unwrap();
+        // Not a drop: a process that another test starts just then has its own
+        // copy of this end until it executes, and would keep it open.
+        other.shutdown(std::net::Shutdown::Write).unwrap();
+        (connection.hear(), connection.bytes)
+    }
+
+    #[test]
+    fn a_message_is_heard_whole_however_it_arrives() {
+        let failed = ExecAttachNotice::InstallFailed { reason_bytes: 7 };
+        for (reason, kept) in [(&b"no room"[..], 7), (b"no", 2), (b"no room left", 7)] {
+            let (heard, bytes) = heard(&[&failed.encode()[..], reason].concat());
+            assert!(matches!(heard, Heard::Message(ExecAttachMessage::Notice(n)) if n == failed));
+            assert_eq!(bytes[REQUEST_BYTES..], reason[..kept]);
+        }
+        assert!(matches!(heard(&failed.encode()[..31]).0, Heard::Closed));
+        assert!(matches!(heard(&[1; REQUEST_BYTES]).0, Heard::Malformed));
+    }
+
+    #[test]
+    fn a_notice_moves_only_the_image_that_sent_it() {
+        let mut prepared = vec![image(false)];
+        // Another process's notice changes nothing.
+        assert_eq!(
+            notice_from(8, ExecAttachNotice::Adopted, "", &mut prepared),
+            None
+        );
+        assert!(!prepared[0].started);
+        assert_eq!(
+            notice_from(7, ExecAttachNotice::Started, "", &mut prepared),
+            None
+        );
+        assert!(prepared[0].started);
+        let failed = ExecAttachNotice::InstallFailed { reason_bytes: 7 };
+        let failure = notice_from(7, failed, "no room", &mut prepared).unwrap();
+        assert_eq!(failure.kind, ExecAttachFailureKind::InstallFailed);
+        assert_eq!((failure.process, failure.reason.as_str()), (7, "no room"));
+        assert!(prepared.is_empty());
+    }
+}
