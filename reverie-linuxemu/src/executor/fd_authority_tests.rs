@@ -870,6 +870,17 @@ mod fd_authority_tests {
         }
     }
 
+    #[test]
+    fn closing_untouched_standard_descriptors_succeeds_once() {
+        for fd in [0u64,1,2] {
+            let root=TestDir::new(); let memory=GuestMemory::new(0,PAGE_SIZE as usize).unwrap(); let mut e=ElfExecutor::new(native_loaded_state(&root.0),true);
+            assert!(e.state.closed_standard_fds.is_empty());
+            assert_eq!(call(&mut e,&memory,libc::SYS_close,[fd,0,0,0,0,0]),0,"close {fd}");
+            assert_eq!(call(&mut e,&memory,libc::SYS_close,[fd,0,0,0,0,0]),negative_errno(libc::EBADF));
+            assert!(e.state.closed_standard_fds.contains(&(fd as i32)));
+        }
+    }
+
     /// A descriptor received as rights and duped back onto its
     /// original number is one open file description, but it isn't
     /// unchanged. The receive dropped its native-poll binding and
