@@ -1,0 +1,1 @@
+- `AddressSpaceOwner` carries deferred memory notifications, preserving KVM's file-table lock order.

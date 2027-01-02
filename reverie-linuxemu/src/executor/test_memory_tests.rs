@@ -2128,6 +2128,8 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
     fn downgrade(&self) -> Self::Weak {
         (Arc::downgrade(&self.inner), self.base)
     }
+    type Deferred<'a> = ();
+    fn defer_notifications(&self) {}
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
             inner: weak.0.upgrade()?,

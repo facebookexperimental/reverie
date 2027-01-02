@@ -61,6 +61,7 @@ use page_maps::Versioned;
 pub use shared_file::AllocationGuard;
 #[cfg(any(test, feature = "test-support"))]
 pub use shared_file::AllocationReleaseHook;
+pub use shared_file::DeferredNotifications;
 use shared_file::MemoryCopyAccess;
 pub use shared_file::PrivateRangePlan;
 pub use shared_file::SharedFileRangePlan;

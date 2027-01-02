@@ -919,6 +919,12 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     ) -> Self::Error {
         error
     }
+    /// One deferred-notification scope.
+    type Deferred<'a>
+    where
+        Self: 'a;
+    /// Defers memory notifications until the returned scope drops.
+    fn defer_notifications(&self) -> Self::Deferred<'_>;
     /// Whether this space is a vfork copy.
     fn shares_parent(&self) -> bool {
         false

@@ -1581,7 +1581,9 @@ impl ElfExecutor {
         // to the whole syscall. Register before taking the table lock so even
         // a concurrently published first shared-file view is covered. Copies
         // after the snapshot unlock keep their ordinary notification order.
-        let mut notifications = Some(memory.defer_notifications());
+        let mut notifications = Some(reverie::provider::AddressSpaceOwner::defer_notifications(
+            memory,
+        ));
         let mut shared_files = Some(file_table.lock().expect("KVM file-table lock poisoned"));
         if let Err(error) = shared_files
             .as_mut()
@@ -1685,7 +1687,9 @@ impl ElfExecutor {
             if let Some(captured) = self.state.captured_getfd_install.take() {
                 #[cfg(test)]
                 run_one_shot_test_hook(&GETFD_CAPTURED_TEST_HOOK);
-                let mut notifications = Some(memory.defer_notifications());
+                let mut notifications = Some(
+                    reverie::provider::AddressSpaceOwner::defer_notifications(&memory),
+                );
                 let mut shared_files = file_table.lock().expect("KVM file-table lock poisoned");
                 let installed = match shared_files.install(&mut self.state) {
                     Ok(()) => {

@@ -82,6 +82,10 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn capture_failure(&self, error: crate::Error) -> crate::Error {
         self.capture_shared_file_error(error)
     }
+    type Deferred<'a> = crate::memory::DeferredNotifications<'a>;
+    fn defer_notifications(&self) -> Self::Deferred<'_> {
+        GuestMemory::defer_notifications(self)
+    }
     fn shares_parent(&self) -> bool {
         self.shares_parent_address_space()
     }
