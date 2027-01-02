@@ -3369,3 +3369,266 @@ pub(super) fn splice<
     }
     with_guest_sigpipe(state, result, sigpipe)
 }
+
+fn synthetic_descriptor<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> bool {
+    state.proc_inode(fd).is_some()
+        || state.fdinfo(fd).is_some()
+        || state
+            .files
+            .get(&fd)
+            .is_some_and(|file| ensure_fd_not_procfs(file.as_raw_fd()).is_err())
+}
+
+/// `copy_file_range(2)` and `tee(2)` on real host descriptors, for the
+/// same reason splice goes to the kernel: Linux's own errors make
+/// programs fall back, while ENOSYS makes configure conclude things
+/// about the kernel. Procfs gets EINVAL, and captured output isn't a
+/// file either call can use.
+pub(super) fn copy_file_range<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &mut M,
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
+    let (in_fd, out_fd) = (args[0] as libc::c_int, args[2] as libc::c_int);
+    let mut offsets = [None, None];
+    let mut unreadable = [false, false];
+    for ((slot, bad), pointer) in offsets
+        .iter_mut()
+        .zip(&mut unreadable)
+        .zip([args[1], args[3]])
+    {
+        if pointer != 0 {
+            match read_sendfile_offset(memory, pointer) {
+                Ok(offset) => *slot = Some(offset),
+                Err(_) => *bad = true,
+            }
+        }
+    }
+    if synthetic_descriptor(state, in_fd) || synthetic_descriptor(state, out_fd) {
+        return negative_errno(libc::EINVAL);
+    }
+    if output_alias(state, in_fd).is_some() || output_alias(state, out_fd).is_some() {
+        return negative_errno(libc::EINVAL);
+    }
+    let (Some(in_host), Some(out_host)) = (host_fd(state, in_fd), host_fd(state, out_fd)) else {
+        return negative_errno(libc::EBADF);
+    };
+    let (first, second) = offsets.split_at_mut(1);
+    let moved = crate::r#unsafe::host_copy_file_range(
+        in_host,
+        crate::r#unsafe::host_offset(&mut first[0], unreadable[0]),
+        out_host,
+        crate::r#unsafe::host_offset(&mut second[0], unreadable[1]),
+        args[4] as usize,
+        args[5] as libc::c_uint,
+    );
+    if moved < 0 {
+        return io_error(std::io::Error::last_os_error());
+    }
+    for (offset, pointer) in offsets.iter().zip([args[1], args[3]]) {
+        if let Some(offset) = offset
+            && memory.write_exact(pointer, &offset.to_ne_bytes()).is_err()
+        {
+            return negative_errno(libc::EFAULT);
+        }
+    }
+    moved
+}
+
+pub(super) fn tee<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+    output: Option<&mut CapturedOutput>,
+) -> i64 {
+    if args[3] as libc::c_uint & !0x0f != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    if args[2] == 0 {
+        return 0;
+    }
+    let (in_fd, out_fd) = (args[0] as libc::c_int, args[1] as libc::c_int);
+    if synthetic_descriptor(state, in_fd) || synthetic_descriptor(state, out_fd) {
+        return negative_errno(libc::EINVAL);
+    }
+    if output_alias(state, in_fd).is_some() {
+        return negative_errno(libc::EBADF);
+    }
+    let Some(in_host) = host_fd(state, in_fd) else {
+        return negative_errno(libc::EBADF);
+    };
+    let captured = output_alias(state, out_fd).filter(|_| output.is_some());
+    let mut temporary = None;
+    let out_host = if captured.is_some() {
+        match std::io::pipe() {
+            Ok(pipe) => {
+                let host = pipe.1.as_raw_fd();
+                temporary = Some(pipe);
+                host
+            }
+            Err(error) => return io_error(error),
+        }
+    } else {
+        let Some(host) = host_fd(state, out_fd) else {
+            return negative_errno(libc::EBADF);
+        };
+        host
+    };
+    let length = match (captured, output.as_deref()) {
+        (Some(alias), Some(output)) => output.reserve(
+            matches!(alias, OutputAlias::Stderr),
+            (args[2] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host)),
+        ),
+        _ => args[2] as usize,
+    };
+    if length == 0 && captured.is_some() {
+        return negative_errno(libc::EFBIG);
+    }
+    let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
+        crate::r#unsafe::host_tee(in_host, out_host, length, args[3] as libc::c_uint)
+    });
+    let result = if moved < 0 {
+        if let (Some(alias), Some(output)) = (captured, output.as_deref()) {
+            output.release(matches!(alias, OutputAlias::Stderr), length);
+        }
+        moved
+    } else if let (Some((mut reader, _writer)), Some(alias), Some(output)) =
+        (temporary, captured, output)
+    {
+        let mut bytes = vec![0u8; moved as usize];
+        if std::io::Read::read_exact(&mut reader, &mut bytes).is_err() {
+            output.release(matches!(alias, OutputAlias::Stderr), length);
+            return negative_errno(libc::EIO);
+        }
+        output.append_reserved(matches!(alias, OutputAlias::Stderr), length, &bytes);
+        bytes.len() as i64
+    } else {
+        moved
+    };
+    with_guest_sigpipe(state, result, sigpipe)
+}
+
+/// `vmsplice(2)` through host buffers. The descriptor's access mode
+/// says which way the bytes go, and the kernel still judges the pipe,
+/// the flags and the count. Guest pages aren't pinned, so this copies
+/// where Linux could gift, which a program can't observe except in
+/// timing.
+pub(super) fn vmsplice<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &mut M,
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
+    if args[3] as libc::c_uint & !0x0f != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    let fd = args[0] as libc::c_int;
+    if synthetic_descriptor(state, fd) {
+        return negative_errno(libc::EBADF);
+    }
+    if output_alias(state, fd).is_some() {
+        return negative_errno(libc::EINVAL);
+    }
+    let Some(host) = host_fd(state, fd) else {
+        return negative_errno(libc::EBADF);
+    };
+    if fd_mode(host).map(|mode| mode & libc::S_IFMT) != Ok(libc::S_IFIFO) {
+        return negative_errno(libc::EBADF);
+    }
+    let count = args[2] as usize;
+    if count > 1024 {
+        return negative_errno(libc::EINVAL);
+    }
+    let mut vectors = Vec::new();
+    for index in 0..count {
+        let Some(at) = args[1].checked_add((index as u64) * 16) else {
+            return negative_errno(libc::EFAULT);
+        };
+        if !range_is_valid(memory, at, 16) {
+            return negative_errno(libc::EFAULT);
+        }
+        let mut raw = [0u8; 16];
+        if memory.read_exact(at, &mut raw).is_err() {
+            return negative_errno(libc::EFAULT);
+        }
+        vectors.push((
+            u64::from_ne_bytes(raw[..8].try_into().unwrap()),
+            u64::from_ne_bytes(raw[8..].try_into().unwrap()) as usize,
+        ));
+    }
+    // One call moves at most what the pipe holds, so staging stops there
+    // however much the guest named.
+    let capacity = crate::r#unsafe::host_pipe_capacity(host);
+    let writing =
+        fd_status_flags(host).is_ok_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY);
+    let mut left = capacity;
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for (address, length) in &vectors {
+        if *length > 0 && !range_is_valid(memory, *address, *length as u64) {
+            return negative_errno(libc::EFAULT);
+        }
+        let take = (*length).min(left);
+        left -= take;
+        let buffer = if writing {
+            let mut buffer = vec![0u8; take];
+            if memory.read_exact(*address, &mut buffer).is_err() {
+                return negative_errno(libc::EFAULT);
+            }
+            buffer
+        } else {
+            match prepare_host_read(memory, *address, take) {
+                Ok(buffer) if buffer.len() == take => buffer,
+                Ok(_) => return negative_errno(libc::EFAULT),
+                Err(error) => return error,
+            }
+        };
+        buffers.push(buffer);
+    }
+    if writing {
+        // The copy goes through a memfd and splices in with the caller's
+        // flags, so the kernel does the waiting and counting and no
+        // shared description changes. A host vmsplice could keep these
+        // pages after they drop.
+        let mut staged = match crate::r#unsafe::host_memfd() {
+            Ok(file) => file,
+            Err(error) => return io_error(error),
+        };
+        for buffer in &buffers {
+            if std::io::Write::write_all(&mut staged, buffer).is_err() {
+                return io_error(std::io::Error::last_os_error());
+            }
+        }
+        if std::io::Seek::seek(&mut staged, std::io::SeekFrom::Start(0)).is_err() {
+            return io_error(std::io::Error::last_os_error());
+        }
+        let total: usize = buffers.iter().map(Vec::len).sum();
+        let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
+            crate::r#unsafe::host_splice(
+                staged.as_raw_fd(),
+                crate::r#unsafe::HostOffset::None,
+                host,
+                crate::r#unsafe::HostOffset::None,
+                total,
+                args[3] as libc::c_uint,
+            )
+        });
+        return with_guest_sigpipe(state, moved, sigpipe);
+    }
+    let moved = crate::r#unsafe::host_vmsplice_read(host, &mut buffers, args[3] as libc::c_uint);
+    if moved < 0 {
+        return io_error(std::io::Error::last_os_error());
+    }
+    let mut left = moved as usize;
+    for ((address, _), buffer) in vectors.iter().zip(&buffers) {
+        let take = left.min(buffer.len());
+        if memory.write_exact(*address, &buffer[..take]).is_err() {
+            return negative_errno(libc::EFAULT);
+        }
+        left -= take;
+    }
+    moved
+}

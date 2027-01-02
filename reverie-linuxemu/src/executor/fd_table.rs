@@ -1992,6 +1992,7 @@ pub(super) fn mutates_file_table(number: u64) -> bool {
             || number == libc::SYS_fcntl as u64
             || number == libc::SYS_open as u64
             || number == libc::SYS_openat as u64
+            || number == libc::SYS_openat2 as u64
             || number == libc::SYS_creat as u64
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#322): memfd_create allocates a new guest

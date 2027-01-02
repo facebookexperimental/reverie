@@ -1,0 +1,1 @@
+- LinuxEmu implements copy_file_range, tee, vmsplice and plain openat2 with Linux errors.

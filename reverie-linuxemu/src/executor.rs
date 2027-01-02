@@ -6218,7 +6218,10 @@ mod tests {
             negative_errno(libc::EBADF)
         );
         assert_eq!(splice(&mut memory, &mut state, p[0], 0, q[1], 0, 0, 0), 0);
-        assert_eq!(splice(&mut memory, &mut state, 99, 0, q[1], 0, 0, 0x8000), 0);
+        assert_eq!(
+            splice(&mut memory, &mut state, 99, 0, q[1], 0, 0, 0x8000),
+            0
+        );
         assert_eq!(
             splice(&mut memory, &mut state, 99, 0, q[1], 0, 10, 0x8000),
             negative_errno(libc::EINVAL)
@@ -6275,6 +6278,263 @@ mod tests {
             splice(&mut memory, &mut state, 10, 0, q[1], 0, 5, 0),
             negative_errno(libc::EPIPE)
         );
+    }
+
+    #[test]
+    fn copy_tee_vmsplice_and_openat2_answer_like_linux() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        for at in [0x100, 0x108] {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_pipe2,
+                    [at, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+        let p: [libc::c_int; 2] = read_struct(&memory, 0x100);
+        let q: [libc::c_int; 2] = read_struct(&memory, 0x108);
+        let open = |name: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(root.0.join(name))
+                .unwrap()
+        };
+        std::fs::write(root.0.join("in"), b"hello world").unwrap();
+        state.files.insert(
+            10,
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.0.join("in"))
+                .unwrap(),
+        );
+        state.files.insert(11, open("out"));
+        let call = |m: &mut GuestMemory, s: &mut LoadedStaticElf, n: i64, a: [u64; 6]| {
+            syscall_result(m, s, n, a)
+        };
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [10, 0, 11, 0, 5, 0]
+            ),
+            5
+        );
+        write_struct(&ProviderMemory(&memory), 0x200, &6i64);
+        write_struct(&ProviderMemory(&memory), 0x208, &10i64);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [10, 0x200, 11, 0x208, 5, 0]
+            ),
+            5
+        );
+        assert_eq!(
+            (
+                read_struct::<i64>(&memory, 0x200),
+                read_struct::<i64>(&memory, 0x208)
+            ),
+            (11, 15)
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [p[0] as u64, 0, 11, 0, 5, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        memory.write(0x300, b"abcxy").unwrap();
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_write,
+                [p[1] as u64, 0x300, 5, 0, 0, 0]
+            ),
+            5
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_tee,
+                [p[0] as u64, q[1] as u64, 3, 0, 0, 0]
+            ),
+            3
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_read,
+                [p[0] as u64, 0x310, 5, 0, 0, 0]
+            ),
+            5
+        );
+        let mut bytes = [0u8; 5];
+        memory.read(0x310, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abcxy");
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_tee,
+                [10, q[1] as u64, 3, 0, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        write_struct(&ProviderMemory(&memory), 0x400, &[0x300u64, 5]);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_vmsplice,
+                [p[1] as u64, 0x400, 1, 0, 0, 0]
+            ),
+            5
+        );
+        write_struct(&ProviderMemory(&memory), 0x400, &[0x320u64, 5]);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_vmsplice,
+                [p[0] as u64, 0x400, 1, 0, 0, 0]
+            ),
+            5
+        );
+        memory.read(0x320, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abcxy");
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_vmsplice,
+                [10, 0x400, 1, 0, 0, 0]
+            ),
+            negative_errno(libc::EBADF)
+        );
+        // openat2: a plain open works, bad structures keep Linux's errors,
+        // and an unmodelled resolve mode falls back through ENOSYS.
+        memory.write(0x500, b"in\0").unwrap();
+        let how = |m: &mut GuestMemory, flags: u64, mode: u64, resolve: u64| {
+            write_struct(&ProviderMemory(m), 0x510, &[flags, mode, resolve]);
+        };
+        how(&mut memory, libc::O_RDONLY as u64, 0, 0);
+        assert!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0]
+            ) >= 0
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 8, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        how(&mut memory, libc::O_RDONLY as u64, 0o644, 0);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        how(&mut memory, libc::O_RDONLY as u64, 0, 0x08);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0]
+            ),
+            negative_errno(libc::ENOSYS)
+        );
+        how(&mut memory, libc::O_RDONLY as u64, 0, 0x8000);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_tee,
+                [99, q[1] as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_tee,
+                [99, q[1] as u64, 0, 0x8000, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        memory.write(0x500, b"/proc/self/fd/10\0").unwrap();
+        how(&mut memory, libc::O_RDONLY as u64, 0, 2);
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                libc::SYS_openat2,
+                [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0]
+            ),
+            negative_errno(libc::ELOOP)
+        );
+    }
+
+    #[test]
+    fn vmsplice_larger_than_the_pipe_returns_what_fits() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 512 * 1024).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_pipe2,
+                [0x100, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let p: [libc::c_int; 2] = read_struct(&memory, 0x100);
+        write_struct(&ProviderMemory(&memory), 0x400, &[0x1000u64, 128 * 1024]);
+        let moved = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_vmsplice,
+            [p[1] as u64, 0x400, 1, 0, 0, 0],
+        );
+        assert!(moved > 0 && moved < 128 * 1024, "vmsplice: {moved}");
     }
 
     #[test]

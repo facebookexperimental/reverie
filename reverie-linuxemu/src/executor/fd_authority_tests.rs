@@ -34,6 +34,36 @@ mod fd_authority_tests {
         (state, fd as i32)
     }
 
+    #[test]
+    fn openat2_publishes_its_descriptor_through_checked_dispatch() {
+        let root = TestDir::new();
+        std::fs::write(root.0.join("in"), b"hello").unwrap();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.write(0x500, b"in\0").unwrap();
+        write_struct(
+            &ProviderMemory(&memory),
+            0x510,
+            &[libc::O_RDONLY as u64, 0, 0],
+        );
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let fd = call(
+            &mut executor,
+            &memory,
+            libc::SYS_openat2,
+            [libc::AT_FDCWD as u64, 0x500, 0x510, 24, 0, 0],
+        );
+        assert!(fd >= 0, "openat2: {fd}");
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [fd as u64, 0x600, 5, 0, 0, 0]
+            ),
+            5
+        );
+    }
+
     /// Dup aliases are one open file description under several numbers.
     /// The per-slot close-on-exec bit stays per slot, the entry identity
     /// still splits, and the table has to be able to say the aliases are

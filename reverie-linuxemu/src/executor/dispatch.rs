@@ -420,6 +420,13 @@ fn execute_basic_syscall_inner<
         _ if number == libc::SYS_splice as u64 => {
             splice(&mut view, state, args, output)
         }
+        _ if number == libc::SYS_copy_file_range as u64 => {
+            copy_file_range(&mut view, state, args)
+        }
+        _ if number == libc::SYS_tee as u64 => tee(state, args, output),
+        _ if number == libc::SYS_vmsplice as u64 => {
+            vmsplice(&mut view, state, args)
+        }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {
@@ -667,6 +674,7 @@ fn execute_basic_syscall_inner<
         }
         _ if number == libc::SYS_open as u64 => open(&view, state, args),
         _ if number == libc::SYS_openat as u64 => openat(&view, state, args),
+        _ if number == libc::SYS_openat2 as u64 => openat2(&view, state, args),
         _ if number == libc::SYS_creat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             creat(&view, state, args)
@@ -1951,6 +1959,7 @@ mod routing_tests {
         "SYS_close",
         "SYS_close_range",
         "SYS_connect",
+        "SYS_copy_file_range",
         "SYS_creat",
         "SYS_dup",
         "SYS_dup2",
@@ -2034,6 +2043,7 @@ mod routing_tests {
         "SYS_newfstatat",
         "SYS_open",
         "SYS_openat",
+        "SYS_openat2",
         "SYS_personality",
         "SYS_pidfd_open",
         "SYS_pipe",
@@ -2095,6 +2105,7 @@ mod routing_tests {
         "SYS_symlinkat",
         "SYS_sync_file_range",
         "SYS_syncfs",
+        "SYS_tee",
         "SYS_tgkill",
         "SYS_time",
         "SYS_timerfd_create",
@@ -2107,6 +2118,7 @@ mod routing_tests {
         "SYS_unlink",
         "SYS_unlinkat",
         "SYS_utimensat",
+        "SYS_vmsplice",
         "SYS_wait4",
         "SYS_waitid",
         "SYS_write",

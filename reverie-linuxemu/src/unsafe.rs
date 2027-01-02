@@ -504,6 +504,70 @@ pub(crate) fn host_pipe_capacity(fd: RawFd) -> usize {
     unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) }.max(0) as usize
 }
 
+pub(crate) fn host_copy_file_range(
+    in_fd: RawFd,
+    in_offset: HostOffset<'_>,
+    out_fd: RawFd,
+    out_offset: HostOffset<'_>,
+    length: usize,
+    flags: libc::c_uint,
+) -> i64 {
+    // SAFETY: as host_splice.
+    unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            in_fd,
+            offset_pointer(in_offset),
+            out_fd,
+            offset_pointer(out_offset),
+            length,
+            flags,
+        )
+    }
+}
+
+pub(crate) fn host_tee(in_fd: RawFd, out_fd: RawFd, length: usize, flags: libc::c_uint) -> i64 {
+    // SAFETY: the call takes no pointers.
+    unsafe { libc::syscall(libc::SYS_tee, in_fd, out_fd, length, flags) }
+}
+
+pub(crate) fn host_memfd() -> std::io::Result<File> {
+    // SAFETY: the name is a live C string.
+    let fd = unsafe { libc::memfd_create(c"vmsplice".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: success owns one new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn host_vmsplice_read(fd: RawFd, buffers: &mut [Vec<u8>], flags: libc::c_uint) -> i64 {
+    // Only a pipe's read end, without GIFT: a write end could keep
+    // these pages after they drop.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: stat is writable.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return -1;
+    }
+    // SAFETY: fstat initialized it.
+    let mode = unsafe { stat.assume_init() }.st_mode;
+    // SAFETY: F_GETFL takes no argument.
+    let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if mode & libc::S_IFMT != libc::S_IFIFO || status & libc::O_ACCMODE != libc::O_RDONLY {
+        return -1;
+    }
+    let flags = flags & !(libc::SPLICE_F_GIFT as libc::c_uint);
+    let iovecs: Vec<libc::iovec> = buffers
+        .iter_mut()
+        .map(|buffer| libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        })
+        .collect();
+    // SAFETY: every iovec names its buffer for the call.
+    unsafe { libc::syscall(libc::SYS_vmsplice, fd, iovecs.as_ptr(), iovecs.len(), flags) }
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;

@@ -420,6 +420,68 @@ pub(super) fn creat<
     open_file(memory, state, libc::AT_FDCWD, args[0], flags, args[1])
 }
 
+/// `openat2(2)` with no resolve mode, or the magic-link refusal the
+/// host open already makes. Linux validates the structure size, the
+/// flag and mode combination and unknown resolve bits with EINVAL, and
+/// this keeps those answers. A resolve mode this doesn't model gets
+/// ENOSYS on purpose, because that's the answer programs already fall
+/// back from; answering EINVAL or quietly ignoring RESOLVE_BENEATH
+/// would both be worse.
+pub(super) fn openat2<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &M,
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
+    if args[3] < 24 {
+        return negative_errno(libc::EINVAL);
+    }
+    if args[3] > 4096 {
+        return negative_errno(libc::E2BIG);
+    }
+    let mut raw = [0u8; 24];
+    if memory.read_exact(args[2], &mut raw).is_err() {
+        return negative_errno(libc::EFAULT);
+    }
+    let field = |at: usize| u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap());
+    let (flags, mode, resolve) = (field(0), field(8), field(16));
+    if args[3] > 24 {
+        let mut tail = vec![0u8; (args[3] - 24) as usize];
+        if memory.read_exact(args[2] + 24, &mut tail).is_err() {
+            return negative_errno(libc::EFAULT);
+        }
+        if tail.iter().any(|byte| *byte != 0) {
+            return negative_errno(libc::E2BIG);
+        }
+    }
+    if flags & !LEGACY_OPEN_FLAGS != 0 || resolve & !0x3f != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    if mode & !0o7777 != 0
+        || (mode != 0 && flags & libc::O_CREAT as u64 == 0 && flags & LEGACY_O_TMPFILE_PRIVATE == 0)
+    {
+        return negative_errno(libc::EINVAL);
+    }
+    if resolve & 0x08 != 0 && resolve & 0x10 != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    if flags & libc::O_PATH as u64 != 0 && flags & !LEGACY_O_PATH_FLAGS != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    if resolve & !RESOLVE_NO_MAGICLINKS != 0 {
+        return negative_errno(libc::ENOSYS);
+    }
+    if resolve & RESOLVE_NO_MAGICLINKS != 0
+        && let Ok(path) = read_c_string(memory, args[1], 4096)
+        && crate::proc_mechanics::parse_fd_link(&path, state.pid, state.tid).is_some()
+    {
+        return negative_errno(libc::ELOOP);
+    }
+    open_file(memory, state, args[0] as libc::c_int, args[1], flags, mode)
+}
+
 fn open_file<
     M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
