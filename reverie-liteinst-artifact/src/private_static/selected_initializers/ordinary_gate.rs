@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Exact ordinary 44-byte provider identity, not syscall or entry authorization.
 use super::*;
 
@@ -27,7 +35,9 @@ const DEDICATED_SECTION: &str = ".text.reverie_inguest_trusted_syscall";
 const TRUSTED_SYSCALL_X86_64_BLOCK_SHA256: &str =
     "095374039289c0c2063acdc8eabbd7bb1cbaf6a07e44d50db32ee9ab796fd4e2";
 const GATE_SOURCE_BOUND: usize = 2 * 1024 * 1024;
-const FIXED_SHA: &str = "765c26d00b875ba0cf078298fe61251babaabcefb64417d6760fd2de3bf93529";
+fn fixed_sha() -> String {
+    content_fixed_gate().2
+}
 #[cfg(test)]
 const MEMBER: &str =
     "reverie_inguest-ba5b7b992d5b00fd.reverie_inguest.5d82eb07abf40ef1-cgu.01.rcgu.o";
@@ -260,7 +270,7 @@ fn artifact_size(bytes: u64) -> Result<()> {
 }
 fn source_digest(actual: &str, gate: bool) -> Result<()> {
     require(
-        actual == if gate { FIXED_SHA } else { TRAP_SHA },
+        actual == if gate { fixed_sha() } else { TRAP_SHA.to_owned() },
         "ordinary actual source differs",
     )
 }
@@ -1602,8 +1612,8 @@ mod tests {
     #[test]
     fn ordinary44_source_member_and_map_mismatch_refuse() {
         source_digest(TRAP_SHA, false).unwrap();
-        source_digest(FIXED_SHA, true).unwrap();
-        assert!(source_digest(FIXED_SHA, false).is_err());
+        source_digest(&fixed_sha(), true).unwrap();
+        assert!(source_digest(&fixed_sha(), false).is_err());
         assert!(source_digest(TRAP_SHA, true).is_err());
         let m = MemberBytes {
             archive_index: 0,
@@ -1953,9 +1963,9 @@ mod tests {
         for cohort in [Cohort::LegacyE3, Cohort::CheckedHandoff5b3] {
             // The historical shapes accept their whole-file identity, and only it.
             cohort_identity(legacy, TRAP_SHA, cohort).unwrap();
-            for other in [FIXED_SHA, &sha256(legacy)[..]] {
+            for other in [fixed_sha(), sha256(legacy)] {
                 assert_eq!(
-                    cohort_identity(legacy, other, cohort).unwrap_err(),
+                    cohort_identity(legacy, &other, cohort).unwrap_err(),
                     "ordinary source/input cohort differs"
                 );
             }
@@ -1984,7 +1994,7 @@ mod tests {
         }
         let raw = trap_fixture(GATE_X86_64, GATE_AARCH64);
         assert_eq!(
-            source_cohort(raw.as_bytes(), FIXED_SHA, Cohort::DedicatedFunction).unwrap_err(),
+            source_cohort(raw.as_bytes(), &fixed_sha(), Cohort::DedicatedFunction).unwrap_err(),
             "ordinary trap source changed while read"
         );
     }

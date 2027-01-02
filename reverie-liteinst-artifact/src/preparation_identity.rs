@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Finite machine proofs for data-only preparation identities.
 //!
 //! Names locate evidence only. Admission comes from the complete actual RX body,
@@ -476,7 +484,7 @@ mod tests {
         );
         // Data-only catalogue fixtures test the specific source guard; they do
         // not create VerifiedCompiledSources or a physical identity witness.
-        let (relative, size, hash) = CONTENT_REVERIE_CATALOG
+        let (relative, size, hash) = content_reverie_catalog()
             .iter()
             .find(|(name, _, _)| *name == "reverie-inguest/src/guest/tool_region_constructor.rs")
             .unwrap();
