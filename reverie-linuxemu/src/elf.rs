@@ -1486,6 +1486,7 @@ pub(crate) struct SnapshotSlot {
     pub proc_inode: Option<u64>,
     pub native_poll: Option<std::sync::Arc<crate::executor::NativePollBinding>>,
     pub guest_pidfd: Option<std::sync::Weak<crate::executor::GuestPidfd>>,
+    pub pipe_owner: Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1657,8 +1658,6 @@ pub struct LoadedStaticElf {
     /// up through `private_copy_gate`'s ledger ([`crate::executor::PrivateFiles`]).
     pub files: crate::executor::PrivateFiles,
     pub file_retirement: FileRetirement,
-    pub(crate) pipe_owners:
-        std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
     pub(crate) host_ptys: std::collections::BTreeMap<i32, std::sync::Arc<crate::r#unsafe::HostPty>>,
     /// The pidfds for guest processes (`crate::executor::GuestPidfd`), by
     /// guest descriptor. Every alias of one, from dup or fork, shares its
@@ -1898,6 +1897,31 @@ impl LoadedStaticElf {
             .map(|s| s.guest_pidfd = p)
             .ok_or(ClosedDescriptor)
     }
+    pub(crate) fn pipe_owners(
+        &self,
+    ) -> std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>
+    {
+        self.slots
+            .iter()
+            .filter_map(|(&fd, s)| s.pipe_owner.clone().map(|o| (fd, o)))
+            .collect()
+    }
+    pub(crate) fn pipe_owner(
+        &self,
+        fd: i32,
+    ) -> Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>> {
+        self.slot(fd).and_then(|s| s.pipe_owner.clone())
+    }
+    pub(crate) fn set_pipe_owner(
+        &mut self,
+        fd: i32,
+        o: Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.pipe_owner = o)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1910,6 +1934,7 @@ impl LoadedStaticElf {
                     proc_inode: None,
                     native_poll: None,
                     guest_pidfd: None,
+                    pipe_owner: None,
                 },
             );
         }
@@ -1995,7 +2020,6 @@ impl LoadedStaticElf {
     /// signal-transaction guards are released.
     pub fn insert_file(&mut self, fd: i32, file: std::fs::File) -> Vec<std::fs::File> {
         self.retire_native_poll(fd);
-        self.pipe_owners.remove(&fd);
         self.host_ptys.remove(&fd);
         let mut retired: Vec<_> = self.files.insert(fd, file).into_iter().collect();
         if fd == libc::STDIN_FILENO {
@@ -2053,7 +2077,6 @@ impl LoadedStaticElf {
 
     pub(crate) fn remove_file(&mut self, fd: i32) -> Option<std::fs::File> {
         self.retire_native_poll(fd);
-        self.pipe_owners.remove(&fd);
         self.host_ptys.remove(&fd);
         let file = self.files.remove(&fd);
         self.slots.remove(&fd);
@@ -2171,7 +2194,6 @@ impl LoadedStaticElf {
             capability_refusal: None,
             captured_getfd_install: None,
             pending_terminal_error: None,
-            pipe_owners,
             host_ptys,
             pidfd_holds: guest_pidfds.into_values().collect(),
             slots: entries
@@ -2185,6 +2207,7 @@ impl LoadedStaticElf {
                             proc_inode: proc_files.get(&fd).copied(),
                             native_poll: native_poll_fds.get(&fd).cloned(),
                             guest_pidfd: pidfd_names.get(&fd).cloned(),
+                            pipe_owner: pipe_owners.get(&fd).cloned(),
                         },
                     )
                 })
@@ -2284,11 +2307,6 @@ impl LoadedStaticElf {
                         && !cloexec_fds.contains(fd)
                         && !previous.closed_standard_fds.contains(fd))
             })
-            .collect();
-        let pipe_owners = previous
-            .pipe_owners
-            .into_iter()
-            .filter(|(fd, _)| files.contains_key(fd))
             .collect();
         let host_ptys = previous
             .host_ptys
@@ -2422,7 +2440,6 @@ impl LoadedStaticElf {
         retired.extend(self.files.replace_map(files).into_values());
         self.file_retirement = previous.file_retirement;
         self.pipe_owner_process = previous.pipe_owner_process;
-        self.pipe_owners = pipe_owners;
         self.host_ptys = host_ptys;
         self.slots = slots;
         self.epoll_domain = previous.epoll_domain;
@@ -3320,7 +3337,6 @@ fn load_executable(
         capability_refusal: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
-        pipe_owners: Default::default(),
         host_ptys: Default::default(),
         pidfd_holds: Vec::new(),
         slots: std::collections::BTreeMap::new(),

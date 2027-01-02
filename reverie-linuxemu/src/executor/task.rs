@@ -2001,7 +2001,6 @@ impl ElfExecutor {
         self.state.private_copy_gate.close(std::iter::empty());
         self.state.slots.clear();
         self.state.retired_epolls.clear();
-        self.state.pipe_owners.clear();
         self.state.host_ptys.clear();
         self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
@@ -2092,7 +2091,6 @@ impl ElfExecutor {
         self.state.slots.clear();
         // Snapshot retirement is not a logical close in a surviving table.
         self.state.retired_epolls.clear();
-        self.state.pipe_owners.clear();
         self.state.host_ptys.clear();
         self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();

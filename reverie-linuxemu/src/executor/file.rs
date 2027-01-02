@@ -885,7 +885,7 @@ pub(super) fn open_guest_fd_path(
     // The fresh description of a guest pipe end carries no pipe-owner record,
     // so its later export could not be seen: the pipe stops counting as
     // private, and writes to it keep the SIGPIPE check.
-    if let Some(owner) = state.pipe_owners.get(&guest_fd) {
+    if let Some(owner) = state.pipe_owner(guest_fd) {
         owner.forfeit_privacy();
     }
 
@@ -2174,7 +2174,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
     let source_native_poll = native_poll_description(state, guest_fd);
     let source_signalfd_mask = signalfd_mask(state, guest_fd);
     let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
-    let source_pipe_owner = state.pipe_owners.get(&guest_fd).cloned();
+    let source_pipe_owner = state.pipe_owner(guest_fd);
     let source_pidfd = guest_pidfd(state, guest_fd);
     let Some(host_fd) = host_fd(state, guest_fd) else {
         return negative_errno(libc::EBADF);

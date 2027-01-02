@@ -244,7 +244,7 @@ impl FileTableState {
                             Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
                         }),
                     native_poll: task.and_then(|s| s.native_poll.clone()),
-                    pipe_owner: state.pipe_owners.get(&fd).cloned(),
+                    pipe_owner: task.and_then(|s| s.pipe_owner.clone()),
                     host_pty: state.host_ptys.get(&fd).cloned(),
                     guest_pidfd: task
                         .and_then(|s| s.guest_pidfd.as_ref())
@@ -543,7 +543,6 @@ impl FileTableState {
                 .all(|fd| slots.contains_key(fd))
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
-            && state.pipe_owners.keys().all(|fd| slots.contains_key(fd))
             && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
             && state
                 .fd_object_inodes
@@ -562,7 +561,7 @@ impl FileTableState {
                         && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
                         && same(slot.native_poll.as_ref(), task.native_poll.as_ref())
-                        && same(slot.pipe_owner.as_ref(), state.pipe_owners.get(fd))
+                        && same(slot.pipe_owner.as_ref(), task.pipe_owner.as_ref())
                         && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
                         && same(slot.fdinfo.as_ref(), state.fdinfo_files.get(fd))
                         && same(slot.object_inode.as_ref(), state.fd_object_inodes.get(fd))
@@ -665,6 +664,7 @@ impl FileTableState {
                         proc_inode: slot.proc_inode,
                         native_poll: slot.native_poll.clone(),
                         guest_pidfd: slot.guest_pidfd.as_ref().map(Arc::downgrade),
+                        pipe_owner: slot.pipe_owner.clone(),
                     },
                 )
             })
@@ -675,11 +675,6 @@ impl FileTableState {
             .slots
             .iter()
             .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
-            .collect();
-        state.pipe_owners = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.pipe_owner.clone().map(|o| (fd, o)))
             .collect();
         state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
@@ -879,7 +874,7 @@ impl ForkDescriptors {
                 epoll_domain: &state.epoll_domain,
                 poll_table_id: &state.poll_table_id,
                 native_poll_fds: &state.native_poll_fds(),
-                pipe_owners: &state.pipe_owners,
+                pipe_owners: &state.pipe_owners(),
                 host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,
                 carriers: &state.carriers(),
@@ -2450,7 +2445,9 @@ pub(super) fn duplicate_fd_at_or_above(
         Arc::new(crate::elf::FdEntry::sharing(source.description)),
     );
     if let Some(owner) = source.pipe_owner {
-        state.pipe_owners.insert(fd, owner);
+        state
+            .set_pipe_owner(fd, Some(owner))
+            .expect("a pipe owner is set on a descriptor the call just installed");
     }
     if let Some(pty) = source.host_pty {
         state.host_ptys.insert(fd, pty);
@@ -2528,7 +2525,7 @@ pub(super) fn duplicate_fd(
     let source_native_poll = native_poll_description(state, old_fd);
     let source_signalfd_mask = signalfd_mask(state, old_fd);
     let source_signalfd_carrier = signalfd_carrier(state, old_fd);
-    let source_pipe_owner = state.pipe_owners.get(&old_fd).cloned();
+    let source_pipe_owner = state.pipe_owner(old_fd);
     let source_host_pty = state.host_ptys.get(&old_fd).cloned();
     let source_pidfd = guest_pidfd(state, old_fd);
     let Some(old_host_fd) = host_fd(state, old_fd) else {
@@ -2575,7 +2572,9 @@ pub(super) fn duplicate_fd(
             Arc::new(crate::elf::FdEntry::sharing(source_description)),
         );
         if let Some(owner) = source_pipe_owner {
-            state.pipe_owners.insert(new_fd, owner);
+            state
+                .set_pipe_owner(new_fd, Some(owner))
+                .expect("a pipe owner is set on a descriptor the call just installed");
         }
         if let Some(pty) = source_host_pty.clone() {
             state.host_ptys.insert(new_fd, pty);
@@ -2637,7 +2636,9 @@ pub(super) fn duplicate_fd(
                 Arc::new(crate::elf::FdEntry::sharing(source_description)),
             );
             if let Some(owner) = source_pipe_owner {
-                state.pipe_owners.insert(new_fd as i32, owner);
+                state
+                    .set_pipe_owner(new_fd as i32, Some(owner))
+                    .expect("a pipe owner is set on a descriptor the call just installed");
             }
             if let Some(pty) = source_host_pty {
                 state.host_ptys.insert(new_fd as i32, pty);
@@ -2740,13 +2741,15 @@ pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
     if let Some(creator) = pipe_creator {
         let pair_exported = Arc::new(AtomicBool::new(false));
         for fd in fds {
-            state.pipe_owners.insert(
-                fd,
-                Arc::new(pipe_owner::PipeOwner::new(
-                    creator.clone(),
-                    pair_exported.clone(),
-                )),
-            );
+            state
+                .set_pipe_owner(
+                    fd,
+                    Some(Arc::new(pipe_owner::PipeOwner::new(
+                        creator.clone(),
+                        pair_exported.clone(),
+                    ))),
+                )
+                .expect("a pipe owner is set on a descriptor the call just installed");
         }
     }
     let mut bytes = [0; std::mem::size_of::<[libc::c_int; 2]>()];

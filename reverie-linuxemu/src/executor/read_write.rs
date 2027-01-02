@@ -971,8 +971,8 @@ pub(super) fn private_pipe_owner(
     fd: libc::c_int,
 ) -> Option<&Arc<pipe_owner::PipeOwner>> {
     state
-        .pipe_owners
-        .get(&fd)
+        .slot(fd)
+        .and_then(|s| s.pipe_owner.as_ref())
         .filter(|owner| owner.pair_never_exported())
 }
 

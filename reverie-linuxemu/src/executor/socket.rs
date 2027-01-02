@@ -1775,8 +1775,7 @@ fn check_outgoing_rights(
                 return Err(OutgoingRightRefusal::Pidfd(PIDFD_RIGHTS_REFUSAL));
             }
             if state
-                .pipe_owners
-                .get(&guest_fd)
+                .pipe_owner(guest_fd)
                 .is_some_and(|owner| owner.export_refused())
             {
                 return Err(negative_errno(libc::ENOSYS).into());
@@ -1845,7 +1844,7 @@ fn check_outgoing_rights(
 /// description.
 fn mark_exported_rights(state: &LoadedStaticElf, exported: &[libc::c_int]) -> Result<(), i64> {
     for &guest_fd in exported {
-        if let Some(owner) = state.pipe_owners.get(&guest_fd) {
+        if let Some(owner) = state.pipe_owner(guest_fd) {
             owner.before_export()?;
         }
         if let Some(description) = native_poll_description(state, guest_fd) {

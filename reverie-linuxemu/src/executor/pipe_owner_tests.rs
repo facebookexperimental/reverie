@@ -415,7 +415,7 @@ fn fcntl_owner_copyout_notifies_after_releasing_configuration_lock() {
             .unwrap();
         memory.enable_user_access();
         let observer = Arc::new(OwnerWake {
-            owner: state.pipe_owners[&fd].clone(),
+            owner: state.pipe_owner(fd).unwrap(),
             calls: AtomicU64::new(0),
         });
         use std::future::Future;
@@ -464,18 +464,18 @@ fn fcntl_owner_dup_close_reuse_and_snapshots_preserve_description_identity() {
     let fcntl_duplicate =
         owner_test_call(&mut memory, &mut state, fd, libc::F_DUPFD_CLOEXEC, 30) as i32;
     assert_eq!(fcntl_duplicate, 30);
-    let retained = state.pipe_owners[&fd].clone();
+    let retained = state.pipe_owner(fd).unwrap();
     let mut snapshot = FileTableState::try_from_elf(&state).unwrap();
     snapshot.install(&mut state).unwrap();
     drop(snapshot);
     for alias in [fd, duplicate, fcntl_duplicate] {
-        assert!(Arc::ptr_eq(&retained, &state.pipe_owners[&alias]));
+        assert!(Arc::ptr_eq(&retained, &state.pipe_owner(alias).unwrap()));
         assert_eq!(
             owner_test_call(&mut memory, &mut state, alias, libc::F_GETOWN, 0),
             i64::from(pid)
         );
     }
-    assert!(!Arc::ptr_eq(&retained, &state.pipe_owners[&other]));
+    assert!(!Arc::ptr_eq(&retained, &state.pipe_owner(other).unwrap()));
     assert_eq!(
         owner_test_call(&mut memory, &mut state, other, libc::F_GETOWN, 0),
         0
@@ -483,7 +483,7 @@ fn fcntl_owner_dup_close_reuse_and_snapshots_preserve_description_identity() {
     assert_eq!(close(&mut state, fd as u64), 0);
     let [replacement, _] = owner_test_pipe(&mut state);
     assert_eq!(replacement, fd);
-    assert!(!Arc::ptr_eq(&retained, &state.pipe_owners[&replacement]));
+    assert!(!Arc::ptr_eq(&retained, &state.pipe_owner(replacement).unwrap()));
     assert_eq!(
         owner_test_call(&mut memory, &mut state, replacement, libc::F_GETOWN, 0),
         0
@@ -530,8 +530,8 @@ fn fcntl_owner_fork_keeps_permanent_guards_after_creator_is_dropped() {
     );
     let mut child = parent.try_clone_for_fork(pid + 1).unwrap();
     assert!(Arc::ptr_eq(
-        &parent.pipe_owners[&fd],
-        &child.pipe_owners[&fd]
+        &parent.pipe_owner(fd).unwrap(),
+        &child.pipe_owner(fd).unwrap()
     ));
     assert!(!Arc::ptr_eq(
         &parent.pipe_owner_process,
@@ -651,16 +651,16 @@ fn fcntl_owner_threads_and_exec_preserve_creator_and_cloexec_filtering() {
     );
     drop(thread);
     let creator = f.executor.state.pipe_owner_process.clone();
-    let description = f.executor.state.pipe_owners[&fd].clone();
+    let description = f.executor.state.pipe_owner(fd).unwrap();
     f.executor
         .replace_after_exec(test_state(&f.root.0))
         .unwrap();
     assert!(Arc::ptr_eq(&creator, &f.executor.state.pipe_owner_process));
     assert!(Arc::ptr_eq(
         &description,
-        &f.executor.state.pipe_owners[&fd]
+        &f.executor.state.pipe_owner(fd).unwrap()
     ));
-    assert!(!f.executor.state.pipe_owners.contains_key(&40));
+    assert!(!f.executor.state.pipe_owner(40).is_some());
     assert_eq!(
         f.call(
             libc::SYS_fcntl,

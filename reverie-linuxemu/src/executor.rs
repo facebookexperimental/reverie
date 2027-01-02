@@ -851,7 +851,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         capability_refusal: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
-        pipe_owners: Default::default(),
         host_ptys: Default::default(),
         pidfd_holds: Vec::new(),
         slots: std::collections::BTreeMap::new(),

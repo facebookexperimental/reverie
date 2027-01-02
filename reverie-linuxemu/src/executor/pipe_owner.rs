@@ -182,7 +182,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
         }
         _ => None,
     };
-    let Some(owner) = state.pipe_owners.get(&guest_fd) else {
+    let Some(owner) = state.pipe_owner(guest_fd) else {
         return negative_errno(libc::ENOSYS);
     };
     if !Arc::ptr_eq(&owner.creator, &state.pipe_owner_process)

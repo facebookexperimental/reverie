@@ -329,7 +329,7 @@ fn fionbio<M: GuestMemoryAccess<Error = crate::Error>>(
             Err(error) => return error,
         }
     }
-    if let Some(owner) = state.pipe_owners.get(&guest_fd) {
+    if let Some(owner) = state.pipe_owner(guest_fd) {
         owner.set_nonblocking(host_fd, value)
     } else {
         set_fd_nonblocking(host_fd, value)

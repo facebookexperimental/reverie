@@ -285,7 +285,7 @@ fn ioctl_fionbio_preserves_pipe_owner_guards_and_endpoint_scope() {
     // SAFETY: host is an owned pipe. F_GETOWN has no pointer argument and must
     // remain zero: this virtual owner must never configure a supervisor PID.
     assert_eq!(unsafe { libc::fcntl(host, libc::F_GETOWN) }, 0);
-    assert!(f.executor.state.pipe_owners[&(reader as i32)].configuration_available_for_test());
+    assert!(f.executor.state.pipe_owner(reader as i32).unwrap().configuration_available_for_test());
 }
 
 #[test]
