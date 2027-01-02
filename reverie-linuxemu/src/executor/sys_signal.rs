@@ -4259,8 +4259,6 @@ pub(super) fn rt_sigtimedwait<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let transaction = state.signal_transaction.clone();
-    let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     if args[3] != KERNEL_SIGSET_SIZE as u64 {
         return negative_errno(libc::EINVAL);
     }
@@ -4269,12 +4267,98 @@ pub(super) fn rt_sigtimedwait<
         Err(error) => return error,
     };
     set.clear_unmaskable();
-    let event = match take_signal_event_locked(state, SignalSelection::TimedWait(set)) {
-        Ok(pending) => pending.map(|pending| pending.event),
-        Err(errno) => return -(i64::from(errno.into_raw())),
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW: Review standalone sigtimedwait.
+    // Linux validates the timeout after the size and the set. A
+    // standalone run then really waits on the registry, as sigsuspend
+    // does: the loop retakes from the awaited set itself, so a blocked
+    // signal in that set can't be filtered out by a wake mark, and a
+    // caught signal outside it ends the call with EINTR. A tool keeps
+    // the single probe it drives itself.
+    let registry = (state.extension_table.mode()
+        == crate::extension::CompositionMode::Standalone)
+        .then(|| state.children.registry())
+        .flatten();
+    let mut logical_target = None;
+    let deadline = if registry.is_some() && args[2] != 0 {
+        let bytes = match read_guest_bytes::<16>(memory, args[2]) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let secs = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let nanos = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+        if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
+            return negative_errno(libc::EINVAL);
+        }
+        let wait = std::time::Duration::new(secs as u64, nanos as u32);
+        logical_target = Some(
+            super::time::logical_nanos(state)
+                .unwrap_or(0)
+                .saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)),
+        );
+        std::time::Instant::now().checked_add(wait)
+    } else {
+        None
     };
-    let Some(event) = event else {
-        return negative_errno(libc::EAGAIN);
+    let transaction = state.signal_transaction.clone();
+    let mut _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+    let event = loop {
+        let event = match take_signal_event_locked(state, SignalSelection::TimedWait(set)) {
+            Ok(pending) => pending.map(|pending| pending.event),
+            Err(errno) => return -(i64::from(errno.into_raw())),
+        };
+        if let Some(event) = event {
+            break event;
+        }
+        if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+            if let Some(target) = logical_target {
+                super::time::logical_wait_timed_out(state, target);
+            }
+            return negative_errno(libc::EAGAIN);
+        }
+        let Some(registry) = &registry else {
+            return negative_errno(libc::EAGAIN);
+        };
+        let mut outside = state.thread_signals.lock().blocked;
+        outside.union_with(set);
+        match standalone_wait_signal(state, outside) {
+            TemporaryMaskSignal::Interrupts => return negative_errno(libc::EINTR),
+            TemporaryMaskSignal::Unrepresentable => return negative_errno(libc::ENOSYS),
+            TemporaryMaskSignal::None => {}
+        }
+        {
+            let table = state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+            if table.get(state.tid).is_some_and(|task| {
+                table.process_exit_committed(reverie::SignalProcessId {
+                    tgid: reverie::Pid::from_raw(state.pid),
+                    generation: task.process_generation,
+                })
+            }) {
+                return negative_errno(libc::EINTR);
+            }
+        }
+        // No deadline means no limit, including a timeout too large
+        // for an Instant.
+        let slice = match deadline {
+            Some(deadline) => {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    if let Some(target) = logical_target {
+                        super::time::logical_wait_timed_out(state, target);
+                    }
+                    return negative_errno(libc::EAGAIN);
+                };
+                left.min(std::time::Duration::from_millis(50))
+            }
+            None => std::time::Duration::from_millis(50),
+        };
+        drop(_transaction);
+        let family = registry.family.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = registry
+            .wait_changed
+            .wait_timeout(family, slice)
+            .unwrap_or_else(|p| p.into_inner());
+        _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     };
     if let Err(error) = refresh_signalfd_readiness_for_signal_locked(state, Some(event.signal())) {
         return error;

@@ -1,0 +1,1 @@
+- LinuxEmu: `rt_sigtimedwait` in a standalone run really waits for its blocked set, ends with `EINTR` for a caught signal outside it, and expires with `EAGAIN`. A tool-hosted run keeps its single probe.

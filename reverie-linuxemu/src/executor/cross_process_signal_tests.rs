@@ -2920,3 +2920,152 @@ fn setsid_refuses_a_group_name_a_child_still_uses() {
         negative_errno(libc::EPERM)
     );
 }
+
+#[test]
+fn a_standalone_sigtimedwait_waits_for_its_blocked_set() {
+    let root = TestDir::new();
+    let setup = |root: &TestDir| {
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+        let child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+        memory.enable_user_access();
+        // Linux callers block the awaited signal first.
+        child.state.thread_signals.lock().blocked.insert(libc::SIGUSR1);
+        let mut set = [0u8; KERNEL_SIGSET_SIZE];
+        set[(libc::SIGUSR1 as usize - 1) / 8] = 1 << ((libc::SIGUSR1 as usize - 1) % 8);
+        memory.write(0x100, &set).unwrap();
+        (parent, child, memory)
+    };
+    let wait = |mut child: ElfExecutor, memory: GuestMemory, timeout: u64| {
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(child.execute(
+                &SyscallRequest::new(
+                    libc::SYS_rt_sigtimedwait as u64,
+                    [0x100, 0, timeout, KERNEL_SIGSET_SIZE as u64, 0, 0],
+                ),
+                &memory,
+            ));
+        });
+        rx
+    };
+    // The signal arrives after the call sleeps.
+    let (mut parent, child, memory) = setup(&root);
+    let child_pid = child.state.pid;
+    let rx = wait(child, memory, 0);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(rx.try_recv().is_err(), "the wait returned before its signal");
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGUSR1), 0);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("sigtimedwait slept through its blocked set"),
+        i64::from(libc::SIGUSR1)
+    );
+    // A caught signal outside the set ends it with EINTR.
+    let (mut parent, child, memory) = setup(&root);
+    test_catch_signal(&child.state, libc::SIGUSR2);
+    let child_pid = child.state.pid;
+    let rx = wait(child, memory, 0);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGUSR2), 0);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("sigtimedwait slept through a caught signal"),
+        negative_errno(libc::EINTR)
+    );
+    // A timeout expires with EAGAIN, and a bad one is EINVAL after
+    // the size and set checks.
+    let (_parent, mut child, mut memory) = setup(&root);
+    let mut timeout = [0u8; 16];
+    timeout[8..].copy_from_slice(&50_000_000_i64.to_ne_bytes());
+    memory.write(0x200, &timeout).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigtimedwait as u64,
+                [0x100, 0, 0x200, KERNEL_SIGSET_SIZE as u64, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EAGAIN)
+    );
+    assert!(
+        child.state.logical_clock.load(std::sync::atomic::Ordering::SeqCst) >= 50_000_000,
+        "a timeout moves the run's clock to its deadline"
+    );
+    // A zero timeout gives EAGAIN even with a caught signal waiting.
+    test_catch_signal(&child.state, libc::SIGUSR2);
+    let own = child.state.pid; assert_eq!(xsig_kill(&mut child, own, libc::SIGUSR2), 0);
+    memory.write(0x200, &[0u8; 16]).unwrap();
+    assert_eq!(
+        child.execute(&SyscallRequest::new(libc::SYS_rt_sigtimedwait as u64, [0x100, 0, 0x200, KERNEL_SIGSET_SIZE as u64, 0, 0]), &memory),
+        negative_errno(libc::EAGAIN)
+    );
+    timeout[..8].copy_from_slice(&(-1_i64).to_ne_bytes());
+    memory.write(0x200, &timeout).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigtimedwait as u64,
+                [0x100, 0, 0x200, 7, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EINVAL)
+    );
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigtimedwait as u64,
+                [0x100, 0, 0x200, KERNEL_SIGSET_SIZE as u64, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EINVAL)
+    );
+}
+
+#[test]
+fn sigtimedwait_ends_on_process_exit_and_a_huge_timeout_waits() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let leader = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut waiting = leader.thread_child(leader.state.tid + 1).unwrap();
+    let mut exiting = leader.thread_child(leader.state.tid + 2).unwrap();
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let mut set = [0u8; KERNEL_SIGSET_SIZE];
+    set[(libc::SIGUSR1 as usize - 1) / 8] = 1 << ((libc::SIGUSR1 as usize - 1) % 8);
+    memory.write(0x100, &set).unwrap();
+    let mut huge = [0u8; 16];
+    huge[..8].copy_from_slice(&i64::MAX.to_ne_bytes());
+    memory.write(0x200, &huge).unwrap();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(waiting.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigtimedwait as u64,
+                [0x100, 0, 0x200, KERNEL_SIGSET_SIZE as u64, 0, 0],
+            ),
+            &memory,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(rx.try_recv().is_err(), "a huge timeout returned at once");
+    exiting.retire_current_thread(reverie::ExitStatus::Exited(0), true);
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("sigtimedwait outlived its process");
+}
