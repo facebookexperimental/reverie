@@ -815,7 +815,9 @@ fn execute_basic_syscall_inner(
                 Err(error) => SyscallAction::Failure(error),
             };
         }
-        _ if number == libc::SYS_getgroups as u64 => getgroups(&mut ProviderMemory(memory), args),
+        _ if number == libc::SYS_getgroups as u64 => {
+            getgroups(state, &mut ProviderMemory(memory), args)
+        }
         _ if number == libc::SYS_capget as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             capget(&mut ProviderMemory(memory), state, args)

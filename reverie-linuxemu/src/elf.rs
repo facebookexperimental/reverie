@@ -382,6 +382,12 @@ pub struct TaskLifecycleState {
     /// task's cred (kernel/capability.c v6.17:105-126).
     pub capability_effective: u64,
     pub capability_inheritable: u64,
+    /// The bounding and ambient sets, published with the other three
+    /// so `/proc/self/status` can show the leader's five rather than
+    /// whichever thread opened the file. The two `prctl`s that change
+    /// them publish too.
+    pub capability_bounding: u64,
+    pub capability_ambient: u64,
     pub real_parent: Option<reverie::SignalTaskIdentity>,
     pub parent_death_signal: i32,
 }
@@ -411,7 +417,7 @@ pub struct TaskLifecycleTable {
     /// exit, and read paths that find the exact generation already
     /// reaped; reuse of the numeric pid (`register`) also discards
     /// them. One entry per exited process.
-    zombie_capabilities: std::collections::BTreeMap<(i32, u64), (u64, u64, u64)>,
+    zombie_capabilities: std::collections::BTreeMap<(i32, u64), crate::credentials::CapabilitySets>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.
     root_tgid: Option<i32>,
@@ -467,6 +473,8 @@ impl TaskLifecycleTable {
                 capability_permitted: crate::credentials::capability_mask(),
                 capability_effective: crate::credentials::capability_mask(),
                 capability_inheritable: 0,
+                capability_bounding: crate::credentials::capability_mask(),
+                capability_ambient: 0,
                 real_parent: None,
                 parent_death_signal: 0,
             },
@@ -590,11 +598,13 @@ impl TaskLifecycleTable {
         if tid == task.tgid {
             self.zombie_capabilities.insert(
                 (task.tgid, task.process_generation),
-                (
-                    task.capability_effective,
-                    task.capability_permitted,
-                    task.capability_inheritable,
-                ),
+                crate::credentials::CapabilitySets {
+                    effective: task.capability_effective,
+                    permitted: task.capability_permitted,
+                    inheritable: task.capability_inheritable,
+                    bounding: task.capability_bounding,
+                    ambient: task.capability_ambient,
+                },
             );
         }
         let exit = self
@@ -681,7 +691,7 @@ impl TaskLifecycleTable {
     ) -> Option<(u64, u64, u64)> {
         self.zombie_capabilities
             .get(&(tgid, process_generation))
-            .copied()
+            .map(|s| (s.effective, s.permitted, s.inheritable))
     }
 
     /// The latest retained zombie entry for numeric `pid`, with its
@@ -692,7 +702,9 @@ impl TaskLifecycleTable {
         self.zombie_capabilities
             .iter()
             .rev()
-            .find_map(|((tgid, generation), sets)| (*tgid == pid).then_some((*generation, *sets)))
+            .find_map(|((tgid, generation), s)| {
+                (*tgid == pid).then_some((*generation, (s.effective, s.permitted, s.inheritable)))
+            })
     }
 
     pub(crate) fn fail(&mut self, tid: i32, generation: u64) -> bool {
@@ -730,15 +742,12 @@ impl TaskLifecycleTable {
             task.capability_permitted = capabilities.permitted;
             task.capability_effective = capabilities.effective;
             task.capability_inheritable = capabilities.inheritable;
+            task.capability_bounding = capabilities.bounding;
+            task.capability_ambient = capabilities.ambient;
             task.generation
         } else {
             let generation = self.register(tid, tgid, pgid, true);
-            self.set_capabilities(
-                tid,
-                capabilities.effective,
-                capabilities.permitted,
-                capabilities.inheritable,
-            );
+            self.set_all_capabilities(tid, *capabilities);
             generation
         }
     }
@@ -866,6 +875,7 @@ impl TaskLifecycleTable {
     /// foreign `capget`s. Capabilities are per task in Linux: no
     /// other task of the thread group changes, its leader's record
     /// least of all.
+    #[cfg(test)]
     pub(crate) fn set_capabilities(
         &mut self,
         tid: i32,
@@ -878,6 +888,45 @@ impl TaskLifecycleTable {
             task.capability_permitted = permitted;
             task.capability_inheritable = inheritable;
         }
+    }
+
+    /// Publishes all five sets, which is what every real transition
+    /// knows. The three-set form above stays for tests that only move
+    /// what `capget` reads.
+    pub(crate) fn set_all_capabilities(
+        &mut self,
+        tid: i32,
+        sets: crate::credentials::CapabilitySets,
+    ) {
+        if let Some(task) = self.tasks.get_mut(&tid) {
+            task.capability_effective = sets.effective;
+            task.capability_permitted = sets.permitted;
+            task.capability_inheritable = sets.inheritable;
+            task.capability_bounding = sets.bounding;
+            task.capability_ambient = sets.ambient;
+        }
+    }
+
+    /// A process leader's five sets for `/proc/self/status`: the live
+    /// leader's, or its retained zombie sets once it has exited and a
+    /// sibling still runs.
+    pub(crate) fn leader_capabilities(
+        &self,
+        pid: i32,
+    ) -> Option<crate::credentials::CapabilitySets> {
+        if let Some(task) = self.tasks.get(&pid) {
+            return Some(crate::credentials::CapabilitySets {
+                effective: task.capability_effective,
+                permitted: task.capability_permitted,
+                inheritable: task.capability_inheritable,
+                bounding: task.capability_bounding,
+                ambient: task.capability_ambient,
+            });
+        }
+        self.zombie_capabilities
+            .iter()
+            .rev()
+            .find_map(|((tgid, _), sets)| (*tgid == pid).then_some(*sets))
     }
 }
 
@@ -1387,6 +1436,19 @@ pub struct Credentials {
     pub credential_root: crate::credentials::RootIds,
 }
 
+impl Credentials {
+    /// This task's five capability sets.
+    pub(crate) fn capability_sets(&self) -> crate::credentials::CapabilitySets {
+        crate::credentials::CapabilitySets {
+            effective: self.capability_effective,
+            permitted: self.capability_permitted,
+            inheritable: self.capability_inheritable,
+            bounding: self.capability_bounding,
+            ambient: self.capability_ambient,
+        }
+    }
+}
+
 /// The system a run's guests are told they run on: the six `uname(2)`
 /// fields, fixed for the run and kept by its forks, clones and execs.
 ///
@@ -1777,6 +1839,15 @@ impl LoadedStaticElf {
         self.slot(fd).is_some_and(|s| {
             s.carrier == crate::executor::Carrier::Output(crate::executor::OutputAlias::Stderr)
         })
+    }
+
+    /// Who this guest is, and root where a tool hosts the run. Every
+    /// place a guest can read an ID comes through here or the table
+    /// itself, so the answers can't drift apart.
+    pub(crate) fn identity_ids(&self) -> (u32, u32) {
+        self.extension_table
+            .identity()
+            .map_or((0, 0), |i| (i.uid(), i.gid()))
     }
 
     /// The value reported by `getppid(2)` and procfs for this process.
@@ -2554,6 +2625,7 @@ pub fn load_static_elf_with_execfn(
         argv,
         envp,
         CwdSource::HostPath(cwd),
+        std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
     )
 }
 
@@ -2644,6 +2716,7 @@ pub fn load_static_elf_image_of(
     argv: &[&str],
     envp: &[&str],
     fs_context: &FsContext,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
 ) -> Result<LoadedStaticElf> {
     load_image_of(
         memory,
@@ -2654,6 +2727,7 @@ pub fn load_static_elf_image_of(
         argv,
         envp,
         CwdSource::Task(fs_context),
+        table,
     )
 }
 
@@ -2667,6 +2741,7 @@ fn load_image_of(
     argv: &[&str],
     envp: &[&str],
     cwd: CwdSource<'_>,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
 ) -> Result<LoadedStaticElf> {
     initialize_regular_create_directory_policy()?;
     // Fix the host core_pattern before the first image runs (`core_dump`).
@@ -2686,6 +2761,7 @@ fn load_image_of(
         0,
         executable_file,
         interpreter_source,
+        table,
     );
     if result.is_err() {
         memory.clear_user_access();
@@ -2725,6 +2801,30 @@ pub fn load_static_elf_file_with_execfn(
     envp: &[&str],
     cwd: &Path,
 ) -> Result<LoadedStaticElf> {
+    load_static_elf_file_composed(
+        memory,
+        file,
+        execfn,
+        argv,
+        envp,
+        cwd,
+        std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+    )
+}
+
+/// Loads an open file under `table`, which is how a standalone run gets
+/// its identity into the stack before that stack exists. There's no
+/// version taking bytes, because a standalone run always has an open
+/// file and later checks need one.
+pub fn load_static_elf_file_composed(
+    memory: &mut GuestMemory,
+    file: File,
+    execfn: Option<&[u8]>,
+    argv: &[&str],
+    envp: &[&str],
+    cwd: &Path,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
+) -> Result<LoadedStaticElf> {
     initialize_regular_create_directory_policy()?;
     // Fix the host core_pattern before the first image runs (`core_dump`).
     crate::core_dump::host_core_pattern();
@@ -2752,6 +2852,7 @@ pub fn load_static_elf_file_with_execfn(
         0,
         Some(Arc::new(file)),
         InterpreterSource::HostPath,
+        table,
     );
     let mut loaded = match result {
         Ok(loaded) => loaded,
@@ -2904,6 +3005,7 @@ fn load_executable(
     script_depth: usize,
     executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
 ) -> Result<LoadedStaticElf> {
     // A vfork child that shares its parent's stack-window record
     // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
@@ -2980,6 +3082,7 @@ fn load_executable(
             script_depth + 1,
             interpreter_file,
             interpreter_source,
+            table,
         );
     }
 
@@ -3178,11 +3281,16 @@ fn load_executable(
     let random = host_random_bytes::<16>()?;
     reverie::check_host_minsigstksz(unsafe { libc::getauxval(reverie::AT_MINSIGSTKSZ) })
         .map_err(Error::UnsupportedHost)?;
-    // A2's extension table isn't ready, so there's no identity to copy out
-    // yet and the stack keeps today's root entries. When the table arrives,
-    // this is the seam: copy its plain IDs here, never invent a constructor
-    // or snapshot them anywhere the load keeps.
-    let identity = None;
+    // The table's identity, copied out as plain IDs. None means a tool
+    // hosts the run, which keeps root's entries; it never licenses an
+    // invented identity for a standalone guest.
+    let identity = table
+        .identity()
+        .map(|id| reverie::provider::exec::ExecIdentity {
+            user: id.uid(),
+            group: id.gid(),
+            supplementary: id.groups().to_vec(),
+        });
     let stack = plan_initial_stack(
         &elf,
         &layout,
@@ -3191,7 +3299,7 @@ fn load_executable(
             argv,
             envp,
             random,
-            identity,
+            identity: identity.as_ref(),
             program_headers: program_headers_address,
             vdso: Some(reverie::vdso::CANONICAL_VDSO_ADDRESS),
         },
@@ -3363,8 +3471,8 @@ fn load_executable(
         ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
         host_metadata_timestamps: false,
         tool_directory: None,
-        extension_table: std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
-        extensions: Box::default(),
+        extensions: table.new_slots(),
+        extension_table: table,
         thread_name,
         thread_group_leader_name: std::sync::Arc::new(std::sync::Mutex::new(thread_name)),
         thp_disabled: std::sync::Arc::new(AtomicU8::new(0)),
@@ -4463,12 +4571,22 @@ mod tests {
     #[test]
     fn auxiliary_vector_has_linuxs_entries_in_linuxs_order() {
         let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
-        let loaded = load_static_elf(
+        let table = std::sync::Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let loaded = load_image_of(
             &mut memory,
             &test_static_elf(&[0x0f, 0x0b]),
+            None,
+            InterpreterSource::Resolved(None),
+            None,
             &["/prog"],
             &[],
-            &std::env::current_dir().unwrap(),
+            CwdSource::HostPath(&std::env::current_dir().unwrap()),
+            table,
         )
         .unwrap();
         let auxv = loaded.auxv;
@@ -4488,7 +4606,28 @@ mod tests {
         assert_eq!(value(28), 32);
         assert_eq!(value(8), 0);
         assert_ne!(value(15), 0);
-        assert_eq!(value(11), 0);
+        // The four ID entries are the table's, twice each, because a
+        // standalone guest has one user ID and one group ID. AT_SECURE
+        // stays 0, since the programs that would set it are refused.
+        assert_eq!(
+            [value(11), value(12), value(13), value(14)],
+            [4321, 4321, 8765, 8765]
+        );
+        assert_eq!(value(23), 0);
+        // Without an identity the guest is root, as under a tool.
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let hosted = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x0f, 0x0b]),
+            &["/prog"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        for key in [11, 12, 13, 14] {
+            let entry = hosted.auxv.iter().find(|(k, _)| *k == key).unwrap();
+            assert_eq!(entry.1, 0, "auxv entry {key}");
+        }
     }
 
     /// A loaded image starts with what a child of this process has after exec:

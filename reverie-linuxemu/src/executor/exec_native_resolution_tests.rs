@@ -549,6 +549,7 @@ fn an_exec_never_follows_a_link_planted_over_the_stale_cwd_name() {
         &["prog"],
         &[],
         &state.fs_context,
+        state.extension_table().clone(),
     )
     .expect("the load takes the task's working-directory handle");
     let loaded_cwd = exec_interpreter_identity(loaded.fs_context.cwd_fd.metadata().unwrap());

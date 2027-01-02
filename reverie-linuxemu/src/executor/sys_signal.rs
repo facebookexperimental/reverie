@@ -3659,8 +3659,12 @@ fn send_signal(
                 pid: reverie::Pid::from_raw(state.pid),
             },
         ),
-        (None, true) => event_for_process(signal, state.pid),
-        (_, false) => event_for_thread(signal, state.pid, state.tid),
+        (None, true) => {
+            crate::signal::event_for_process_as(signal, state.pid, state.identity_ids().0)
+        }
+        (_, false) => {
+            crate::signal::event_for_thread_as(signal, state.pid, state.tid, state.identity_ids().0)
+        }
     };
     let event = match event {
         Ok(event) => event,
@@ -3722,8 +3726,7 @@ fn finish_send(decided: DecidedSend, refusal: &mut Option<&'static str>) -> Sysc
 /// need none of the target's locks, then the event to queue at
 /// `destination`. Its siginfo is the caller's (`info`), or the one Linux's
 /// `prepare_kill_siginfo` builds: `SI_USER` for the process, `SI_TKILL` for
-/// one of its threads, with the sender's thread group id and real uid 0, the
-/// guest credential model's fixed uid.
+/// one of its threads, with the sender's thread group id and the run's fixed uid.
 fn decide_other_process_signal(
     state: &LoadedStaticElf,
     destination: SignalDestination,
@@ -3750,7 +3753,9 @@ fn decide_other_process_signal(
             libc::SI_TKILL,
         ),
     };
-    let info = info.unwrap_or_else(|| crate::signal::signal_info_user(signal, state.pid, 0, code));
+    let info = info.unwrap_or_else(|| {
+        crate::signal::signal_info_user(signal, state.pid, state.identity_ids().0, code)
+    });
     let event = match reverie::SignalEvent::new(signal, info, target) {
         Ok(event) => event,
         Err(errno) => return continue_with(negative_errno(errno.into_raw())).into(),
@@ -3877,7 +3882,12 @@ fn decide_thread_signal(
                     tid: reverie::Pid::from_raw(target),
                 },
             ),
-            None => event_for_thread(signal, state.pid, target),
+            None => crate::signal::event_for_thread_as(
+                signal,
+                state.pid,
+                target,
+                state.identity_ids().0,
+            ),
         };
         let event = match event {
             Ok(event) => event,

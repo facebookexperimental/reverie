@@ -990,7 +990,7 @@ fn with_guest_sigpipe(state: &LoadedStaticElf, result: i64, sigpipe: bool) -> i6
     result
 }
 
-fn raise_guest_sigpipe(state: &LoadedStaticElf) -> Result<(), i64> {
+pub(super) fn raise_guest_sigpipe(state: &LoadedStaticElf) -> Result<(), i64> {
     let signal = libc::SIGPIPE;
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -1014,7 +1014,12 @@ fn raise_guest_sigpipe(state: &LoadedStaticElf) -> Result<(), i64> {
         }
         let event = reverie::SignalEvent::new(
             signal,
-            crate::signal::signal_info_user(signal, state.pid, 0, libc::SI_USER),
+            crate::signal::signal_info_user(
+                signal,
+                state.pid,
+                state.identity_ids().0,
+                libc::SI_USER,
+            ),
             reverie::SignalTarget::Thread {
                 pid: reverie::Pid::from_raw(state.pid),
                 tid: reverie::Pid::from_raw(state.tid),

@@ -528,7 +528,9 @@ mod procfs_extension_tests {
         let mut state = test_state(&root.0);
         state.host_metadata_timestamps = host_timestamps;
         if extension {
-            state.install_extension_table(reverie_linuxemu_ext_procfs::extension_table());
+            state
+                .install_extension_table(reverie_linuxemu_ext_procfs::extension_table())
+                .expect("procfs table installs");
         }
         ElfExecutor::new(state, false)
     }

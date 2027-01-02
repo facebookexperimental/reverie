@@ -16,6 +16,7 @@
 //! changes no uid or gid (the Tool decides those calls), so whether the guest
 //! counts as root at a later exec is fixed by the launcher's ids.
 
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// A process's capability sets, one bit per capability number.
@@ -583,5 +584,53 @@ mod tests {
             0,
             "no bounding bit above the host's last capability"
         );
+    }
+}
+
+/// The user who launched a standalone run, fixed for the whole run.
+///
+/// A guest is a process its launcher spawns, so it gets that launcher's one
+/// user ID, one group ID and one group list. They're settled before the
+/// stack is built and they never change, which is what lets every place a
+/// guest can read an ID answer from the same object. Capabilities aren't
+/// here, because those stay per task.
+///
+/// Nobody can make one up. The fields are private, and the only public way
+/// in will be reading the calling thread once admission lands, since an
+/// identity anyone can fabricate is one that can claim to be root. Tests
+/// have their own constructor.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LauncherIdentity {
+    uid: u32,
+    gid: u32,
+    groups: Arc<[u32]>,
+}
+
+impl LauncherIdentity {
+    /// The launcher's user ID.
+    pub const fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// The launcher's group ID.
+    pub const fn gid(&self) -> u32 {
+        self.gid
+    }
+
+    /// The launcher's supplementary groups, in the host's order.
+    pub fn groups(&self) -> &[u32] {
+        &self.groups
+    }
+
+    /// An identity a test chose, so a case can ask for IDs the host can't
+    /// have by accident. Production code has no equivalent.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_test(uid: u32, gid: u32, groups: &[u32]) -> Arc<Self> {
+        Arc::new(Self {
+            uid,
+            gid,
+            groups: Arc::from(groups),
+        })
     }
 }

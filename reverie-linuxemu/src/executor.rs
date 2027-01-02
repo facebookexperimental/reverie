@@ -84,7 +84,9 @@ use crate::signal::SharedSignalFdMask;
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
 use crate::signal::SharedThreadSignalState;
 use crate::signal::SignalTrapFields;
+#[cfg(test)]
 use crate::signal::event_for_process;
+#[cfg(test)]
 use crate::signal::event_for_thread;
 #[cfg(test)]
 use crate::signal::signal_info_user;
@@ -885,6 +887,18 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
 pub fn test_state(cwd: &std::path::Path) -> LoadedStaticElf {
     let mut state = native_loaded_state(cwd);
     state.children = ChildWaitContext::test_root();
+    state
+}
+
+/// The test state under `table`, with its slots and no stack. A real
+/// standalone load can't give a test chosen process IDs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_state_with_table(
+    cwd: &std::path::Path,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
+) -> LoadedStaticElf {
+    let mut state = test_state(cwd);
+    state.set_table_for_test(table);
     state
 }
 
@@ -3091,7 +3105,9 @@ mod tests {
         // (S2-R4 hoist) and still serves.
         let root = TestDir::new();
         let mut state = test_state(&root.0);
-        state.install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()));
+        state
+            .install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()))
+            .expect("empty table installs");
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
         for path in ["/proc/self/status", "/proc/self/maps"] {
             assert!(
@@ -26674,6 +26690,437 @@ mod tests {
                 negative_errno(libc::EFAULT)
             );
         }
+    }
+
+    /// A standalone table's groups are the ones fixed at load, not
+    /// whatever the host would say now, and its installers won't take
+    /// that table late.
+    #[test]
+    fn a_standalone_run_answers_its_stored_groups_and_refuses_a_late_table() {
+        let root = TestDir::new();
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111, 2222]),
+            )
+            .build(),
+        );
+        let mut late = test_state(&root.0);
+        assert!(matches!(
+            late.install_extension_table(table.clone()),
+            Err(crate::Error::StandaloneTableAfterLoad)
+        ));
+        assert!(
+            late.extension_table.identity().is_none(),
+            "the old table stays"
+        );
+
+        let mut state = test_state_with_table(&root.0, table);
+        assert_eq!(state.identity_ids(), (4321, 8765));
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_getgroups,
+                [0, u64::MAX, 0, 0, 0, 0]
+            ),
+            2
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_getgroups,
+                [1, 0x100, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_getgroups,
+                [2, 0x100, 0, 0, 0, 0]
+            ),
+            2
+        );
+        let mut bytes = [0; 8];
+        memory.read(0x100, &mut bytes).unwrap();
+        assert_eq!(
+            [
+                u32::from_ne_bytes(bytes[..4].try_into().unwrap()),
+                u32::from_ne_bytes(bytes[4..].try_into().unwrap())
+            ],
+            [1111, 2222]
+        );
+        // Status carries the same numbers, with the leader's sets.
+        let status =
+            String::from_utf8(ProcessProcView::of(&state).render(ProcessProcFile::Status)).unwrap();
+        assert!(
+            status.contains("Uid:\t4321\t4321\t4321\t4321\n"),
+            "{status}"
+        );
+        assert!(
+            status.contains("Gid:\t8765\t8765\t8765\t8765\n"),
+            "{status}"
+        );
+        assert!(status.contains("Groups:\t1111 2222 \n"), "{status}");
+        assert!(status.contains("CapInh:\t"), "{status}");
+        assert!(status.contains("CapAmb:\t"), "{status}");
+        // With no identity, status is what it always was.
+        let plain = String::from_utf8(
+            ProcessProcView::of(&test_state(&root.0)).render(ProcessProcFile::Status),
+        )
+        .unwrap();
+        assert!(plain.contains("Uid:\t0\t0\t0\t0\n"), "{plain}");
+        assert!(
+            !plain.contains("Groups:") && !plain.contains("CapInh:"),
+            "{plain}"
+        );
+    }
+
+    /// The identity readers a status test can't reach: SIGPIPE's
+    /// sender, prctl publishing, captured statx, and exec keeping
+    /// the very same table.
+    #[test]
+    fn a_standalone_identity_reaches_signals_prctl_statx_and_exec() {
+        let root = TestDir::new();
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let state = test_state_with_table(&root.0, table.clone());
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        // SIGPIPE names the writer.
+        raise_guest_sigpipe(&state).unwrap();
+        assert!(state.thread_signals.lock().pending.contains(libc::SIGPIPE));
+        let mut executor = ElfExecutor::new(state, false);
+        let pending = executor
+            .take_pending_signal_for_delivery()
+            .unwrap()
+            .expect("SIGPIPE");
+        assert_eq!(
+            u32::from_ne_bytes(pending.event.siginfo()[20..24].try_into().unwrap()),
+            4321
+        );
+        let state = &mut executor.state;
+        // prctl publishes: drop a bounding capability and status moves.
+        state.credentials.capability_bounding = u64::MAX >> 24;
+        publish_capabilities(state);
+        let before =
+            String::from_utf8(ProcessProcView::of(state).render(ProcessProcFile::Status)).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                state,
+                libc::SYS_prctl,
+                [PR_CAPBSET_DROP, 0, 0, 0, 0, 0]
+            ),
+            0,
+            "PR_CAPBSET_DROP"
+        );
+        let after =
+            String::from_utf8(ProcessProcView::of(state).render(ProcessProcFile::Status)).unwrap();
+        assert_ne!(before, after, "status must show the dropped capability");
+        // Captured output by statx carries the guest's IDs.
+        let mut output = CapturedOutput::default();
+        write_c_string(&mut memory, 0x1800, "");
+        let action = execute_basic_syscall_with_output(
+            &mut memory,
+            state,
+            &SyscallRequest::new(
+                libc::SYS_statx as u64,
+                [
+                    1,
+                    0x1800,
+                    libc::AT_EMPTY_PATH as u64,
+                    libc::STATX_BASIC_STATS as u64,
+                    0x1000,
+                    0,
+                ],
+            ),
+            None,
+            Some(&mut output),
+        );
+        assert!(
+            matches!(action, SyscallAction::Continue { result: 0, .. }),
+            "statx action"
+        );
+        let extended: libc::statx = read_struct(&memory, 0x1000);
+        assert_eq!((extended.stx_uid, extended.stx_gid), (4321, 8765));
+        let image = native_resolution_write_program(&root.0.join("prog"));
+        let loaded = crate::elf::load_static_elf_image_of(
+            &mut GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap(),
+            &image,
+            Some(Arc::new(std::fs::File::open(root.0.join("prog")).unwrap())),
+            None,
+            None,
+            &["prog"],
+            &[],
+            &state.fs_context,
+            table.clone(),
+        )
+        .expect("standalone exec load");
+        assert!(Arc::ptr_eq(&loaded.extension_table, &table));
+        assert_eq!(loaded.identity_ids(), (4321, 8765));
+        let auxv = |key: u64| loaded.auxv.iter().find(|(k, _)| *k == key).unwrap().1;
+        assert_eq!(
+            [auxv(11), auxv(12), auxv(13), auxv(14)],
+            [4321, 4321, 8765, 8765],
+            "the loaded stack"
+        );
+        // Every installer refuses a late standalone table.
+        let mut plain = test_state(&root.0);
+        assert!(plain.install_extension_table(table.clone()).is_err());
+        let mut executor_plain = ElfExecutor::new(test_state(&root.0), false);
+        assert!(
+            executor_plain
+                .state
+                .install_extension_table(table.clone())
+                .is_err()
+        );
+        drop(executor);
+    }
+
+    fn standalone_status(root: &TestDir) -> (LoadedStaticElf, String) {
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111, 2222]),
+            )
+            .build(),
+        );
+        let state = test_state_with_table(&root.0, table);
+        let status =
+            String::from_utf8(ProcessProcView::of(&state).render(ProcessProcFile::Status)).unwrap();
+        (state, status)
+    }
+
+    #[test]
+    fn status_shows_the_stored_ids() {
+        let root = TestDir::new();
+        let (_, status) = standalone_status(&root);
+        assert!(
+            status.contains("Uid:\t4321\t4321\t4321\t4321\n"),
+            "{status}"
+        );
+        assert!(
+            status.contains("Gid:\t8765\t8765\t8765\t8765\n"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn status_shows_the_stored_groups() {
+        let root = TestDir::new();
+        let (_, status) = standalone_status(&root);
+        assert!(status.contains("Groups:\t1111 2222 \n"), "{status}");
+    }
+
+    /// Status reads the leader's sets when the file is rendered. A
+    /// worker that dropped a capability still sees the leader's.
+    #[test]
+    fn status_shows_the_leaders_capabilities_not_the_openers() {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        state.tid = state.pid + 1;
+        state.credentials.capability_effective = 0;
+        state.credentials.capability_bounding = 0;
+        state.task_lifecycle.lock().unwrap().set_all_capabilities(
+            state.pid,
+            crate::credentials::CapabilitySets {
+                effective: 0x11,
+                permitted: 0x22,
+                inheritable: 0x33,
+                bounding: 0x44,
+                ambient: 0x55,
+            },
+        );
+        let status =
+            String::from_utf8(ProcessProcView::of(&state).render(ProcessProcFile::Status)).unwrap();
+        for line in [
+            "CapInh:\t0000000000000033",
+            "CapPrm:\t0000000000000022",
+            "CapEff:\t0000000000000011",
+            "CapBnd:\t0000000000000044",
+            "CapAmb:\t0000000000000055",
+        ] {
+            assert!(status.contains(line), "{line} in {status}");
+        }
+    }
+
+    fn standalone_siginfo(number: libc::c_long, args: impl FnOnce(i32, i32) -> [u64; 6]) -> u32 {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut set = [0u8; KERNEL_SIGSET_SIZE];
+        let bit = (libc::SIGUSR1 - 1) as usize;
+        set[bit / 8] |= 1 << (bit % 8);
+        memory.write(0x100, &set).unwrap();
+        test_block_signal(&mut state, libc::SIGUSR1);
+        let args = args(state.pid, state.tid);
+        assert_eq!(syscall_result(&mut memory, &mut state, number, args), 0);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_rt_sigtimedwait,
+                [0x100, 0x180, 0, KERNEL_SIGSET_SIZE as u64, 0, 0]
+            ),
+            i64::from(libc::SIGUSR1)
+        );
+        u32::from_ne_bytes(read_struct::<[u8; 4]>(&memory, 0x180 + 20))
+    }
+
+    #[test]
+    fn a_signal_to_oneself_names_the_stored_uid() {
+        assert_eq!(
+            standalone_siginfo(libc::SYS_kill, |pid, _| [
+                pid as u64,
+                libc::SIGUSR1 as u64,
+                0,
+                0,
+                0,
+                0
+            ]),
+            4321
+        );
+    }
+
+    #[test]
+    fn a_signal_to_a_thread_names_the_stored_uid() {
+        assert_eq!(
+            standalone_siginfo(libc::SYS_tkill, |_, tid| [
+                tid as u64,
+                libc::SIGUSR1 as u64,
+                0,
+                0,
+                0,
+                0
+            ]),
+            4321
+        );
+    }
+
+    /// Owners by stat and statx, each object its own case so a plant
+    /// in one helper can't hide behind another.
+    fn standalone_owner(path: &[u8], statx: bool, nofollow: bool) -> (u32, u32) {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.write(0x100, path).unwrap();
+        let flags = if nofollow {
+            libc::AT_SYMLINK_NOFOLLOW as u64
+        } else {
+            0
+        };
+        if statx {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_statx,
+                    [
+                        libc::AT_FDCWD as u64,
+                        0x100,
+                        flags,
+                        libc::STATX_BASIC_STATS as u64,
+                        0x400,
+                        0
+                    ]
+                ),
+                0
+            );
+            let stx: libc::statx = read_struct(&memory, 0x400);
+            (stx.stx_uid, stx.stx_gid)
+        } else {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_newfstatat,
+                    [libc::AT_FDCWD as u64, 0x100, 0x400, flags, 0, 0]
+                ),
+                0
+            );
+            let stat: libc::stat = read_struct(&memory, 0x400);
+            (stat.st_uid, stat.st_gid)
+        }
+    }
+
+    #[test]
+    fn a_proc_file_is_owned_by_the_stored_ids() {
+        assert_eq!(
+            standalone_owner(b"/proc/self/status\0", false, false),
+            (4321, 8765)
+        );
+    }
+
+    #[test]
+    fn a_proc_file_is_owned_by_the_stored_ids_by_statx() {
+        assert_eq!(
+            standalone_owner(b"/proc/self/status\0", true, false),
+            (4321, 8765)
+        );
+    }
+
+    #[test]
+    fn a_descriptor_link_is_owned_by_the_stored_ids() {
+        assert_eq!(
+            standalone_owner(b"/proc/self/fd/0\0", false, true),
+            (4321, 8765)
+        );
+    }
+
+    #[test]
+    fn a_descriptor_link_is_owned_by_the_stored_ids_by_statx() {
+        assert_eq!(
+            standalone_owner(b"/proc/self/fd/0\0", true, true),
+            (4321, 8765)
+        );
+    }
+
+    /// Linux drops a process that isn't dumpable back to root in
+    /// `/proc`, which is a rule about `/proc` rather than about the
+    /// process. Captured output keeps its owner, and only the pair
+    /// shows that.
+    #[test]
+    fn captured_output_keeps_its_owner_when_the_process_is_not_dumpable() {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        state.dumpable = false;
+        state
+            .task_lifecycle
+            .lock()
+            .unwrap()
+            .set_dumpable(state.pid, false);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut output = CapturedOutput::default();
+        assert_eq!(
+            syscall_result_with_output(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::SYS_fstat,
+                [1, 0x400, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let captured: libc::stat = read_struct(&memory, 0x400);
+        assert_eq!((captured.st_uid, captured.st_gid), (4321, 8765));
+        memory.write(0x100, b"/proc/self/status\0").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_newfstatat,
+                [libc::AT_FDCWD as u64, 0x100, 0x400, 0, 0, 0]
+            ),
+            0
+        );
+        let proc: libc::stat = read_struct(&memory, 0x400);
+        assert_eq!((proc.st_uid, proc.st_gid), (0, 0), "proc drops to root");
     }
 
     #[test]

@@ -374,7 +374,7 @@ pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
         si_code,
         _union_alignment: 0,
         si_pid: child_pid,
-        si_uid: 0,
+        si_uid: state.identity_ids().0,
         si_status,
         _clock_alignment: 0,
         _si_utime: 0,

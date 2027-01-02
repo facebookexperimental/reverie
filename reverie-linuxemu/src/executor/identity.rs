@@ -11,9 +11,13 @@
 use super::*;
 
 /// The guest has its launcher's supplementary groups, as a process the
-/// launcher spawned would, so the host kernel answers: EINVAL for a negative
-/// size or one smaller than the group count, the count for size 0.
+/// launcher spawned would. A standalone run answers from the list its
+/// table fixed at load, in the host's order; with no identity the host
+/// kernel still answers each time, as it always has. Either way EINVAL
+/// covers a negative size or one smaller than the group count, and size
+/// 0 asks for the count.
 pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>>(
+    state: &LoadedStaticElf,
     memory: &mut M,
     args: &[u64; 6],
 ) -> i64 {
@@ -22,21 +26,37 @@ pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>>(
     if size < 0 {
         return negative_errno(libc::EINVAL);
     }
-    let mut groups: Vec<libc::gid_t> = vec![0; (size as usize).min(NGROUPS_MAX)];
-    // SAFETY: groups is writable for its length, which bounds the count.
-    let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
-    if count < 0 {
-        return io_error(std::io::Error::last_os_error());
-    }
+    let groups: Vec<libc::gid_t> = match state.extension_table.identity() {
+        Some(identity) => {
+            if size != 0 && (size as usize) < identity.groups().len() {
+                return negative_errno(libc::EINVAL);
+            }
+            identity.groups().to_vec()
+        }
+        None => {
+            let mut groups: Vec<libc::gid_t> = vec![0; (size as usize).min(NGROUPS_MAX)];
+            // SAFETY: groups is writable for its length, which bounds the count.
+            let count =
+                unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+            if count < 0 {
+                return io_error(std::io::Error::last_os_error());
+            }
+            if size == 0 {
+                return i64::from(count);
+            }
+            groups.truncate(count as usize);
+            groups
+        }
+    };
     if size == 0 {
-        return i64::from(count);
+        return groups.len() as i64;
     }
-    let bytes: Vec<u8> = groups[..count as usize]
+    let bytes: Vec<u8> = groups
         .iter()
         .flat_map(|group| group.to_ne_bytes())
         .collect();
     match memory.write_exact(args[1], &bytes) {
-        Ok(()) => i64::from(count),
+        Ok(()) => groups.len() as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }
 }
@@ -240,6 +260,7 @@ pub(super) fn prctl<M: GuestMemoryAccess<Error = crate::Error>>(
         PR_CAPBSET_DROP => {
             if args[1] <= crate::credentials::last_capability() {
                 state.credentials.capability_bounding &= !(1_u64 << args[1]);
+                publish_capabilities(state);
                 0
             } else {
                 negative_errno(libc::EINVAL)
@@ -294,6 +315,16 @@ pub(super) fn prctl<M: GuestMemoryAccess<Error = crate::Error>>(
     }
 }
 
+/// Publishes this task's five sets after a `prctl` moved the bounding
+/// or ambient one, so status doesn't keep showing the old value.
+pub(super) fn publish_capabilities(state: &LoadedStaticElf) {
+    state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .set_all_capabilities(state.tid, state.credentials.capability_sets());
+}
+
 fn set_prctl_name<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &M,
     state: &mut LoadedStaticElf,
@@ -330,6 +361,7 @@ pub(super) fn prctl_cap_ambient(
 ) -> i64 {
     if operation == libc::PR_CAP_AMBIENT_CLEAR_ALL as u64 {
         state.credentials.capability_ambient = 0;
+        publish_capabilities(state);
         return 0;
     }
     if capability > crate::credentials::last_capability() {
@@ -347,11 +379,13 @@ pub(super) fn prctl_cap_ambient(
                 negative_errno(libc::EPERM)
             } else {
                 state.credentials.capability_ambient |= bit;
+                publish_capabilities(state);
                 0
             }
         }
         option if option == libc::PR_CAP_AMBIENT_LOWER as u64 => {
             state.credentials.capability_ambient &= !bit;
+            publish_capabilities(state);
             0
         }
         _ => negative_errno(libc::EINVAL),
@@ -490,12 +524,7 @@ pub(super) fn capset<M: GuestMemoryAccess<Error = crate::Error>>(
         .task_lifecycle
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .set_capabilities(
-            state.tid,
-            state.credentials.capability_effective,
-            state.credentials.capability_permitted,
-            state.credentials.capability_inheritable,
-        );
+        .set_all_capabilities(state.tid, state.credentials.capability_sets());
     0
 }
 

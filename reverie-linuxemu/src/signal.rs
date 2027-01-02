@@ -730,20 +730,36 @@ fn signal_set_bits(set: KernelSigset) -> u64 {
     u64::from_le_bytes(set.to_bytes())
 }
 
+/// The root-sender forms tests and synthetic events use.
+#[cfg(test)]
 pub(crate) fn event_for_process(signal: i32, pid: i32) -> Result<SignalEvent, Errno> {
+    event_for_process_as(signal, pid, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn event_for_thread(signal: i32, pid: i32, tid: i32) -> Result<SignalEvent, Errno> {
+    event_for_thread_as(signal, pid, tid, 0)
+}
+
+pub(crate) fn event_for_process_as(signal: i32, pid: i32, uid: u32) -> Result<SignalEvent, Errno> {
     SignalEvent::new(
         signal,
-        signal_info_user(signal, pid, 0, libc::SI_USER),
+        signal_info_user(signal, pid, uid, libc::SI_USER),
         SignalTarget::Process {
             pid: reverie::Pid::from_raw(pid),
         },
     )
 }
 
-pub(crate) fn event_for_thread(signal: i32, pid: i32, tid: i32) -> Result<SignalEvent, Errno> {
+pub(crate) fn event_for_thread_as(
+    signal: i32,
+    pid: i32,
+    tid: i32,
+    uid: u32,
+) -> Result<SignalEvent, Errno> {
     SignalEvent::new(
         signal,
-        signal_info_user(signal, pid, 0, libc::SI_TKILL),
+        signal_info_user(signal, pid, uid, libc::SI_TKILL),
         SignalTarget::Thread {
             pid: reverie::Pid::from_raw(pid),
             tid: reverie::Pid::from_raw(tid),

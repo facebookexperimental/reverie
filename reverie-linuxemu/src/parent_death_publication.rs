@@ -42,15 +42,15 @@ fn complete_parent_death_publication(
     ParentDeathPublicationResult::Committed(receipt)
 }
 
-fn event(snapshot: ParentDeathEvent) -> Result<SignalEvent, Errno> {
+fn event(snapshot: ParentDeathEvent, uid: u32) -> Result<SignalEvent, Errno> {
     let mut info = [0; reverie::SIGNAL_INFO_SIZE];
     info[..4].copy_from_slice(&snapshot.signal.to_ne_bytes());
     info[8..12].copy_from_slice(&libc::SI_USER.to_ne_bytes());
     info[16..20].copy_from_slice(&snapshot.sender.process.tgid.as_raw().to_ne_bytes());
-    // The admitted guest credential/user-namespace model is fixed real UID 0.
-    // This is never the supervisor's uid; future credential support must supply
-    // the sender's real uid as part of the frozen death snapshot.
-    info[20..24].copy_from_slice(&0_u32.to_ne_bytes());
+    // The run's one user ID needs no freezing with the event, because
+    // every task has it for the whole run. That stops being true if IDs
+    // can ever change, and then the snapshot has to carry it.
+    info[20..24].copy_from_slice(&uid.to_ne_bytes());
     SignalEvent::new(
         snapshot.signal,
         info,
@@ -265,7 +265,7 @@ impl ProcessSignalControl {
                     unpublished: batch.unpublished.clone(),
                 };
                 for snapshot in batch.events {
-                    let event = match event(snapshot) {
+                    let event = match event(snapshot, registry.identity_uid()) {
                         Ok(event) => event,
                         Err(errno) => {
                             result.error = Some(errno);

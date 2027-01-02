@@ -86,6 +86,7 @@ use crate::elf::SystemIdentity;
 use crate::elf::TaskLifecycleTable;
 use crate::elf::load_static_elf;
 use crate::elf::load_static_elf_file;
+use crate::elf::load_static_elf_file_composed;
 use crate::elf::load_static_elf_file_with_execfn;
 use crate::elf::load_static_elf_image_of;
 use crate::elf::load_static_elf_with_execfn;
@@ -3091,6 +3092,33 @@ impl KvmBackend {
         self.install_loaded_static_elf(loaded)
     }
 
+    /// Loads an open file under `table` and installs it, which is the
+    /// only way a standalone run starts: its identity has to be in the
+    /// stack, so it can't arrive afterwards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_static_elf_file_composed(
+        &mut self,
+        file: File,
+        execfn: Option<&std::ffi::OsStr>,
+        argv: &[&str],
+        envp: &[&str],
+        cwd: &Path,
+        table: Arc<reverie_linuxemu::extension::ExtensionTable>,
+    ) -> Result<()> {
+        AbandonedRuns::admit(&self.abandoned_runs)?;
+        self.vcpu.check_initial_elf_install()?;
+        let loaded = load_static_elf_file_composed(
+            &mut self.memory,
+            file,
+            execfn.map(std::os::unix::ffi::OsStrExt::as_bytes),
+            argv,
+            envp,
+            cwd,
+            table,
+        )?;
+        self.install_loaded_static_elf(loaded)
+    }
+
     /// Installs an extension composition on the already-loaded initial
     /// image, for compositions that load through this backend and so
     /// never hold the loaded state themselves
@@ -3106,8 +3134,7 @@ impl KvmBackend {
             .static_elf
             .as_mut()
             .ok_or(Error::StaticElfNotInstalled)?;
-        loaded.install_extension_table(table);
-        Ok(())
+        loaded.install_extension_table(table)
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -3486,7 +3513,12 @@ impl KvmBackend {
             &argv,
             &envp,
             executor.fs_context(),
+            executor.extension_table().clone(),
         )?;
+        debug_assert!(
+            Arc::ptr_eq(loaded.extension_table(), executor.extension_table()),
+            "exec must pass the caller's table"
+        );
         loaded.executable_path = executable_file
             .as_ref()
             .and_then(|file| std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok())

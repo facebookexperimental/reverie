@@ -709,12 +709,7 @@ impl ElfExecutor {
             .task_lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_capabilities(
-                state.tid,
-                state.credentials.capability_effective,
-                state.credentials.capability_permitted,
-                state.credentials.capability_inheritable,
-            );
+            .set_all_capabilities(state.tid, state.credentials.capability_sets());
         let next_pid =
             reverie::task_ids::next_task_id(state.pid, state.ids_per_task).unwrap_or(i32::MAX);
         let sigchld_auto_reap = Arc::new(AtomicBool::new(sigchld_auto_reaps(&state)));
@@ -1259,6 +1254,7 @@ impl ElfExecutor {
             &argv_refs,
             &envp_refs,
             &self.state.fs_context,
+            self.state.extension_table().clone(),
         ) {
             return exec_image_load_error(
                 "loading the new image into the validation memory",
@@ -1377,12 +1373,7 @@ impl ElfExecutor {
             // The child is born with its creator's capability sets,
             // which its inherited credentials carry: publish those,
             // not the full ones a first task registers with.
-            lifecycle.set_capabilities(
-                state.tid,
-                state.credentials.capability_effective,
-                state.credentials.capability_permitted,
-                state.credentials.capability_inheritable,
-            );
+            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
             if let Err(errno) = lifecycle.inherit_real_parent(
                 state.tid,
                 generation,
@@ -1597,12 +1588,7 @@ impl ElfExecutor {
             let generation = lifecycle.register_child(&state);
             // The new thread is born with its creator's capability
             // sets, as a forked child is: publish its own sets.
-            lifecycle.set_capabilities(
-                state.tid,
-                state.credentials.capability_effective,
-                state.credentials.capability_permitted,
-                state.credentials.capability_inheritable,
-            );
+            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
             if let Err(errno) = lifecycle.inherit_real_parent(
                 state.tid,
                 generation,
@@ -2688,8 +2674,17 @@ impl ElfExecutor {
     /// ([`LoadedStaticElf::install_extension_table`]). Composition
     /// does this before the state is handed to a backend; the table
     /// is then reached only through LinuxEmu state.
-    pub fn install_extension_table(&mut self, table: Arc<crate::extension::ExtensionTable>) {
-        self.state.install_extension_table(table);
+    pub fn install_extension_table(
+        &mut self,
+        table: Arc<crate::extension::ExtensionTable>,
+    ) -> crate::Result<()> {
+        self.state.install_extension_table(table)
+    }
+
+    /// This task's extension composition, which an exec load passes to
+    /// the new image so the stack and the calls say the same thing.
+    pub fn extension_table(&self) -> &Arc<crate::extension::ExtensionTable> {
+        self.state.extension_table()
     }
 
     /// Opens this task's life record if it doesn't have one. The root's

@@ -6,10 +6,11 @@ It answers `getpgrp` from the core's process-group state today.
 Later handlers join it as the core state they read lands.
 
 A standalone composition registers it on a standalone extension
-table, usually beside the procfs claims:
+table, which takes the run's identity, usually beside the procfs
+claims:
 
 ```rust
-let mut builder = ExtensionTableBuilder::standalone();
+let mut builder = ExtensionTableBuilder::standalone(identity);
 reverie_linuxemu_ext_standalone::register(&mut builder)?;
 reverie_linuxemu_ext_procfs::register(&mut builder)?;
 let table = Arc::new(builder.build());

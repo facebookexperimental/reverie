@@ -187,16 +187,20 @@ pub(super) struct ProcessProcView {
     pub(super) orphan_reaper_pid: Arc<AtomicI32>,
     pub(super) leader_name: Arc<Mutex<[u8; TASK_COMM_LEN]>>,
     fs: Arc<crate::elf::SharedFsContext>,
+    pub(super) table: Arc<crate::extension::ExtensionTable>,
+    pub(super) lifecycle: Arc<Mutex<crate::elf::TaskLifecycleTable>>,
 }
 
 impl ProcessProcView {
-    fn of(state: &LoadedStaticElf) -> Self {
+    pub(super) fn of(state: &LoadedStaticElf) -> Self {
         Self {
             pid: state.pid,
             ppid: state.ppid,
             orphan_reaper_pid: state.orphan_reaper_pid.clone(),
             leader_name: state.thread_group_leader_name.clone(),
             fs: state.fs_context.shared(),
+            table: state.extension_table.clone(),
+            lifecycle: state.task_lifecycle.clone(),
         }
     }
 
@@ -221,10 +225,47 @@ impl ProcessProcView {
         name[..length].to_vec()
     }
 
-    fn render(&self, file: ProcessProcFile) -> Vec<u8> {
+    pub(super) fn render(&self, file: ProcessProcFile) -> Vec<u8> {
         match file {
             ProcessProcFile::Status => self.status(),
         }
+    }
+
+    /// `Groups:` where Linux puts it, and only for a standalone run.
+    /// With no identity status stays byte for byte what it was.
+    fn groups_line(&self) -> String {
+        match self.table.identity() {
+            None => String::new(),
+            Some(identity) => {
+                let groups: Vec<_> = identity.groups().iter().map(ToString::to_string).collect();
+                format!("Groups:\t{} \n", groups.join(" "))
+            }
+        }
+    }
+
+    /// The leader's five sets, read when the file is rendered rather
+    /// than when it was opened.
+    fn capability_lines(&self) -> String {
+        if self.table.identity().is_none() {
+            return String::new();
+        }
+        let sets = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .leader_capabilities(self.pid)
+            .unwrap_or(crate::credentials::CapabilitySets {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+                bounding: 0,
+                ambient: 0,
+            });
+        format!(
+            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\n\
+             CapBnd:\t{:016x}\nCapAmb:\t{:016x}\n",
+            sets.inheritable, sets.permitted, sets.effective, sets.bounding, sets.ambient
+        )
     }
 
     fn status(&self) -> Vec<u8> {
@@ -240,13 +281,17 @@ impl ProcessProcView {
          Pid:\t{pid}\n\
          PPid:\t{ppid}\n\
          TracerPid:\t0\n\
-         Uid:\t0\t0\t0\t0\n\
-         Gid:\t0\t0\t0\t0\n\
-         FDSize:\t64\n\
-         Threads:\t1\n",
+         Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+         Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n\
+         FDSize:\t64\n{groups}\
+         Threads:\t1\n{caps}",
                 umask = self.fs.umask(),
                 pid = self.pid,
                 ppid = self.parent_pid(),
+                uid = self.table.identity().map_or(0, |i| i.uid()),
+                gid = self.table.identity().map_or(0, |i| i.gid()),
+                groups = self.groups_line(),
+                caps = self.capability_lines(),
             )
             .as_bytes(),
         );
@@ -713,6 +758,18 @@ pub(super) fn synthetic_guest_fd_object_inode(
     guest_fd_object_identity(state, guest_fd).inode
 }
 
+/// Who owns a synthetic `/proc` file or descriptor link. Linux drops
+/// a process that isn't dumpable back to root there, which is a rule
+/// about `/proc` rather than about the process, so captured output
+/// never comes through here.
+pub(super) fn proc_owner(state: &LoadedStaticElf) -> (u32, u32) {
+    if process_dumpable(state) {
+        state.identity_ids()
+    } else {
+        (0, 0)
+    }
+}
+
 pub(super) fn sanitize_guest_fd_stat(
     state: &LoadedStaticElf,
     guest_fd: libc::c_int,
@@ -724,6 +781,7 @@ pub(super) fn sanitize_guest_fd_stat(
             crate::proc_mechanics::synthetic_dev(SYNTHETIC_DEV_MAJOR, SYNTHETIC_PROC_DEV_MINOR),
             inode,
             PAGE_SIZE as u32,
+            proc_owner(state),
         );
         return;
     }
@@ -747,6 +805,7 @@ pub(super) fn sanitize_guest_fd_statx(
             inode,
             stat.stx_size,
             PAGE_SIZE as u32,
+            proc_owner(state),
         );
         return;
     }

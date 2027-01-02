@@ -465,6 +465,12 @@ pub enum Error {
     #[error("unsupported ELF image: {0}")]
     UnsupportedElf(String),
 
+    /// A standalone extension table arrived after the image loaded, so
+    /// its identity can't reach the stack that already exists. The old
+    /// table stays; a standalone run loads through a composed loader.
+    #[error("a standalone extension table cannot be installed after load")]
+    StandaloneTableAfterLoad,
+
     /// Guest memory must be non-empty and page aligned.
     #[error("invalid guest memory layout: base={guest_base:#x}, size={size:#x}")]
     InvalidMemoryLayout {

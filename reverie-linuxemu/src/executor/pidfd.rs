@@ -998,7 +998,10 @@ pub(super) fn carrier_seals(file: &std::fs::File) -> CarrierSealProbe {
     }
 }
 
-pub(super) fn synthetic_guest_fd_symlink_stat(guest_fd: libc::c_int) -> libc::stat {
+pub(super) fn synthetic_guest_fd_symlink_stat(
+    guest_fd: libc::c_int,
+    owner: (u32, u32),
+) -> libc::stat {
     // SAFETY: libc::stat is plain-old-data; a zeroed value is valid.
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     stat.st_dev =
@@ -1006,13 +1009,16 @@ pub(super) fn synthetic_guest_fd_symlink_stat(guest_fd: libc::c_int) -> libc::st
     stat.st_ino = synthetic_guest_fd_inode(guest_fd, true);
     stat.st_mode = libc::S_IFLNK | 0o777;
     stat.st_nlink = 1;
-    stat.st_uid = 0;
-    stat.st_gid = 0;
+    stat.st_uid = owner.0;
+    stat.st_gid = owner.1;
     stat.st_blksize = PAGE_SIZE as libc::blksize_t;
     stat
 }
 
-pub(super) fn synthetic_guest_fd_symlink_statx(guest_fd: libc::c_int) -> libc::statx {
+pub(super) fn synthetic_guest_fd_symlink_statx(
+    guest_fd: libc::c_int,
+    owner: (u32, u32),
+) -> libc::statx {
     // SAFETY: libc::statx is plain-old-data; a zeroed value is valid.
     let mut stat = unsafe { std::mem::zeroed::<libc::statx>() };
     stat.stx_mask = libc::STATX_TYPE
@@ -1024,6 +1030,8 @@ pub(super) fn synthetic_guest_fd_symlink_statx(guest_fd: libc::c_int) -> libc::s
         | libc::STATX_SIZE;
     stat.stx_blksize = PAGE_SIZE as u32;
     stat.stx_nlink = 1;
+    stat.stx_uid = owner.0;
+    stat.stx_gid = owner.1;
     stat.stx_mode = (libc::S_IFLNK | 0o777) as u16;
     stat.stx_ino = synthetic_guest_fd_inode(guest_fd, true);
     stat.stx_dev_minor = SYNTHETIC_GUEST_FD_DEV_MINOR;

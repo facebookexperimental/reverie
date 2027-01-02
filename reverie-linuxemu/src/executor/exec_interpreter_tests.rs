@@ -713,6 +713,7 @@ fn a_load_maps_only_the_interpreter_the_exec_staged() {
             &["program"],
             &[],
             &state.fs_context,
+            state.extension_table().clone(),
         )
     };
 

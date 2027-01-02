@@ -464,9 +464,22 @@ pub struct ProcessSignalRegistry {
     pub run_failure: Mutex<Weak<crate::failure::RunFailure>>,
     reported_failure: Mutex<Option<crate::Error>>,
     failure_forwarded: AtomicBool,
+    /// The run's one user ID, learned from the first task that
+    /// registers. A child's exit and a parent's death are published
+    /// by code that holds this registry rather than a task, and every
+    /// task of a run has the same ID for its whole life.
+    identity_uid: Mutex<Option<u32>>,
 }
 
 impl ProcessSignalRegistry {
+    /// The run's user ID, or root before any task has registered.
+    pub(crate) fn identity_uid(&self) -> u32 {
+        self.identity_uid
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(0)
+    }
+
     pub(super) fn register(
         &self,
         state: &LoadedStaticElf,
@@ -478,6 +491,13 @@ impl ProcessSignalRegistry {
             tgid: reverie::Pid::from_raw(state.pid),
             generation,
         };
+        {
+            let mut uid = self.identity_uid.lock().unwrap_or_else(|p| p.into_inner());
+            match *uid {
+                None => *uid = Some(state.identity_ids().0),
+                Some(known) => assert_eq!(known, state.identity_ids().0, "one run has one user ID"),
+            }
+        }
         {
             let mut lifecycle = state
                 .task_lifecycle
@@ -798,7 +818,7 @@ impl ProcessSignalRegistry {
                 child: process,
                 status,
                 waitable,
-                uid: 0,
+                uid: self.identity_uid(),
                 user_ticks: 0,
                 system_ticks: 0,
             };

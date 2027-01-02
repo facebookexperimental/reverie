@@ -30,6 +30,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use reverie_linuxemu::credentials::LauncherIdentity;
 use reverie_linuxemu::extension::ExtensionClone;
 use reverie_linuxemu::extension::ExtensionCtx;
 use reverie_linuxemu::extension::ExtensionOutcome;
@@ -89,8 +90,8 @@ pub fn register(
 /// extensions on one standalone builder instead. A duplicate-free
 /// constant registration cannot fail; a panic here is a coding
 /// error in this crate, not a guest condition.
-pub fn extension_table() -> Arc<ExtensionTable> {
-    let mut builder = ExtensionTableBuilder::standalone();
+pub fn extension_table(identity: Arc<LauncherIdentity>) -> Arc<ExtensionTable> {
+    let mut builder = ExtensionTableBuilder::standalone(identity);
     register(&mut builder).expect("constant standalone registration is valid");
     Arc::new(builder.build())
 }
@@ -103,12 +104,16 @@ mod tests {
 
     #[test]
     fn extension_table_is_standalone_and_registers_once() {
-        let table = extension_table();
+        let table = extension_table(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]));
         assert_eq!(table.mode(), CompositionMode::Standalone);
         assert_eq!(table.names().collect::<Vec<_>>(), ["standalone"]);
         assert!(!table.is_empty());
 
-        let mut builder = ExtensionTableBuilder::standalone();
+        let mut builder = ExtensionTableBuilder::standalone(LauncherIdentity::for_test(
+            4321,
+            8765,
+            &[1111, 2222],
+        ));
         register(&mut builder).expect("first registration succeeds");
         assert!(
             matches!(

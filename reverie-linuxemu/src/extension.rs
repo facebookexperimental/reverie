@@ -39,6 +39,7 @@ pub use reverie::UnsupportedOperation;
 pub use reverie::UnsupportedRefusal;
 
 use crate::GuestMemory;
+use crate::credentials::LauncherIdentity;
 use crate::elf::LoadedStaticElf;
 use crate::elf::STACK_LIMIT;
 use crate::elf::TASK_COMM_LEN;
@@ -281,6 +282,7 @@ struct Extension {
 #[derive(Debug, Default)]
 pub struct ExtensionTable {
     mode: CompositionMode,
+    identity: Option<Arc<LauncherIdentity>>,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -295,6 +297,13 @@ impl ExtensionTable {
     /// Which kind of run this table composes.
     pub const fn mode(&self) -> CompositionMode {
         self.mode
+    }
+
+    /// Who a standalone guest is, and `None` exactly when the table
+    /// isn't standalone. The two can't disagree, because the builder
+    /// makes one choice.
+    pub fn identity(&self) -> Option<&LauncherIdentity> {
+        self.identity.as_deref()
     }
 
     /// Whether no extension, syscall handler, or proc claim is
@@ -343,6 +352,7 @@ impl ExtensionTable {
 #[derive(Debug, Default)]
 pub struct ExtensionTableBuilder {
     mode: CompositionMode,
+    identity: Option<Arc<LauncherIdentity>>,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -357,10 +367,13 @@ impl ExtensionTableBuilder {
     }
 
     /// A builder for a run with no tool, where an extension may
-    /// answer the calls a tool would otherwise decide.
-    pub fn standalone() -> Self {
+    /// answer the calls a tool would otherwise decide. The identity
+    /// isn't optional, because a standalone guest that doesn't know
+    /// who it is would answer its stack one way and its calls another.
+    pub fn standalone(identity: Arc<LauncherIdentity>) -> Self {
         Self {
             mode: CompositionMode::Standalone,
+            identity: Some(identity),
             ..Self::default()
         }
     }
@@ -437,6 +450,7 @@ impl ExtensionTableBuilder {
     pub fn build(self) -> ExtensionTable {
         ExtensionTable {
             mode: self.mode,
+            identity: self.identity,
             extensions: self.extensions,
             syscalls: self.syscalls,
             proc_claims: self.proc_claims,
@@ -652,15 +666,28 @@ impl LoadedStaticElf {
     /// table on the loaded state before handing it to a backend, or
     /// through a backend setter on its loaded image where the backend
     /// owns the loading.
-    pub fn install_extension_table(&mut self, table: Arc<ExtensionTable>) {
+    pub fn install_extension_table(&mut self, table: Arc<ExtensionTable>) -> crate::Result<()> {
+        if table.mode() == CompositionMode::Standalone {
+            return Err(crate::Error::StandaloneTableAfterLoad);
+        }
         let slots = table.new_slots();
         self.extension_table = table;
         self.extensions = slots;
+        Ok(())
     }
 
     /// This task's extension composition.
     pub fn extension_table(&self) -> &Arc<ExtensionTable> {
         &self.extension_table
+    }
+
+    /// Sets a table and its slots without a load, for tests that need
+    /// chosen process IDs a real load can't give them.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_table_for_test(&mut self, table: Arc<ExtensionTable>) {
+        self.extensions = table.new_slots();
+        self.extension_table = table;
     }
 
     pub(crate) fn clone_extension_slots(
@@ -774,7 +801,7 @@ mod tests {
     /// typed refusal the call recorded, if any.
     fn call_with(table: Arc<ExtensionTable>, number: u64) -> (i64, Option<UnsupportedRefusal>) {
         let mut state = native_loaded_state(&std::env::temp_dir());
-        state.install_extension_table(table);
+        state.set_table_for_test(table);
         let mut executor = ElfExecutor::new(state, false);
         let memory = GuestMemory::new(0, 4096).expect("test guest memory");
         let result = executor
@@ -878,7 +905,9 @@ mod tests {
     #[test]
     fn dispatch_and_proc_claim_use_the_owning_slot() {
         let mut state = native_loaded_state(Path::new("/"));
-        state.install_extension_table(test_table());
+        state
+            .install_extension_table(test_table())
+            .expect("tool-hosted table installs");
         let memory = GuestMemory::new(0, 4096).expect("test guest memory");
         assert_eq!(
             execute_extension_syscall(&memory, &mut state, TEST_SYSCALL, &[5, 0, 0, 0, 0, 0]),
@@ -980,7 +1009,9 @@ mod tests {
     #[test]
     fn fork_clones_slots_and_exec_recreates_them() {
         let mut parent = native_loaded_state(Path::new("/"));
-        parent.install_extension_table(test_table());
+        parent
+            .install_extension_table(test_table())
+            .expect("tool-hosted table installs");
         set_slot_value(&mut parent, 33);
 
         let mut child = parent
@@ -1086,7 +1117,11 @@ mod tests {
 
         // Standalone opens exactly the calls a tool may decide, in the
         // same table as a proc claim, and seccomp stays refused.
-        let mut builder = ExtensionTableBuilder::standalone();
+        let mut builder = ExtensionTableBuilder::standalone(LauncherIdentity::for_test(
+            4321,
+            8765,
+            &[1111, 2222],
+        ));
         assert_eq!(builder.mode(), CompositionMode::Standalone);
         let slot = builder.register_extension("test", test_factory);
         for &number in &crate::executor::TOOL_DECIDED_SYSCALLS {
@@ -1160,7 +1195,14 @@ mod tests {
 
     #[test]
     fn standalone_unimplemented_refusal_keeps_every_specific_name() {
-        let table = Arc::new(ExtensionTableBuilder::standalone().build());
+        let table = Arc::new(
+            ExtensionTableBuilder::standalone(LauncherIdentity::for_test(
+                4321,
+                8765,
+                &[1111, 2222],
+            ))
+            .build(),
+        );
         let enosys = -i64::from(libc::ENOSYS);
         // The first hole in Linux's own table below 512 (337 today,
         // between uprobe and pidfd_send_signal), derived rather than
@@ -1227,7 +1269,11 @@ mod tests {
 
     #[test]
     fn typed_extension_outcome_and_core_precedence_reach_the_boundary() {
-        let mut builder = ExtensionTableBuilder::standalone();
+        let mut builder = ExtensionTableBuilder::standalone(LauncherIdentity::for_test(
+            4321,
+            8765,
+            &[1111, 2222],
+        ));
         let slot = builder.register_extension("test", test_factory);
         builder
             .register_syscall(slot, TEST_SYSCALL, refusing_handler)

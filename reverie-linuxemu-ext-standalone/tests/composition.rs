@@ -19,9 +19,10 @@ use std::sync::Mutex;
 
 use reverie_linuxemu::GuestMemory;
 use reverie_linuxemu::SyscallRequest;
+use reverie_linuxemu::credentials::LauncherIdentity;
 use reverie_linuxemu::elf::TaskLifecycleTable;
 use reverie_linuxemu::executor::ElfExecutor;
-use reverie_linuxemu::executor::test_state;
+use reverie_linuxemu::executor::test_state_with_table;
 use reverie_linuxemu::extension::CompositionMode;
 use reverie_linuxemu::extension::ExtensionRegistrationError;
 use reverie_linuxemu::extension::ExtensionTableBuilder;
@@ -63,7 +64,8 @@ fn operation(refusal: Option<UnsupportedRefusal>) -> Option<UnsupportedOperation
 /// lifecycle table's root, so a group kill can tell its group (2)
 /// from the group a fork child would have if fork invented one (7).
 fn executor_for_pid_2() -> ElfExecutor {
-    let mut builder = ExtensionTableBuilder::standalone();
+    let mut builder =
+        ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]));
     reverie_linuxemu_ext_standalone::register(&mut builder).expect("standalone handlers register");
     reverie_linuxemu_ext_procfs::register(&mut builder)
         .expect("procfs claims compose in the same table");
@@ -71,13 +73,12 @@ fn executor_for_pid_2() -> ElfExecutor {
     assert_eq!(table.mode(), CompositionMode::Standalone);
     assert_eq!(table.names().collect::<Vec<_>>(), ["standalone", "procfs"]);
 
-    let mut state = test_state(&std::env::temp_dir());
+    let mut state = test_state_with_table(&std::env::temp_dir(), table);
     state.pid = 2;
     state.pgid = 2;
     state.tid = 2;
     state.ppid = 1;
     state.task_lifecycle = Arc::new(Mutex::new(TaskLifecycleTable::with_root(2, 2, 2, true)));
-    state.install_extension_table(table);
     ElfExecutor::new(state, false)
 }
 

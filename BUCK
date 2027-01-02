@@ -935,6 +935,9 @@ rust_library(
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
+    # Its unit tests need a test identity, which production code can't
+    # make, so they run on the test-support variant below instead.
+    unittests = False,
     deps = [
         "fbsource//third-party/rust:libc",
         ":reverie-linuxemu",
@@ -955,7 +958,6 @@ rust_library(
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
-    unittests = False,
     deps = [
         "fbsource//third-party/rust:libc",
         ":reverie-linuxemu-test-support",  # @manual name:reverie_linuxemu

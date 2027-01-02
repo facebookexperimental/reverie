@@ -30,7 +30,10 @@ pub(super) fn guest_object_stat(
     capture: Option<CaptureMetadata>,
 ) -> Result<libc::stat, i64> {
     if let (Some(capture), Some(alias)) = (capture, output_alias(state, fd)) {
-        return Ok(synthetic_captured_output_stat(capture.identity(alias)));
+        return Ok(synthetic_captured_output_stat(
+            capture.identity(alias),
+            state.identity_ids(),
+        ));
     }
     let Some(host_fd) = host_fd(state, fd) else {
         return Err(negative_errno(libc::EBADF));
@@ -47,7 +50,10 @@ pub(super) fn guest_object_stat(
 }
 
 // TODO-HUMAN-REVIEW(PR-205): Review synthetic metadata for in-memory captured output.
-fn synthetic_captured_output_stat(identity: CaptureObjectIdentity) -> libc::stat {
+fn synthetic_captured_output_stat(
+    identity: CaptureObjectIdentity,
+    owner: (u32, u32),
+) -> libc::stat {
     // Captured writes never reach the host descriptor, so exposing that
     // descriptor's type, size, or inode leaks the invoking shell into the
     // guest. Model the capture sink as the pipe used by process-based backends.
@@ -57,8 +63,8 @@ fn synthetic_captured_output_stat(identity: CaptureObjectIdentity) -> libc::stat
     stat.st_ino = identity.inode;
     stat.st_mode = libc::S_IFIFO | 0o600;
     stat.st_nlink = 1;
-    stat.st_uid = 0;
-    stat.st_gid = 0;
+    stat.st_uid = owner.0;
+    stat.st_gid = owner.1;
     stat.st_blksize = PAGE_SIZE as libc::blksize_t;
     // The sink reports the keeper pipe's own kernel timestamps, as a real
     // pipe made when capture was set up would; no fixed time is chosen here.
@@ -76,8 +82,11 @@ fn synthetic_captured_output_stat(identity: CaptureObjectIdentity) -> libc::stat
     stat
 }
 
-fn synthetic_captured_output_statx(identity: CaptureObjectIdentity) -> libc::statx {
-    let stat = synthetic_captured_output_stat(identity);
+fn synthetic_captured_output_statx(
+    identity: CaptureObjectIdentity,
+    owner: (u32, u32),
+) -> libc::statx {
+    let stat = synthetic_captured_output_stat(identity, owner);
     // SAFETY: libc::statx is plain-old-data; a zeroed value is valid.
     let mut extended = unsafe { std::mem::zeroed::<libc::statx>() };
     extended.stx_mask = libc::STATX_BASIC_STATS;
@@ -162,6 +171,7 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
             crate::proc_mechanics::path_inode(&normalized),
             size,
             PAGE_SIZE as u32,
+            proc_owner(state),
         );
         return write_struct(memory, output_address, &stat);
     }
@@ -173,7 +183,7 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
     if let Some(metadata) = guest_path
         && metadata.no_follow
     {
-        let stat = synthetic_guest_fd_symlink_stat(metadata.guest_fd);
+        let stat = synthetic_guest_fd_symlink_stat(metadata.guest_fd, proc_owner(state));
         return write_struct(memory, output_address, &stat);
     }
     let descriptor = guest_path
@@ -186,7 +196,7 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
         return write_struct(
             memory,
             output_address,
-            &synthetic_captured_output_stat(capture.identity(alias)),
+            &synthetic_captured_output_stat(capture.identity(alias), state.identity_ids()),
         );
     }
     let executable = if flags & libc::AT_SYMLINK_NOFOLLOW == 0 {
@@ -250,6 +260,7 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
                 crate::proc_mechanics::synthetic_dev(SYNTHETIC_DEV_MAJOR, SYNTHETIC_PROC_DEV_MINOR),
                 inode,
                 PAGE_SIZE as u32,
+                proc_owner(state),
             );
         }
     }
@@ -338,6 +349,7 @@ pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
                 crate::proc_mechanics::path_inode(&normalized),
                 size as u64,
                 PAGE_SIZE as u32,
+                proc_owner(state),
             );
             return write_struct(memory, args[4], &stx);
         }
@@ -362,6 +374,7 @@ pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
             inode,
             size,
             PAGE_SIZE as u32,
+            proc_owner(state),
         );
         return write_struct(memory, args[4], &stx);
     }
@@ -373,7 +386,7 @@ pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
     if let Some(metadata) = guest_path
         && metadata.no_follow
     {
-        let stat = synthetic_guest_fd_symlink_statx(metadata.guest_fd);
+        let stat = synthetic_guest_fd_symlink_statx(metadata.guest_fd, proc_owner(state));
         return write_struct(memory, args[4], &stat);
     }
     let descriptor = guest_path.map(|metadata| metadata.guest_fd).or_else(|| {
@@ -395,7 +408,7 @@ pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
         return write_struct(
             memory,
             args[4],
-            &synthetic_captured_output_statx(capture.identity(alias)),
+            &synthetic_captured_output_statx(capture.identity(alias), state.identity_ids()),
         );
     }
     let opened_file;

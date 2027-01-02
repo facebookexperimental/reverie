@@ -42,13 +42,19 @@ pub fn synthetic_dev(major: u32, minor: u32) -> libc::dev_t {
 
 /// Overwrite the nondeterministic fields of a `stat` with the stable
 /// synthetic identity of a /proc file, keeping the (deterministic) size.
-pub fn sanitize_synthetic_stat(stat: &mut libc::stat, dev: libc::dev_t, inode: u64, blksize: u32) {
+pub fn sanitize_synthetic_stat(
+    stat: &mut libc::stat,
+    dev: libc::dev_t,
+    inode: u64,
+    blksize: u32,
+    owner: (u32, u32),
+) {
     stat.st_dev = dev;
     stat.st_ino = inode;
     stat.st_mode = libc::S_IFREG | 0o444;
     stat.st_nlink = 1;
-    stat.st_uid = 0;
-    stat.st_gid = 0;
+    stat.st_uid = owner.0;
+    stat.st_gid = owner.1;
     stat.st_rdev = 0;
     stat.st_blksize = blksize as libc::blksize_t;
     // 512-byte blocks, rounded up. A shift avoids the still-unstable
@@ -63,11 +69,17 @@ pub fn sanitize_synthetic_stat(stat: &mut libc::stat, dev: libc::dev_t, inode: u
 }
 
 /// A fully synthetic `stat` for a path-addressed /proc file of `size` bytes.
-pub fn synthetic_stat(dev: libc::dev_t, inode: u64, size: usize, blksize: u32) -> libc::stat {
+pub fn synthetic_stat(
+    dev: libc::dev_t,
+    inode: u64,
+    size: usize,
+    blksize: u32,
+    owner: (u32, u32),
+) -> libc::stat {
     // SAFETY: libc::stat is plain-old-data; a zeroed value is valid.
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     stat.st_size = size as libc::off_t;
-    sanitize_synthetic_stat(&mut stat, dev, inode, blksize);
+    sanitize_synthetic_stat(&mut stat, dev, inode, blksize, owner);
     stat
 }
 
@@ -78,6 +90,7 @@ pub fn synthetic_statx(
     inode: u64,
     size: u64,
     blksize: u32,
+    owner: (u32, u32),
 ) -> libc::statx {
     // SAFETY: libc::statx is plain-old-data; a zeroed value is valid.
     let mut stx = unsafe { std::mem::zeroed::<libc::statx>() };
@@ -91,8 +104,8 @@ pub fn synthetic_statx(
         | libc::STATX_BLOCKS;
     stx.stx_blksize = blksize;
     stx.stx_nlink = 1;
-    stx.stx_uid = 0;
-    stx.stx_gid = 0;
+    stx.stx_uid = owner.0;
+    stx.stx_gid = owner.1;
     stx.stx_mode = (libc::S_IFREG | 0o444) as u16;
     stx.stx_ino = inode;
     stx.stx_size = size;
@@ -513,13 +526,13 @@ mod tests {
     fn synthetic_stat_fields_and_block_rounding() {
         let dev = synthetic_dev(0, 0xff01);
         for (size, blocks) in [(0usize, 0i64), (1, 1), (512, 1), (513, 2)] {
-            let stat = synthetic_stat(dev, 42, size, 4096);
+            let stat = synthetic_stat(dev, 42, size, 4096, (4321, 8765));
             assert_eq!(stat.st_dev, dev);
             assert_eq!(stat.st_ino, 42);
             assert_eq!(stat.st_mode, libc::S_IFREG | 0o444);
             assert_eq!(stat.st_nlink, 1);
-            assert_eq!(stat.st_uid, 0);
-            assert_eq!(stat.st_gid, 0);
+            assert_eq!(stat.st_uid, 4321);
+            assert_eq!(stat.st_gid, 8765);
             assert_eq!(stat.st_size, size as libc::off_t);
             assert_eq!(stat.st_blocks, blocks);
             assert_eq!(stat.st_blksize, 4096);
@@ -531,8 +544,9 @@ mod tests {
 
     #[test]
     fn synthetic_statx_mirrors_stat() {
-        let stx = synthetic_statx(0, 0xff01, 42, 513, 4096);
+        let stx = synthetic_statx(0, 0xff01, 42, 513, 4096, (4321, 8765));
         assert_eq!(stx.stx_ino, 42);
+        assert_eq!((stx.stx_uid, stx.stx_gid), (4321, 8765));
         assert_eq!(stx.stx_size, 513);
         assert_eq!(stx.stx_blocks, 2);
         assert_eq!(stx.stx_mode, (libc::S_IFREG | 0o444) as u16);
