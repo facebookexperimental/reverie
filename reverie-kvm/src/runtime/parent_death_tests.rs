@@ -458,7 +458,7 @@ fn provider_refuses_a_task_other_than_its_executors_before_any_effect() {
                 &mut memory,
             ))
             .unwrap(),
-            ProviderOutcome::Return(0)
+            ProviderOutcome::Exited { group: true, status: ExitStatus::Exited(7) }
         );
         assert!(e.executor.has_pending_exit());
         pending

@@ -640,3 +640,49 @@ fn lifecycle_inner_and_outer_endings_stay_apart() {
         ]
     );
 }
+
+#[test]
+fn lifecycle_a_committed_group_exit_stays_visible_before_the_loop_takes_it() {
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
+    executor
+        .execute_checked(
+            &SyscallRequest::new(libc::SYS_exit_group as u64, [7, 0, 0, 0, 0, 0]),
+            &memory,
+        )
+        .unwrap();
+    assert_eq!(
+        executor.commit_exit(),
+        Some(ProcessExit {
+            status: ExitStatus::Exited(7),
+            group: true,
+        })
+    );
+    assert_eq!(
+        executor.pending_group_exit_status(),
+        Some(ExitStatus::Exited(7))
+    );
+}
+
+#[test]
+fn lifecycle_retirement_returns_a_committed_group_exit_once() {
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
+    executor
+        .execute_checked(
+            &SyscallRequest::new(libc::SYS_exit_group as u64, [7, 0, 0, 0, 0, 0]),
+            &memory,
+        )
+        .unwrap();
+    executor.commit_exit();
+    assert_eq!(
+        executor.retire_current_thread(ExitStatus::SUCCESS, false),
+        ProcessExit {
+            status: ExitStatus::Exited(7),
+            group: true,
+        }
+    );
+    assert_eq!(executor.take_exit(), None);
+}

@@ -1782,6 +1782,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                 }
                 Ok(result)
             }
+            SyscallAction::Exit(..) if self.committed_exit.is_some() => Ok(0),
             SyscallAction::Exit(code, cause) => {
                 // A self-sent fatal signal makes this same action, and it
                 // killed the caller first, so a pending exit call doesn't

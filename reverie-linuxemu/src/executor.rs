@@ -688,6 +688,9 @@ pub struct ElfExecutor<
     pending_segment: Option<(SegmentBase, u64)>,
     current_user_stack_pointer: Option<u64>,
     exit_status: Option<ExitStatus>,
+    /// An exit the provider committed for its outcome, held until the
+    /// loop takes it. Committing twice would close records twice.
+    committed_exit: Option<ProcessExit>,
     exit_group: bool,
     /// This task's exit was forced by a signal-frame build or restore
     /// failure (`force_frame_failure_exit`), which has no controlled

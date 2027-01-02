@@ -1568,6 +1568,12 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             Err(error) => return provider_disposition(error),
         };
         self.last_result = Some(result);
+        if (request.number() == libc::SYS_exit as u64
+            || request.number() == libc::SYS_exit_group as u64)
+            && let Some(exit) = self.executor.commit_exit()
+        {
+            return Ok(ProviderOutcome::Exited { group: exit.group, status: exit.status });
+        }
         self.polled_read_attempt = Some((*request, result));
         // A base staged by arch_prctl goes to the backend in the outcome: the
         // backend used to read it from the executor later in the same
@@ -2799,14 +2805,7 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 return std::future::pending().await;
             }
 
-            Ok(ProviderOutcome::Exited { .. }) => {
-                // Nothing reports an exit through the trait yet; the
-                // executor still stages it for take_exit.
-                self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
-                    "KVM provider reported an exit outcome before it's wired".to_owned(),
-                )));
-                return std::future::pending().await;
-            }
+            Ok(ProviderOutcome::Exited { .. }) => (0, None),
             Ok(ProviderOutcome::Interrupted) => {
                 // Only a provider whose kernel is the host kernel can report
                 // a call that a signal stopped before it ran. KVM's provider
@@ -5897,7 +5896,8 @@ impl KvmBackend {
             }
             ProviderOutcome::Cancelled => Err(Error::TerminalReadCancelled),
             ProviderOutcome::ThreadGroupExited { status } => Err(Error::ChildWaitGroupExit { status }),
-            ProviderOutcome::Exited { .. } | ProviderOutcome::Interrupted => Err(Error::UnexpectedVcpuExit(
+            ProviderOutcome::Exited { .. } => Ok(0),
+            ProviderOutcome::Interrupted => Err(Error::UnexpectedVcpuExit(
                 "KVM provider reported an outcome the guest loop can't take".to_owned())),
         }
     }

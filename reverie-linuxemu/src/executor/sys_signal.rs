@@ -2393,6 +2393,11 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     }
 
     pub fn force_signal_exit(&mut self, signal: libc::c_int) {
+        // A committed exit already closed its records and published its
+        // status; a later signal can't replace it.
+        if self.committed_exit.is_some() {
+            return;
+        }
         let Some(status) =
             terminating_signal_status_for(&self.state, signal, self.current_dumpable())
         else {
@@ -2455,7 +2460,17 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
 
     /// Returns and clears a pending thread-local or group-wide exit.
     pub fn take_exit(&mut self) -> Option<ProcessExit> {
-        self.take_exit_with_parent_death(true)
+        self.committed_exit.take().or_else(|| self.take_exit_with_parent_death(true))
+    }
+
+    /// Commits a pending exit now and holds it for the loop. The provider
+    /// needs the committed status, because precedence can change it, and
+    /// the loop still owns retiring the task.
+    pub fn commit_exit(&mut self) -> Option<ProcessExit> {
+        if self.committed_exit.is_none() {
+            self.committed_exit = self.take_exit_with_parent_death(true);
+        }
+        self.committed_exit
     }
 
     fn take_exit_with_parent_death(&mut self, guest_death: bool) -> Option<ProcessExit> {
@@ -2644,6 +2659,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     }
 
     pub fn retire_current_thread(&mut self, status: ExitStatus, group: bool) -> ProcessExit {
+        if let Some(exit) = self.committed_exit.take() {
+            return exit;
+        }
         if self.exit_status.is_none() {
             // The inserted status is not a frame failure's.
             self.forced_exit = false;
@@ -2658,6 +2676,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     }
 
     pub fn retire_guest_thread(&mut self, status: ExitStatus, group: bool) -> ProcessExit {
+        if let Some(exit) = self.committed_exit.take() {
+            return exit;
+        }
         if self.exit_status.is_none() {
             self.forced_exit = false;
             self.exit_cause = Some(PendingExitCause::Retired);

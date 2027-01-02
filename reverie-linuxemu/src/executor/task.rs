@@ -723,6 +723,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
+            committed_exit: None,
             exit_group: false,
             forced_exit: false,
             clear_child_tid: None,
@@ -1168,6 +1169,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
+            committed_exit: None,
             exit_group: false,
             forced_exit: false,
             clear_child_tid: None,
@@ -1362,6 +1364,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
+            committed_exit: None,
             exit_group: false,
             forced_exit: false,
             clear_child_tid: None,
@@ -2829,12 +2832,26 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
 
     // TODO-HUMAN-REVIEW(PR-156): Review non-returning exit injection state.
     pub fn has_pending_exit(&self) -> bool {
-        self.exit_status.is_some()
+        self.current_exit().is_some()
+    }
+
+    /// The exit this task has, whether the provider has committed it or
+    /// the loop hasn't finished it yet. Every reader asks here, so a
+    /// commit can't make the exit disappear or let a second one replace it.
+    pub(crate) fn current_exit(&self) -> Option<ProcessExit> {
+        self.committed_exit.or_else(|| {
+            self.exit_status.map(|status| ProcessExit {
+                status,
+                group: self.exit_group,
+            })
+        })
     }
 
     /// The status of a pending exit that ends the whole thread group.
     pub fn pending_group_exit_status(&self) -> Option<ExitStatus> {
-        self.exit_status.filter(|_| self.exit_group)
+        self.current_exit()
+            .filter(|exit| exit.group)
+            .map(|exit| exit.status)
     }
 
     pub(crate) fn is_thread_group_leader(&self) -> bool {
@@ -2900,6 +2917,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             .store(sigchld_auto_reaps(&self.state), Ordering::SeqCst);
         self.pending_segment = None;
         self.exit_status = None;
+        self.committed_exit = None;
         self.exit_group = false;
         self.forced_exit = false;
         self.exit_cause = None;
