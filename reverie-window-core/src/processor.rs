@@ -43,6 +43,7 @@ use crate::trap;
 use crate::trap::Fault;
 use crate::trap::InterruptibleThread;
 use crate::trap::Trap;
+use crate::window::Overlap;
 use crate::window::Window;
 use crate::window::WindowGuest;
 
@@ -74,7 +75,10 @@ fn on_this_thread<T>(work: impl FnOnce(&InterruptibleThread) -> Result<T>) -> Re
 
 /// Makes the processors of a run's guests, which all share this process's
 /// window.
-pub struct Processors(Arc<Machine>);
+pub struct Processors {
+    machine: Arc<Machine>,
+    overlap: Overlap,
+}
 
 struct Machine {
     window: Window,
@@ -97,12 +101,28 @@ impl Processors {
                 error,
             }
         })?;
-        Ok(Self(Arc::new(Machine {
-            window,
-            initial,
-            traps_cpuid: traps_cpuid(),
-            memories: Mutex::default(),
-        })))
+        Ok(Self {
+            machine: Arc::new(Machine {
+                window,
+                initial,
+                traps_cpuid: traps_cpuid(),
+                memories: Mutex::default(),
+            }),
+            overlap: Overlap::Waits,
+        })
+    }
+
+    /// The same processors for a caller that decides itself which guest runs
+    /// next, and lets only one run at a time. Here guests take turns and make
+    /// room for each other. There, a guest that comes while another one runs
+    /// fails ([`Overlap::Fails`]). After that, every guest of such a caller
+    /// fails for as long as this process lives, so a process gets one run like
+    /// that.
+    pub fn one_at_a_time(&self) -> Self {
+        Self {
+            machine: self.machine.clone(),
+            overlap: Overlap::Fails,
+        }
     }
 }
 
@@ -119,7 +139,7 @@ impl UserCpus for Processors {
         memory: &GuestMemory,
         interrupt: Arc<AtomicU8>,
     ) -> reverie_kvm_core::Result<Box<dyn UserCpu>> {
-        let mut memories = self.0.memories();
+        let mut memories = self.machine.memories();
         match memories
             .iter_mut()
             .find(|(known, _)| known.same_address_space(memory))
@@ -129,9 +149,10 @@ impl UserCpus for Processors {
         }
         drop(memories);
         let mut cpu = Cpu::at_entry(0, 0);
-        cpu.extended.clone_from(&self.0.initial);
+        cpu.extended.clone_from(&self.machine.initial);
         Ok(Box::new(Processor {
-            machine: self.0.clone(),
+            machine: self.machine.clone(),
+            overlap: self.overlap,
             memory: memory.clone(),
             guest: Arc::new(Guest {
                 interrupt,
@@ -142,7 +163,7 @@ impl UserCpus for Processors {
     }
 
     fn traps_cpuid(&self) -> bool {
-        self.0.traps_cpuid
+        self.machine.traps_cpuid
     }
 }
 
@@ -173,6 +194,7 @@ impl WindowGuest for Guest {
 /// One guest thread's processor.
 struct Processor {
     machine: Arc<Machine>,
+    overlap: Overlap,
     memory: GuestMemory,
     guest: Arc<Guest>,
     /// The state the guest stopped with. Between entries the run loop has the
@@ -184,6 +206,7 @@ impl UserCpu for Processor {
     fn run(&mut self, state: &mut UserState, traps: Traps) -> reverie_kvm_core::Result<Stop> {
         let Self {
             machine,
+            overlap,
             memory,
             guest,
             cpu,
@@ -196,7 +219,7 @@ impl UserCpu for Processor {
         let trap = on_this_thread(|thread| {
             machine
                 .window
-                .run_interruptibly(&guest, thread, cpu, memory, traps)
+                .run_interruptibly(&guest, thread, cpu, memory, traps, *overlap)
         })?;
         cpu.registers.restore_kvm(&mut state.registers);
         // A signal frame gives back only some of the flags. This is the

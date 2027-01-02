@@ -22,6 +22,8 @@ use std::process::Output;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use reverie::CpuIdResult;
@@ -683,36 +685,55 @@ fn on_a_guests_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 }
 
 /// Runs `program` on the processor that `backend` has, with `arguments`.
-fn run(mut backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
+fn run(backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
+    try_to_run(backend, program, arguments, directory).expect("run the guest")
+}
+
+/// As [`run`], for a run that may fail.
+fn try_to_run(
+    mut backend: KvmBackend,
+    program: &[u8],
+    arguments: &[&str],
+    directory: &Path,
+) -> reverie_kvm::Result<Shown> {
     backend
         .install_static_elf_with_context(program, arguments, &[], directory)
         .expect("load the guest");
     on_a_guests_thread(|| {
         let run = backend.run_static_elf_with_tool::<Recorder>((), true);
-        let (events, code, stdout, stderr) =
-            futures::executor::block_on(run).expect("run the guest");
+        let (events, code, stdout, stderr) = futures::executor::block_on(run)?;
         let mut threads = BTreeMap::<i32, Vec<String>>::new();
         for (thread, event) in events.0.into_inner().unwrap() {
             threads.entry(thread).or_default().push(event);
         }
-        Shown {
+        Ok(Shown {
             events: threads,
             code,
             stdout,
             stderr,
-        }
+        })
     })
 }
 
-/// A backend whose guests run in the window.
-fn in_the_window() -> KvmBackend {
-    KvmBackend::new_hosted(MEMORY_BYTES, PLACEMENT, None, PROCESSORS.clone())
+/// A backend whose guests run in the window, on `processors`.
+fn in_the_window(processors: Arc<Processors>) -> KvmBackend {
+    KvmBackend::new_hosted(MEMORY_BYTES, PLACEMENT, None, processors)
         .expect("make a backend without a virtual machine")
 }
 
+/// Held for writing by the test whose guests must not meet another test's in
+/// the window.
+static WINDOW: RwLock<()> = RwLock::new(());
+
 /// Runs `program` in the window.
 fn run_in_the_window(program: &[u8], arguments: &[&str]) -> Shown {
-    run(in_the_window(), program, arguments, &std::env::temp_dir())
+    let _others = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+    run(
+        in_the_window(PROCESSORS.clone()),
+        program,
+        arguments,
+        &std::env::temp_dir(),
+    )
 }
 
 /// Runs `program` in the window and on KVM, compares all that both show, and
@@ -891,7 +912,8 @@ fn a_guest_whose_stack_grows_far() {
     assert_eq!(words, left.map(u64::to_le_bytes));
     assert_eq!(count(&shown, "signal "), 1);
     // A guest without a Tool has a run loop of its own.
-    let mut backend = in_the_window();
+    let _others = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+    let mut backend = in_the_window(PROCESSORS.clone());
     backend
         .install_static_elf_with_context(&uses_much_stack(), &["stack"], &[], &std::env::temp_dir())
         .expect("load the guest");
@@ -930,6 +952,31 @@ fn a_guest_that_writes_past_its_stack() {
     let shown = run_in_the_window(&writes_past_its_stack(), &["stray"]);
     assert_eq!(count(&shown, "signal SIGSEGV"), 1, "{shown:?}");
     assert_eq!(shown.code, 128 + Signal::SIGSEGV as i32);
+}
+
+/// A caller that lets one guest run at a time learns from an error that it let
+/// in a second one. This Tool lets every thread run when it likes.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_second_guest_where_only_one_may_run() {
+    let _nobody_else = WINDOW.write().unwrap_or_else(PoisonError::into_inner);
+    let run = |program: &[u8]| {
+        let one_at_a_time = Arc::new(PROCESSORS.one_at_a_time());
+        let directory = std::env::temp_dir();
+        try_to_run(
+            in_the_window(one_at_a_time),
+            program,
+            &["guest"],
+            &directory,
+        )
+    };
+    let alone = run(&writes_and_exits()).expect("run a guest on its own");
+    assert_eq!(alone.stdout, b"hello\n");
+    let error = run(&has_a_thread_that_computes()).expect_err("two guests at once");
+    assert!(error.to_string().contains("one at a time"), "{error}");
 }
 
 /// This part of the guest with two threads is compared with a native run,

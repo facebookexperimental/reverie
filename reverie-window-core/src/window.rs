@@ -116,6 +116,9 @@ struct TurnState {
     /// long enough can push it out.
     running: Option<Running>,
     next_ticket: u64,
+    /// The two guests that met where no two may ([`Overlap::Fails`]), by their
+    /// host threads: the one that was here, and the one that came.
+    overlap: Option<(i32, i32)>,
 }
 
 struct Running {
@@ -125,6 +128,18 @@ struct Running {
     /// which stops by itself, or a guest whose turn is about to end.
     until: Option<Instant>,
     push: Push,
+}
+
+/// What a guest does when another one has the window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Overlap {
+    /// It waits for its turn.
+    Waits,
+    /// Both fail with [`Error::Overlap`], and so does every guest of this
+    /// kind from then on. This is for a caller that decides itself which guest
+    /// runs next and lets only one run at a time: if two meet here, that
+    /// caller has made a mistake, and waiting would hide it.
+    Fails,
 }
 
 /// How far the last push of the guest that runs has come.
@@ -148,11 +163,7 @@ struct Waiting {
     ticket: u64,
     /// The guest task, or nothing for the runner's own housekeeping. The
     /// choice below doesn't read it yet, because waiting longest is enough
-    /// for a prototype; it's here so that a scheduler's choice can.
-    #[expect(
-        dead_code,
-        reason = "who_runs_next chooses by arrival today; the guest is recorded so a scheduler can choose by guest instead"
-    )]
+    /// for a prototype; a scheduler's choice can.
     guest: Option<i32>,
     /// This waiter's own wake, so a turn's end can wake only the next guest
     /// rather than every guest waiting behind it.
@@ -179,6 +190,25 @@ impl TurnState {
             .as_ref()
             .map_or(Push::Never, |running| running.push)
     }
+
+    /// The guest that has the window or waits for it, if one does.
+    fn guest(&self) -> Option<i32> {
+        let running = self
+            .running
+            .as_ref()
+            .and_then(|running| running.task.as_ref());
+        running
+            .map(|task| task.id())
+            .or_else(|| self.waiting.iter().find_map(|waiting| waiting.guest))
+    }
+
+    /// Fails once two guests have met where no two may.
+    fn check_overlap(&self) -> Result<()> {
+        match self.overlap {
+            Some((running, entering)) => Err(Error::Overlap { running, entering }),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Turns {
@@ -196,7 +226,39 @@ impl Turns {
         window: &'a Window,
         guest: Option<&Arc<dyn WindowGuest>>,
     ) -> Option<Turn<'a>> {
+        self.wait(self.lock(), window, guest, Overlap::Waits)
+    }
+
+    /// As [`Self::take`], for a guest that fails where it would meet another
+    /// one ([`Overlap::Fails`]). It still waits for housekeeping.
+    fn take_alone<'a>(
+        &'a self,
+        window: &'a Window,
+        guest: &Arc<dyn WindowGuest>,
+    ) -> Result<Option<Turn<'a>>> {
         let mut state = self.lock();
+        if let Some(other) = state.guest() {
+            state.overlap.get_or_insert((other, guest.id()));
+            // The other one has to learn of this. It may compute for good, or
+            // wait for its turn.
+            drop(self.push_running(state));
+            self.wake();
+            state = self.lock();
+        }
+        state.check_overlap()?;
+        let turn = self.wait(state, window, Some(guest), Overlap::Fails);
+        // Another guest may have come while this one waited.
+        let checked = self.lock().check_overlap();
+        checked.map(|()| turn)
+    }
+
+    fn wait<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, TurnState>,
+        window: &'a Window,
+        guest: Option<&Arc<dyn WindowGuest>>,
+        overlap: Overlap,
+    ) -> Option<Turn<'a>> {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         let chosen = Arc::new(Condvar::new());
@@ -206,7 +268,8 @@ impl Turns {
             chosen: chosen.clone(),
         });
         loop {
-            if guest.is_some_and(|task| task.pushed()) {
+            let fails = overlap == Overlap::Fails && state.overlap.is_some();
+            if fails || guest.is_some_and(|task| task.pushed()) {
                 state.waiting.retain(|waiting| waiting.ticket != ticket);
                 let next = state.waiting.front().map(|waiting| waiting.chosen.clone());
                 drop(state);
@@ -473,8 +536,9 @@ impl Window {
         work()
     }
 
-    /// As [`Self::run`], on a thread that keeps its own signal mask, and with
-    /// `traps` on while the guest runs.
+    /// As [`Self::run`], on a thread that keeps its own signal mask, with
+    /// `traps` on while the guest runs, and with `overlap` if it meets another
+    /// guest.
     pub(crate) fn run_interruptibly(
         &self,
         guest: &Arc<dyn WindowGuest>,
@@ -482,15 +546,23 @@ impl Window {
         cpu: &mut Cpu,
         memory: &GuestMemory,
         traps: Traps,
+        overlap: Overlap,
     ) -> Result<Trap> {
         // The turn lasts until the guest has stopped.
-        thread.run(cpu, &self.addresses, traps, || {
-            let turn = self.turn(guest);
+        let trap = thread.run(cpu, &self.addresses, traps, || {
+            let turn = match overlap {
+                Overlap::Waits => self.turn(guest),
+                Overlap::Fails => self.turns.take_alone(self, guest)?,
+            };
             if let Some(turn) = &turn {
                 turn.show(memory)?;
             }
             Ok(turn.filter(|_| !guest.pushed()))
-        })
+        })?;
+        if overlap == Overlap::Fails {
+            self.turns.lock().check_overlap()?;
+        }
+        Ok(trap)
     }
 
     /// A processor as the kernel leaves it at a program's start. Before any
@@ -914,6 +986,7 @@ mod tests {
     /// A guest that waits for the window and never runs in it.
     #[derive(Default)]
     struct Waiter {
+        id: i32,
         /// Whether another task wants it back.
         wanted: AtomicBool,
         /// How often it was to leave its guest code.
@@ -922,7 +995,7 @@ mod tests {
 
     impl WindowGuest for Waiter {
         fn id(&self) -> i32 {
-            0
+            self.id
         }
 
         fn pushed(&self) -> bool {
@@ -1077,6 +1150,65 @@ mod tests {
                 pushed - start
             );
         });
+    }
+
+    /// The guest with this id, for a caller that lets one run at a time.
+    fn alone(window: &Window, id: i32) -> Result<bool> {
+        let guest: Arc<dyn WindowGuest> = Arc::new(Waiter {
+            id,
+            ..Waiter::default()
+        });
+        let turn = window.turns.take_alone(window, &guest)?;
+        Ok(turn.is_some())
+    }
+
+    /// Whether the guests `running` and `entering` have met.
+    fn met<T>(result: &Result<T>, running: i32, entering: i32) -> bool {
+        matches!(result, Err(Error::Overlap { running: a, entering: b }) if (*a, *b) == (running, entering))
+    }
+
+    /// The one that runs is pushed for it, and its push may use the window.
+    #[test]
+    fn a_second_guest_fails_and_pushes_the_first() {
+        let window = Arc::new(Window::unreserved());
+        let pushed = Arc::new(PushedSlowly {
+            window: window.clone(),
+            begun: AtomicU32::new(0),
+            ended: AtomicU32::new(0),
+        });
+        // If a push waits for the window for good, so does everyone else.
+        let (second, first) = within_a_minute(move || {
+            let guest: Arc<dyn WindowGuest> = pushed.clone();
+            let turn = window.turns.take_alone(&window, &guest);
+            let turn = turn.expect("nobody else").expect("a free window");
+            let second = alone(&window, 2);
+            assert_eq!(pushed.ended.load(SeqCst), 1);
+            drop(turn);
+            let first = window.turns.lock().check_overlap();
+            (second, first)
+        });
+        assert!(met(&second, 0, 2), "{second:?}");
+        assert!(met(&first, 0, 2), "{first:?}");
+    }
+
+    /// The first guest waits for housekeeping when the second one comes, so
+    /// there's nothing to push. It fails all the same, and at once.
+    #[test]
+    fn a_guest_that_waits_hears_of_a_second_one() {
+        let window = Window::unreserved();
+        std::thread::scope(|scope| {
+            let housekeeping = window.turns.take(&window, None);
+            let first = scope.spawn(|| alone(&window, 1));
+            until(|| window.turns.lock().waiting.len() == 1);
+            let second = alone(&window, 2);
+            assert!(met(&second, 1, 2), "{second:?}");
+            until(|| first.is_finished());
+            let first = first.join().expect("the first guest");
+            assert!(met(&first, 1, 2), "{first:?}");
+            drop(housekeeping);
+        });
+        // A guest that may meet others still gets its turn.
+        assert!(window.turn(&waiter().1).is_some());
     }
 
     #[test]

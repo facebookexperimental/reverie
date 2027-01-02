@@ -55,6 +55,15 @@ pub enum Error {
     },
     /// A guest did something this runner doesn't implement.
     Unsupported(String),
+    /// A guest came while another one ran, though their caller lets only one
+    /// run at a time ([`window::Overlap::Fails`]). Both are named by the host
+    /// threads that run them.
+    Overlap {
+        /// The guest that was there.
+        running: i32,
+        /// The guest that came.
+        entering: i32,
+    },
     /// LinuxEmu ended the run.
     Emulation(reverie_kvm_core::Error),
 }
@@ -77,6 +86,11 @@ impl std::fmt::Display for Error {
         match self {
             Self::Host { operation, error } => write!(formatter, "{operation}: {error}"),
             Self::Unsupported(what) => write!(formatter, "not supported in this runner: {what}"),
+            Self::Overlap { running, entering } => write!(
+                formatter,
+                "the guest on host thread {entering} was let in while the one on host thread \
+                 {running} ran, though only one at a time may"
+            ),
             Self::Emulation(error) => error.fmt(formatter),
         }
     }
@@ -89,6 +103,7 @@ impl From<Error> for reverie_kvm_core::Error {
         match error {
             Error::Emulation(error) => error,
             Error::Host { .. } => Self::UnsupportedHost(error.to_string()),
+            Error::Overlap { .. } => Self::UnexpectedVcpuExit(error.to_string()),
             Error::Unsupported(what) => {
                 Self::UnexpectedVcpuExit(format!("not supported without a virtual machine: {what}"))
             }
