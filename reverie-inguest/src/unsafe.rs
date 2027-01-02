@@ -92,6 +92,67 @@ pub(crate) fn descriptor_flags(fd: i32) -> i64 {
     }
 }
 
+/// A close-on-exec Unix stream socket pair through the gate, or the
+/// kernel's negated errno. Disposing of either end is the caller's
+/// logical hazard, as with any descriptor it owns.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn unix_socket_pair() -> Result<[libc::c_int; 2], i64> {
+    let mut ends = [-1 as libc::c_int; 2];
+    // SAFETY: the fixed request writes two descriptors into this live
+    // local array, and every other operand is numeric.
+    let result = unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_socketpair,
+            [
+                libc::AF_UNIX as u64,
+                (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64,
+                0,
+                (&raw mut ends) as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if result == 0 && ends.iter().all(|&fd| fd >= 0) {
+        Ok(ends)
+    } else {
+        Err(if result < 0 {
+            result
+        } else {
+            -i64::from(libc::EIO)
+        })
+    }
+}
+
+/// The device and inode number of the file open at `fd`, from one
+/// `fstat` through the gate, or the kernel's negated errno. The pair
+/// names one open file for as long as it lives, across every duplicate
+/// of it, which is what lets a caller tell its own descriptor from a
+/// new one a sibling thread opened at the same number. A success with
+/// no inode number is `EIO`: no live file has one, so a filter that
+/// answered without running the call doesn't name a file either.
+pub(crate) fn descriptor_identity(fd: libc::c_int) -> Result<(u64, u64), i64> {
+    // SAFETY: the kernel writes the whole `struct stat` into this live
+    // local and nothing else, and it validates the descriptor number
+    // itself.
+    unsafe {
+        let mut metadata: libc::stat = core::mem::zeroed();
+        let result = crate::trap::raw_syscall6(
+            libc::SYS_fstat,
+            [fd as u64, (&raw mut metadata) as u64, 0, 0, 0, 0],
+        );
+        if result == 0 && metadata.st_ino != 0 {
+            Ok((metadata.st_dev, metadata.st_ino))
+        } else {
+            Err(if result < 0 {
+                result
+            } else {
+                -i64::from(libc::EIO)
+            })
+        }
+    }
+}
+
 /// Reads eight bytes of a performance counter through the raw gate, or the
 /// kernel's short count or errno. The descriptor is the runtime's own bound
 /// counter; the buffer is this function's, so no caller value can make the

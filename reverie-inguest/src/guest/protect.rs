@@ -7,9 +7,10 @@
  */
 
 //! What the in-guest runtime keeps the guest from: the descriptors it owns
-//! (the coordinator connection, the Tool's reserved output socket and each
-//! thread's performance-counter descriptor) and the process controls it relies
-//! on (forking when the launcher forbids it, signal actions and alternate
+//! (the coordinator connection, the Tool's reserved output socket, each
+//! thread's performance-counter descriptor and a copying vfork's completion
+//! socket ends) and the process controls it relies on
+//! (forking when the launcher forbids it, signal actions and alternate
 //! stacks). To the guest the runtime's descriptors are not there: a guest
 //! syscall that would reach one fails as Linux would fail it on a descriptor
 //! the guest does not have (`close` included, with `EBADF`), a `close_range`
@@ -275,6 +276,42 @@ pub fn block_all_signals() -> io::Result<crate::guest::support::SignalInstallGua
     block_signals(!0)
 }
 
+/// Blocks signals for a vfork parent's wait, and says what that does
+/// and doesn't protect.
+///
+/// Under the signal-delivery gate (`guest::runtime_mask`, on main) the
+/// dispatch already runs under the gate's runtime mask, which blocks
+/// every signal the runtime doesn't reserve, and the continuation's
+/// completion installs the guest's saved mask only as it returns to
+/// guest code. This therefore adds the runtime mask's bits and leaves
+/// them in force, with no guard to drop: restoring anything here
+/// would be the one way to let a guest signal into the rest of the
+/// dispatch.
+///
+/// With the gate off there's no saved guest mask and no completion
+/// that could install one, on the hook path or the trap path, so this
+/// blocks every signal until the returned guard drops. That keeps a
+/// caught signal's handler out of the wait itself, and no more. The
+/// guard restores the mask it found while the dispatch is still
+/// running, so a signal that arrived during the wait is delivered
+/// then, nested in the runtime, exactly as one that arrives at any
+/// other point of a gate-off dispatch is; a trapped call from that
+/// handler can still force `SIGSYS` where `SIGSYS` is blocked. The
+/// block isn't a fix for that exposure, and it doesn't widen it
+/// either, since an unblocked wait would deliver the same handler
+/// inside the wait instead. Closing it needs the gate's whole
+/// protocol, or a return-to-guest mask on every dispatch path.
+pub fn block_signals_for_vfork_wait() -> Option<crate::guest::support::SignalInstallGuard> {
+    if crate::guest::runtime_mask::delivers_signals() {
+        if let Ok(guard) = block_signals(crate::guest::runtime_mask::runtime_mask()) {
+            core::mem::forget(guard);
+        }
+        None
+    } else {
+        block_all_signals().ok()
+    }
+}
+
 fn block_signals(all: u64) -> io::Result<crate::guest::support::SignalInstallGuard> {
     let mut previous: u64 = 0;
     crate::guest::support::raw_zero_result(unsafe {
@@ -457,19 +494,26 @@ pub fn record_runtime_fd(fd: libc::c_int) -> io::Result<()> {
             "a counter descriptor must be open",
         ));
     }
-    let entry = recorded_slot(current_pid(), fd);
-    for slot in &RECORDED_FDS {
-        if slot
-            .compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(());
-        }
+    if try_record_runtime_fd(fd) {
+        return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::OutOfMemory,
         "every recorded runtime descriptor slot is in use",
     ))
+}
+
+/// [`record_runtime_fd`] without the error, for the windows that hold
+/// the Tool-heap locks and so may not allocate (`io::Error::new` boxes
+/// its message): whether a slot took `fd`, which the caller has
+/// already proved is a number. The only syscall is the raw `getpid`
+/// behind [`current_pid`].
+fn try_record_runtime_fd(fd: libc::c_int) -> bool {
+    let entry = recorded_slot(current_pid(), fd);
+    RECORDED_FDS.iter().any(|slot| {
+        slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    })
 }
 
 /// Replaces this process's record of `old` with `new`, for a recorded
@@ -586,6 +630,607 @@ fn is_coordinator_conn_fd(fd: libc::c_int) -> bool {
             .any(|slot| slot.load(Ordering::Acquire) == fd)
 }
 
+/// How many vfork completion socket ends one process protects: enough
+/// for the root thread and every per-thread coordinator connection
+/// ([`COORDINATOR_CONN_CAPACITY`]) to vfork at once beside an inherited
+/// end, with room to spare. A process with more threads than that, or no
+/// free slot for another pair, keeps the copying vfork's exit-only wait
+/// (`guest::host`), so the cap costs an exec refusal rather than a
+/// silently unprotected socket.
+const VFORK_COMPLETION_CAPACITY: usize = 144;
+/// A completion slot a pair has claimed but not yet filled.
+#[cfg(feature = "coordinator-rpc")]
+const VFORK_COMPLETION_CLAIMED: libc::c_int = -2;
+/// One vfork completion socket end this process holds: the number it
+/// sits at now (-1 is a free slot), and the device and inode number
+/// `fstat` gave for the socket itself while the runtime still knew
+/// which file that number named. The identity is written before the
+/// number is published and it never changes for that end, because a
+/// duplicate of a socket is the same file, so it tells the runtime's
+/// socket from a new descriptor a sibling thread opened at a number
+/// the runtime had just closed. A number alone can't: an open check
+/// after a close would read the sibling's descriptor as a socket that
+/// survived, and then hide that descriptor from its owner.
+///
+/// Protected slots, not recorded ones: a guest `dup2` onto an end's
+/// number moves the socket through its slot
+/// (`relocate_vfork_completion`) rather than taking it.
+struct VforkCompletionSlot {
+    fd: AtomicI32,
+    device: AtomicU64,
+    inode: AtomicU64,
+}
+
+impl VforkCompletionSlot {
+    const fn new() -> Self {
+        Self {
+            fd: AtomicI32::new(-1),
+            device: AtomicU64::new(0),
+            inode: AtomicU64::new(0),
+        }
+    }
+}
+
+static VFORK_COMPLETION_SLOTS: [VforkCompletionSlot; VFORK_COMPLETION_CAPACITY] =
+    [const { VforkCompletionSlot::new() }; VFORK_COMPLETION_CAPACITY];
+/// How many completion slots aren't free, claimed ones included, so the
+/// protected list every checked guest syscall builds
+/// ([`protected_descriptors`]) can skip 144 slots in the usual case of
+/// no vfork at all. A claim raises it before any number is published
+/// and freeing a slot lowers it after the slot is already -1, so zero
+/// never sits beside a published end. A fork can still copy the count
+/// between those two stores of a close, which leaves it too high in
+/// the child rather than too low, and `vfork_completion_in_fork_child`
+/// recounts the slots it settled.
+static VFORK_COMPLETION_LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Claims one free completion slot, if one is free.
+#[cfg(feature = "coordinator-rpc")]
+fn claim_vfork_completion_slot() -> Option<usize> {
+    let index = VFORK_COMPLETION_SLOTS.iter().position(|slot| {
+        slot.fd
+            .compare_exchange(
+                -1,
+                VFORK_COMPLETION_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    })?;
+    VFORK_COMPLETION_LIVE.fetch_add(1, Ordering::AcqRel);
+    Some(index)
+}
+
+/// Frees `index` while it still holds `expected`, and says whether this
+/// call freed it. Only the call that makes the transition lowers the
+/// live count.
+fn free_vfork_completion_slot(index: usize, expected: libc::c_int) -> bool {
+    let freed = VFORK_COMPLETION_SLOTS[index]
+        .fd
+        .compare_exchange(expected, -1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if freed {
+        VFORK_COMPLETION_LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+    freed
+}
+
+/// What a number holds, against the socket `index` records.
+enum CompletionNumber {
+    /// That socket: the same device and inode number.
+    ThisSocket,
+    /// Not that socket. The number is closed, or a sibling thread has
+    /// opened something of its own there, which isn't the runtime's to
+    /// close, record or hide.
+    NotThisSocket,
+    /// `fstat` wouldn't say, with its negated errno: a seccomp filter
+    /// can refuse it, and neither the socket nor a sibling's descriptor
+    /// can be proved.
+    Unknown(i64),
+}
+
+fn completion_number_state(index: usize, fd: libc::c_int) -> CompletionNumber {
+    let slot = &VFORK_COMPLETION_SLOTS[index];
+    let recorded = (
+        slot.device.load(Ordering::Acquire),
+        slot.inode.load(Ordering::Acquire),
+    );
+    match crate::r#unsafe::descriptor_identity(fd) {
+        Ok(identity) if identity == recorded => CompletionNumber::ThisSocket,
+        Ok(_) => CompletionNumber::NotThisSocket,
+        Err(error) if error == -i64::from(libc::EBADF) => CompletionNumber::NotThisSocket,
+        Err(error) => CompletionNumber::Unknown(error),
+    }
+}
+
+/// Closes `fd`, a second number for the socket `index` records (the old
+/// number of a move, or a probe duplicate), and says whether the
+/// socket went with it. A number a sibling thread has already reused
+/// counts as closed and is left alone. The socket itself surviving
+/// its close, which a seccomp filter the guest installed can fake or
+/// refuse, is recorded so the number stays protected, and the caller
+/// decides what that costs. When `fstat` won't say which file the
+/// number holds, or the record is full, a runtime socket could be
+/// left reachable or a sibling's descriptor hidden, so the process
+/// ends (status 126, as [`record_survivor_or_exit`] ends it) rather
+/// than guess.
+///
+/// Nothing here allocates, so it can run under the Tool-heap locks.
+fn close_completion_duplicate(index: usize, fd: libc::c_int) -> bool {
+    crate::r#unsafe::close_descriptor(fd);
+    match completion_number_state(index, fd) {
+        CompletionNumber::NotThisSocket => true,
+        CompletionNumber::ThisSocket if try_record_runtime_fd(fd) => false,
+        CompletionNumber::ThisSocket | CompletionNumber::Unknown(_) => {
+            crate::r#unsafe::exit_process(126)
+        }
+    }
+}
+
+/// One copying vfork's completion socket, named by its slots because a
+/// guest `dup2` can move either number. The child keeps the writing end,
+/// whose close-on-exec flag the kernel honours at a successful exec and
+/// whose descriptor the child's death closes too; the parent reads the
+/// other end to end of file. A failed exec closes nothing, so the parent
+/// stays suspended, exactly as Linux leaves it.
+#[cfg(feature = "coordinator-rpc")]
+// The host that calls this lands in the next diff of the stack.
+#[allow(dead_code)]
+pub(crate) struct VforkCompletion {
+    reading: usize,
+    writing: usize,
+}
+
+/// Makes a completion pair for a copying vfork about to fork, or `None`
+/// when the pair can't be made soundly: signals can't be blocked, no
+/// slot is free, the descriptor table hasn't two numbers (or, when
+/// `leave_spare`, the third a reported creation's pidfd needs, since
+/// taking its last number would end a process whose vfork works today),
+/// `fstat` won't identify an end, or a close doesn't actually close.
+/// The caller then keeps today's exit-only wait, which is still safe
+/// here because no child exists yet and the one it makes keeps its
+/// exec refusal; nothing here lets an unprotected or duplicated end
+/// reach the guest.
+///
+/// The Tool-heap locks (`alloc::quiesce_for_fork`) are held from the
+/// slot claims, through the `socketpair`, until both ends are recorded
+/// in their slots and any duplicate of them is closed or recorded,
+/// because every physical fork the Tool host makes takes the same
+/// locks. A sibling thread's fork therefore lands either before the
+/// socket exists or after the slots name every copy of it, so its
+/// child can't inherit an end no slot names and hold a vfork parent
+/// until that unrelated child execs or exits. The guard drops as this
+/// returns, before the vfork's own fork takes the locks again.
+/// Nothing in the window allocates: the syscalls are raw, the slots
+/// are atomics, and recording a survivor goes through
+/// `try_record_runtime_fd`, whose error path boxes no message.
+/// Signals are blocked before the locks are taken, so no handler can
+/// allocate on this thread while it holds them, and the signal block
+/// itself stays outside the window because its error path can format.
+///
+/// Each end's device and inode number are read while this thread still
+/// knows which file the kernel just gave it, and written before the
+/// number is published. Both ends are published before either moves
+/// into the runtime's range ([`runtime_fd_minimums`]), and an end no
+/// number is free to move to stays where the kernel put it, protected
+/// there, as [`place_runtime_fd`] leaves a descriptor. A socket rather
+/// than a pipe matters for the reason [`reserve_tool_output_fd`] gives:
+/// the guest can't reopen it through `/proc/self/fd`.
+#[cfg(feature = "coordinator-rpc")]
+// The host that calls this lands in the next diff of the stack.
+#[allow(dead_code)]
+pub(crate) fn vfork_completion_pair(leave_spare: bool) -> Option<VforkCompletion> {
+    let _blocked = block_all_signals().ok()?;
+    let _quiesce = super::alloc::quiesce_for_fork();
+    let reading = claim_vfork_completion_slot()?;
+    let Some(writing) = claim_vfork_completion_slot() else {
+        free_vfork_completion_slot(reading, VFORK_COMPLETION_CLAIMED);
+        return None;
+    };
+    let pair = VforkCompletion { reading, writing };
+    let Ok(ends) = crate::r#unsafe::unix_socket_pair() else {
+        discard_vfork_completion_locked(&pair);
+        return None;
+    };
+    let identities = [
+        crate::r#unsafe::descriptor_identity(ends[0]),
+        crate::r#unsafe::descriptor_identity(ends[1]),
+    ];
+    let (Ok(reading_identity), Ok(writing_identity)) = (identities[0], identities[1]) else {
+        // No slot names these ends yet, and without an identity no
+        // later check could tell them from a sibling's descriptor.
+        for end in ends {
+            close_unrecorded_completion_end(end);
+        }
+        discard_vfork_completion_locked(&pair);
+        return None;
+    };
+    for (index, end, identity) in [
+        (reading, ends[0], reading_identity),
+        (writing, ends[1], writing_identity),
+    ] {
+        let slot = &VFORK_COMPLETION_SLOTS[index];
+        slot.device.store(identity.0, Ordering::Release);
+        slot.inode.store(identity.1, Ordering::Release);
+        slot.fd.store(end, Ordering::Release);
+    }
+    if !move_vfork_completion_slot(reading)
+        || !move_vfork_completion_slot(writing)
+        || (leave_spare && !a_descriptor_number_is_free(reading))
+    {
+        discard_vfork_completion_locked(&pair);
+        return None;
+    }
+    Some(pair)
+}
+
+/// Closes an end no slot names, because `fstat` wouldn't identify it,
+/// and records the number when the kernel won't say it's closed, so a
+/// socket a filter kept open stays protected; the record being full
+/// ends the process (status 126). Identity is exactly what this end
+/// hasn't got, so a sibling that reused the number in the meantime
+/// would have its descriptor recorded here. That takes a filter that
+/// refuses `fstat` beside a sibling opening a descriptor at that
+/// instant, and the pair is refused either way. Nothing allocates.
+#[cfg(feature = "coordinator-rpc")]
+fn close_unrecorded_completion_end(fd: libc::c_int) {
+    crate::r#unsafe::close_descriptor(fd);
+    if !matches!(descriptor_is_open(fd), Ok(false)) && !try_record_runtime_fd(fd) {
+        crate::r#unsafe::exit_process(126);
+    }
+}
+
+/// Moves one completion end into the runtime's range when a number is
+/// free there. False when the socket itself survives the old number's
+/// close: that number is a second name for the socket, recorded so it
+/// stays protected, and no wait on the pair could tell the child's
+/// exec from its parent's own copy. A sibling's new descriptor at the
+/// old number is neither. The caller blocks signals and holds the
+/// Tool-heap locks, so no fork can copy the duplicate before the slot
+/// names it and nothing here may allocate.
+#[cfg(feature = "coordinator-rpc")]
+fn move_vfork_completion_slot(index: usize) -> bool {
+    let slot = &VFORK_COMPLETION_SLOTS[index];
+    let fd = slot.fd.load(Ordering::Acquire);
+    let moved = dup_into_runtime_range(fd);
+    if moved < 0 {
+        return true;
+    }
+    let moved = moved as libc::c_int;
+    if slot
+        .fd
+        .compare_exchange(fd, moved, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // The slot changed under the move, which the locks should
+        // prevent; the duplicate is still this socket, so it goes
+        // through the same checked close.
+        return close_completion_duplicate(index, moved);
+    }
+    close_completion_duplicate(index, fd)
+}
+
+/// Whether one more descriptor can still be allocated, proven by
+/// duplicating a completion end and closing the duplicate again. False
+/// when the duplicate can't be made or the socket survives its close
+/// (recorded then, as in `move_vfork_completion_slot`). The caller
+/// blocks signals and holds the Tool-heap locks.
+#[cfg(feature = "coordinator-rpc")]
+fn a_descriptor_number_is_free(index: usize) -> bool {
+    let probe = dup_into_runtime_range(VFORK_COMPLETION_SLOTS[index].fd.load(Ordering::Acquire));
+    if probe < 0 {
+        return false;
+    }
+    close_completion_duplicate(index, probe as libc::c_int)
+}
+
+/// Closes the end in `index` and frees its slot once the number no
+/// longer names that socket, with signals blocked and the Tool-heap
+/// locks held where signals can be blocked. The locks put this close
+/// in the same exclusion as a relocation and a fork, so a sibling's
+/// `dup2` can't move the socket and let the guest take the number
+/// between this thread reading the slot and closing it. When a filter
+/// won't let signals be blocked the close still runs without the
+/// locks, since holding them could deadlock in a handler, and the
+/// identity checks are what remain.
+#[cfg(feature = "coordinator-rpc")]
+fn close_vfork_completion_slot(index: usize) -> bool {
+    let blocked = block_all_signals().ok();
+    let _quiesce = blocked.as_ref().map(|_| super::alloc::quiesce_for_fork());
+    close_vfork_completion_slot_locked(index)
+}
+
+/// [`close_vfork_completion_slot`] for a caller that already holds the
+/// locks, or for a fork child, which has one thread and nothing to
+/// exclude. The number is identified before it's closed as well as
+/// after: a number that isn't this socket any more belongs to whoever
+/// opened it since, so the slot is simply freed. An end a guest
+/// seccomp filter keeps open, or one `fstat` won't identify, stays in
+/// its slot, protected, rather than becoming a descriptor the guest
+/// can reach; the caller decides what its survival costs. Nothing
+/// here allocates.
+#[cfg(feature = "coordinator-rpc")]
+fn close_vfork_completion_slot_locked(index: usize) -> bool {
+    let fd = VFORK_COMPLETION_SLOTS[index].fd.load(Ordering::Acquire);
+    if fd < 0 {
+        return fd == -1 || free_vfork_completion_slot(index, fd);
+    }
+    match completion_number_state(index, fd) {
+        CompletionNumber::NotThisSocket => free_vfork_completion_slot(index, fd),
+        CompletionNumber::Unknown(_) => false,
+        CompletionNumber::ThisSocket => {
+            crate::r#unsafe::close_descriptor(fd);
+            match completion_number_state(index, fd) {
+                CompletionNumber::NotThisSocket => free_vfork_completion_slot(index, fd),
+                CompletionNumber::ThisSocket | CompletionNumber::Unknown(_) => false,
+            }
+        }
+    }
+}
+
+/// Gives up both ends of a pair that won't be waited on, as a fork that
+/// failed leaves it.
+#[cfg(feature = "coordinator-rpc")]
+// The host that calls this lands in the next diff of the stack.
+#[allow(dead_code)]
+pub(crate) fn discard_vfork_completion(pair: &VforkCompletion) {
+    let blocked = block_all_signals().ok();
+    let _quiesce = blocked.as_ref().map(|_| super::alloc::quiesce_for_fork());
+    discard_vfork_completion_locked(pair);
+}
+
+/// [`discard_vfork_completion`] for a caller that already holds the
+/// locks: a pair that couldn't be made soundly.
+#[cfg(feature = "coordinator-rpc")]
+fn discard_vfork_completion_locked(pair: &VforkCompletion) {
+    close_vfork_completion_slot_locked(pair.reading);
+    close_vfork_completion_slot_locked(pair.writing);
+}
+
+/// A fork child's completion ends, settled before anything else runs in
+/// it, at the fork's return: every inherited end closes, and a vfork
+/// child keeps only the writing end of the pair its own fork created
+/// (`own`). Only the child itself may hold that end, or a grandchild
+/// forked before the exec would keep the parent waiting past it.
+///
+/// No claimed-but-unfilled slot reaches here through the Tool host,
+/// because a pair holds the Tool-heap locks from its claims until its
+/// ends are recorded and the fork took the same locks, so freeing one
+/// isn't what makes the child safe; the close below still frees one if
+/// it finds it. The child has one thread, so it needs no locks of its
+/// own, and it recounts the live slots afterwards because the fork
+/// may have copied the count in the middle of a sibling's close.
+/// Threads share the table and need nothing.
+#[cfg(feature = "coordinator-rpc")]
+// The host that calls this lands in the next diff of the stack.
+#[allow(dead_code)]
+pub(crate) fn vfork_completion_in_fork_child(own: Option<&VforkCompletion>) {
+    let _blocked = block_all_signals().ok();
+    for index in 0..VFORK_COMPLETION_CAPACITY {
+        if own.is_some_and(|pair| pair.writing == index) {
+            continue;
+        }
+        if !close_vfork_completion_slot_locked(index) {
+            // Ending this child is what closes the end the kernel
+            // wouldn't: carrying it on would hold a vfork parent
+            // past the exec or exit that should've released it, and
+            // no later step in the child can tell that end from one
+            // it owns.
+            end_vfork_completion_wait(
+                b"an inherited completion end is still open in a fork child after its close, \
+                  or can't be identified",
+                None,
+            );
+        }
+    }
+    let live = VFORK_COMPLETION_SLOTS
+        .iter()
+        .filter(|slot| slot.fd.load(Ordering::Acquire) != -1)
+        .count();
+    VFORK_COMPLETION_LIVE.store(live as u32, Ordering::Release);
+}
+
+/// Waits for a copying vfork's child the way Linux does: close this
+/// process's writing end, then read to end of file, which the kernel
+/// delivers when the child's copy closes at its successful exec or its
+/// death. Nothing is reaped, so the guest's own wait still finds its
+/// child. The read loops on `EINTR` and it ignores any byte, since
+/// nobody may write here and a byte isn't a completion.
+///
+/// This returns only at that end of file. A child that had a pair
+/// wasn't marked, so it may exec, and after an exec no other wait
+/// releases its parent before the new program exits: falling back to
+/// the child's exit would be the hang the socket exists to remove.
+/// Every failure here therefore ends the process by name
+/// (`end_vfork_completion_wait`) rather than answering the caller,
+/// which is why there's no answer for a caller to fall back from. A
+/// writing end whose number a sibling already reused isn't a failure,
+/// because the identity check sees the socket is gone.
+///
+/// A sibling's `dup2` can move the reading end while the parent waits,
+/// and the blocking read can't hold the locks a relocation needs.
+/// Each attempt instead re-reads the slot, proves the number still
+/// names this socket, and throws its result away when the slot changed
+/// underneath it, since end of file on the moved socket is still there
+/// to be read. That leaves one window, between the identity check and
+/// the kernel resolving the number, in which a relocation and a reuse
+/// could still put the read on a sibling's descriptor. Closing it
+/// means a wait a relocation can wake, which is the protected
+/// descriptors' own concurrency problem and a bigger change than this
+/// one; guest threads are off by default, and no failure it produces
+/// can reach an exit-only wait.
+///
+/// Signals stay out of the whole wait
+/// ([`block_signals_for_vfork_wait`]). Under the signal-delivery gate
+/// that's the gate's runtime mask, left in force for the rest of the
+/// dispatch, and the completion installs the guest's saved mask as it
+/// returns to guest code, which is where Linux leaves a signal that
+/// arrived while a vfork parent was suspended. With the gate off the
+/// block protects the wait and nothing after it: the mask comes back
+/// inside the dispatch, so a signal that arrived during the wait runs
+/// its handler nested in the runtime then, as one arriving at any
+/// other point of a gate-off dispatch does. Nothing inside the window
+/// goes through libc or executes CPUID or RDTSC, as
+/// [`block_all_signals`] requires. A filter that won't let the mask
+/// change leaves the wait as it found it, since there's no other wait
+/// to fall back to.
+#[cfg(feature = "coordinator-rpc")]
+// The host that calls this lands in the next diff of the stack.
+#[allow(dead_code)]
+pub(crate) fn wait_for_vfork_completion(pair: &VforkCompletion) {
+    let _blocked = block_signals_for_vfork_wait();
+    if !close_vfork_completion_slot(pair.writing) {
+        end_vfork_completion_wait(
+            b"the parent's writing end is still open after its close, or can't be identified",
+            None,
+        );
+    }
+    loop {
+        let fd = VFORK_COMPLETION_SLOTS[pair.reading]
+            .fd
+            .load(Ordering::Acquire);
+        if fd < 0 {
+            end_vfork_completion_wait(b"the reading end is gone", None);
+        }
+        let state = completion_number_state(pair.reading, fd);
+        if !matches!(state, CompletionNumber::ThisSocket) {
+            if VFORK_COMPLETION_SLOTS[pair.reading]
+                .fd
+                .load(Ordering::Acquire)
+                != fd
+            {
+                continue;
+            }
+            match state {
+                CompletionNumber::Unknown(error) => {
+                    end_vfork_completion_wait(b"the reading end can't be identified", Some(error))
+                }
+                _ => end_vfork_completion_wait(
+                    b"the reading number no longer names the completion socket",
+                    None,
+                ),
+            }
+        }
+        let mut byte = [0_u8; 1];
+        let result = crate::r#unsafe::read_descriptor(fd, &mut byte);
+        if VFORK_COMPLETION_SLOTS[pair.reading]
+            .fd
+            .load(Ordering::Acquire)
+            != fd
+        {
+            continue;
+        }
+        match result {
+            0 => {
+                // A close a filter fakes leaves the end in its slot,
+                // protected; the child has already released the parent.
+                close_vfork_completion_slot(pair.reading);
+                return;
+            }
+            result if result > 0 || result == -i64::from(libc::EINTR) => {}
+            result => end_vfork_completion_wait(b"the read failed", Some(result)),
+        }
+    }
+}
+
+/// Ends the process because a vfork completion socket can't carry its
+/// parent's wait, after one line naming `reason` and, when a syscall
+/// gave one, its errno. `error` is the negated errno a raw call
+/// returned. The line goes out through the terminal report, which
+/// never waits for a reader, and nothing here allocates.
+#[cfg(feature = "coordinator-rpc")]
+fn end_vfork_completion_wait(reason: &[u8], error: Option<i64>) -> ! {
+    let mut line = crate::guest::support::StackLine::new();
+    line.push_bytes(
+        b"reverie-inguest: the vfork completion socket can't carry its parent's wait: ",
+    );
+    line.push_bytes(reason);
+    if let Some(error) = error {
+        line.push_bytes(b" (errno ");
+        line.push_signed(-error);
+        line.push_bytes(b")");
+    }
+    line.push_bytes(
+        b"; the child may exec, and no other wait would release the parent before the \
+          new program exits, so the process ends\n",
+    );
+    crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
+    crate::r#unsafe::exit_process(crate::trap::inherited_filter::TERMINAL_STATUS)
+}
+
+/// Moves the completion end at `fd` off that number through its slot, or
+/// `None` when no completion end sits there. A table with no free number
+/// refuses with `EBADF`, as a native-exec lease does: giving the socket
+/// up would release the vfork parent before the child's exec or exit, which
+/// no guest `dup2` is entitled to.
+///
+/// This is the same shape as making a pair, so it takes the Tool-heap
+/// locks for the same reason (the caller has already blocked signals):
+/// between the duplicate and the slot naming it, a sibling's fork
+/// would copy an end no slot names. The old number's close is checked
+/// against the socket's identity here rather than by the caller's
+/// general survivor check, which only asks whether the number is open
+/// and would record a sibling's new descriptor as the runtime's,
+/// hiding it from its owner. A socket that does survive is recorded
+/// and the guest's call still goes ahead, since that call replaces the
+/// number and `observe_guest_descriptor_change` forgets the record.
+fn vfork_completion_slot_at(fd: libc::c_int) -> Option<usize> {
+    (VFORK_COMPLETION_LIVE.load(Ordering::Acquire) != 0)
+        .then(|| {
+            VFORK_COMPLETION_SLOTS
+                .iter()
+                .position(|slot| slot.fd.load(Ordering::Acquire) == fd)
+        })
+        .flatten()
+}
+
+fn relocate_vfork_completion(fd: libc::c_int) -> Option<Result<(), i64>> {
+    vfork_completion_slot_at(fd)?;
+    // Without the coordinator RPC no pair is ever made, so no slot is
+    // ever filled and the scan above has already answered.
+    #[cfg(feature = "coordinator-rpc")]
+    let _quiesce = super::alloc::quiesce_for_fork();
+    // The end that sat here may have moved while this thread waited
+    // for the locks, and another pair's end may have taken the number
+    // since, so the slots are scanned again now that nothing can move
+    // them. Checking only the slot found first would call that number
+    // free and let the guest's call close the new end where it sits.
+    // When no slot holds the number any more the runtime doesn't hold
+    // it either, and the guest's call simply goes ahead. A number a
+    // sibling reused keeps its stale slot until the identity check
+    // below frees it, so it can't hide the new descriptor. Only a
+    // number `fstat` won't identify refuses, because moving it could
+    // move a sibling's descriptor and leaving it could give the
+    // socket away.
+    let Some(index) = vfork_completion_slot_at(fd) else {
+        return Some(Ok(()));
+    };
+    let slot = &VFORK_COMPLETION_SLOTS[index];
+    match completion_number_state(index, fd) {
+        CompletionNumber::ThisSocket => {}
+        CompletionNumber::NotThisSocket => {
+            free_vfork_completion_slot(index, fd);
+            return Some(Ok(()));
+        }
+        CompletionNumber::Unknown(error) => return Some(Err(error)),
+    }
+    let moved = dup_into_runtime_range(fd);
+    if moved < 0 {
+        return Some(Err(-i64::from(libc::EBADF)));
+    }
+    let moved = moved as libc::c_int;
+    if slot
+        .fd
+        .compare_exchange(fd, moved, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        close_completion_duplicate(index, moved);
+        return Some(Ok(()));
+    }
+    close_completion_duplicate(index, fd);
+    Some(Ok(()))
+}
+
 /// Forgets every record of `fd`, whichever process recorded it.
 fn forget_recorded_fd(fd: libc::c_int) {
     for slot in &RECORDED_FDS {
@@ -676,8 +1321,9 @@ pub fn is_runtime_owned_fd(fd: libc::c_int) -> bool {
 /// The runtime itself may send one more message on the socket: its terminal
 /// line (`trap::inherited_filter::report_terminal_reason`). When the runtime
 /// ends the process for a reason of its own (a failed installation after its
-/// fixed gates were published, or a syscall of its own that an inherited
-/// seccomp filter traps) and standard error did not take that line whole, it
+/// fixed gates were published, a syscall of its own that an inherited
+/// seccomp filter traps, or a vfork completion socket that can't carry its
+/// parent's wait) and standard error did not take that line whole, it
 /// sends the same line here once, with `MSG_DONTWAIT | MSG_NOSIGNAL`, right
 /// before the process exits with status 127.
 /// - Format: one line of text that starts with `reverie-inguest: `, is at
@@ -992,14 +1638,17 @@ fn refuse_runtime_control(event: &mut SyscallEvent, process_forks_allowed: bool)
 }
 
 /// The runtime-owned descriptors a syscall is kept from, sorted: the
-/// coordinator connection and the recorded descriptors (counters, old
-/// numbers), and for guest syscalls also the Tool output socket and the
+/// coordinator connection, the recorded descriptors (counters, old
+/// numbers) and the vfork completion ends, and for guest syscalls also
+/// the Tool output socket and the
 /// native-exec leases.
 /// Returns the array and how many of its leading entries are in use.
 #[cfg(any(feature = "exec-native-injection", feature = "loader-private-runtime"))]
-const PROTECTED_FD_CAPACITY: usize = 10 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
+const PROTECTED_FD_CAPACITY: usize =
+    10 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY + VFORK_COMPLETION_CAPACITY;
 #[cfg(not(any(feature = "exec-native-injection", feature = "loader-private-runtime")))]
-const PROTECTED_FD_CAPACITY: usize = 3 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
+const PROTECTED_FD_CAPACITY: usize =
+    3 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY + VFORK_COMPLETION_CAPACITY;
 
 fn protected_descriptors(guest_syscall: bool) -> ([u64; PROTECTED_FD_CAPACITY], usize) {
     let mut protected = [u64::MAX; PROTECTED_FD_CAPACITY];
@@ -1027,6 +1676,18 @@ fn protected_descriptors(guest_syscall: bool) -> ([u64; PROTECTED_FD_CAPACITY], 
         if fd >= 0 {
             protected[count] = fd as u64;
             count += 1;
+        }
+    }
+    // 144 slots on every checked syscall is the cost the live count
+    // exists to avoid; no vfork in flight is the usual case, and zero
+    // can't sit beside a published end (`VFORK_COMPLETION_LIVE`).
+    if VFORK_COMPLETION_LIVE.load(Ordering::Acquire) != 0 {
+        for slot in &VFORK_COMPLETION_SLOTS {
+            let fd = slot.fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                protected[count] = fd as u64;
+                count += 1;
+            }
         }
     }
     #[cfg(any(feature = "exec-native-injection", feature = "loader-private-runtime"))]
@@ -1717,6 +2378,15 @@ unsafe fn make_room_for_dup(event: &SyscallEvent, protected: &[u64]) -> GuestTar
 /// close-on-exec, and a number
 /// that cannot move (a native-exec lease, or none free) leaves the guest's
 /// call to take the next free number, as before.
+///
+/// A vfork completion end is never the probe's descriptor. The probe
+/// holds a duplicate that no slot names until its close, so a sibling's
+/// fork in that window would copy a writing end the child doesn't know
+/// to close, and a close a filter fakes would leave that duplicate
+/// recorded in this process, where its parent could never see end of
+/// file. The other runtime descriptors carry neither risk, and a list
+/// holding nothing else leaves the guest's call to take the next free
+/// number.
 unsafe fn make_room_for_f_dupfd(event: &SyscallEvent, protected: &[u64]) -> GuestTarget {
     let source = fd_arg(event, 0);
     let minimum = fd_arg(event, 2);
@@ -1731,6 +2401,12 @@ unsafe fn make_room_for_f_dupfd(event: &SyscallEvent, protected: &[u64]) -> Gues
     };
     let mut probe = -i64::from(libc::EBADF);
     for &own in protected {
+        // Checked against the slots as they stand, not the caller's
+        // snapshot alone: a number in that snapshot may have become a
+        // completion end since it was taken.
+        if vfork_completion_slot_at(own as libc::c_int).is_some() {
+            continue;
+        }
         // The guest's own command and minimum, on a runtime descriptor.
         probe = unsafe {
             raw_syscall6(
@@ -1795,6 +2471,8 @@ unsafe fn make_room_for_f_dupfd(event: &SyscallEvent, protected: &[u64]) -> Gues
 ///   [`reserve_tool_output_fd`]);
 /// - the coordinator connection moves (`CoordinatorRpc::relocate`);
 /// - this thread's performance counter moves (`clock::relocate_rcb_counter`);
+/// - a vfork completion end moves (`relocate_vfork_completion`), and a
+///   table with no free number refuses rather than giving it up;
 /// - any other recorded number (a fork child's inherited copy, an old number a
 ///   faked close left) is closed and forgotten.
 ///
@@ -1841,6 +2519,11 @@ unsafe fn relocate_runtime_fd(fd: libc::c_int) -> Result<(), i64> {
     } else if COORDINATOR_FD.load(Ordering::Acquire) == fd || is_coordinator_conn_fd(fd) {
         relocate_coordinator(fd).map_err(errno_of)?;
         crate::r#unsafe::close_descriptor(fd);
+    } else if let Some(moved) = relocate_vfork_completion(fd) {
+        // Its own survivor check compared the socket's identity. The
+        // general one below only asks whether the number is open, so
+        // running it here would record a sibling's new descriptor.
+        return moved;
     } else if is_recorded(fd) {
         if !relocate_counter(fd).map_err(errno_of)? {
             crate::r#unsafe::close_descriptor(fd);
@@ -4182,6 +4865,587 @@ pub(crate) mod tests {
                 );
             });
         }
+    }
+
+    /// A vfork completion end isn't a recorded descriptor a guest `dup2`
+    /// can close: `close_range` spares it, a `dup3` onto its number moves
+    /// the socket through its slot, and a table with no free number
+    /// refuses that `dup3` rather than releasing the parent early. A pair
+    /// that would take the last number a reported creation's pidfd needs
+    /// isn't made at all.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn vfork_completion_ends_move_rather_than_close() {
+        crate::run_isolated(
+            crate::isolated_name!(vfork_completion_ends_move_rather_than_close),
+            vfork_completion_ends_move_rather_than_close_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn vfork_completion_ends_move_rather_than_close_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let pair = vfork_completion_pair(true).expect("a pair where numbers are free");
+            let end = |index: usize| VFORK_COMPLETION_SLOTS[index].fd.load(Ordering::Acquire);
+            let (reading, writing) = (end(pair.reading), end(pair.writing));
+            assert!(reading >= RUNTIME_FD_MIN && writing >= RUNTIME_FD_MIN);
+            assert!(is_runtime_owned_fd(reading) && is_runtime_owned_fd(writing));
+            let neighbour = open_eventfd();
+            let mut range = event(libc::SYS_close_range, [3, 2047, 0, 0, 0, 0]);
+            assert!(unsafe { protect_runtime_descriptors(&mut range, true) });
+            assert_eq!(range.result, 0);
+            assert!(!is_open(neighbour), "the guest's own descriptors close");
+            assert!(is_open(reading) && is_open(writing), "both ends are spared");
+
+            let mut dup = event(libc::SYS_dup3, [0, writing as u64, 0, 0, 0, 0]);
+            assert!(!unsafe { protect_runtime_descriptors(&mut dup, true) });
+            let moved = end(pair.writing);
+            assert_ne!(moved, writing, "the socket moved through its slot");
+            assert!(is_open(moved) && is_runtime_owned_fd(moved));
+            assert!(!is_open(writing), "the guest's call gets the old number");
+
+            fill_from(0, 3);
+            let mut full = event(libc::SYS_dup3, [0, moved as u64, 0, 0, 0, 0]);
+            assert!(unsafe { protect_runtime_descriptors(&mut full, true) });
+            assert_eq!(full.result, -i64::from(libc::EBADF));
+            assert_eq!(end(pair.writing), moved, "nothing moved or closed");
+            assert!(
+                vfork_completion_pair(false).is_none(),
+                "a full table has no pair"
+            );
+        });
+        in_child_with_soft_nofile(64, || {
+            fill_from(0, 3);
+            for fd in [62, 63] {
+                crate::r#unsafe::close_descriptor(fd);
+            }
+            assert!(
+                vfork_completion_pair(true).is_none(),
+                "two numbers can't carry a pair beside a pidfd"
+            );
+            assert!(
+                vfork_completion_pair(false).is_some(),
+                "the refused pair gave both numbers back"
+            );
+        });
+    }
+
+    /// A number a sibling thread reused isn't the completion socket
+    /// that used to sit there. This is the state the parent's close
+    /// check meets when a sibling opens a descriptor between the close
+    /// and the check: asking only whether the number is open read the
+    /// sibling's pipe as a socket that had survived, so the wait gave
+    /// up and the caller waited for the child's exit, with the pipe
+    /// hidden from its owner beside it. The device and inode number
+    /// tell them apart on both paths that meet the state, the wait and
+    /// a guest `dup3` onto the number.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn a_reused_number_is_not_the_vfork_completion_socket() {
+        crate::run_isolated(
+            crate::isolated_name!(a_reused_number_is_not_the_vfork_completion_socket),
+            a_reused_number_is_not_the_vfork_completion_socket_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn a_reused_number_is_not_the_vfork_completion_socket_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let live = || VFORK_COMPLETION_LIVE.load(Ordering::Acquire);
+            assert_eq!(live(), 0, "no vfork, so no protected scan of the slots");
+            let reuse = |fd: libc::c_int| {
+                crate::r#unsafe::close_descriptor(fd);
+                let pipe = pipe_file();
+                assert_eq!(unsafe { libc::dup3(pipe, fd, libc::O_CLOEXEC) }, fd);
+                crate::r#unsafe::close_descriptor(pipe);
+            };
+
+            // The wait: the writing end is gone and the number is a
+            // pipe's, so the reading end is already at end of file.
+            let pair = vfork_completion_pair(true).expect("a pair");
+            assert_eq!(live(), 2);
+            let writing = VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .load(Ordering::Acquire);
+            reuse(writing);
+            wait_for_vfork_completion(&pair);
+            assert!(is_open(writing), "the sibling's pipe wasn't closed");
+            assert!(
+                !is_runtime_owned_fd(writing),
+                "the sibling's pipe isn't hidden from its owner"
+            );
+            assert_eq!(live(), 0, "both slots are free again");
+
+            // A guest dup3 onto the reused number goes ahead, and the
+            // stale slot is freed rather than recording the pipe.
+            let pair = vfork_completion_pair(true).expect("another pair");
+            let writing = VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .load(Ordering::Acquire);
+            reuse(writing);
+            let mut dup = event(libc::SYS_dup3, [0, writing as u64, 0, 0, 0, 0]);
+            assert!(!unsafe { protect_runtime_descriptors(&mut dup, true) });
+            assert!(is_open(writing) && !is_runtime_owned_fd(writing));
+            discard_vfork_completion(&pair);
+            assert_eq!(live(), 0);
+        });
+    }
+
+    /// A completion read that fails ends the process by name, because
+    /// the child had a pair and so it may exec: no wait for its exit
+    /// would release the parent before the new program ends. Making
+    /// the reading end non-blocking drives the failure honestly, with
+    /// a copy of the writing end held open as the child's would be, so
+    /// the read answers `EAGAIN` instead of end of file. The process
+    /// that waits is a child of this test's child, since the wait
+    /// doesn't return from it.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn a_failed_vfork_completion_read_ends_the_process_by_name() {
+        crate::run_isolated(
+            crate::isolated_name!(a_failed_vfork_completion_read_ends_the_process_by_name),
+            a_failed_vfork_completion_read_ends_the_process_by_name_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn a_failed_vfork_completion_read_ends_the_process_by_name_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let mut report = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let waiter = unsafe { libc::fork() };
+            assert!(waiter >= 0);
+            if waiter == 0 {
+                assert_eq!(unsafe { libc::dup2(report[1], 2) }, 2);
+                let pair = vfork_completion_pair(true).expect("a pair");
+                let reading = VFORK_COMPLETION_SLOTS[pair.reading]
+                    .fd
+                    .load(Ordering::Acquire);
+                let writing = VFORK_COMPLETION_SLOTS[pair.writing]
+                    .fd
+                    .load(Ordering::Acquire);
+                // The child's copy, in this process: without it the
+                // reading end would be at end of file and the read
+                // wouldn't fail at all.
+                assert!(unsafe { libc::fcntl(writing, libc::F_DUPFD_CLOEXEC, 40) } >= 40);
+                let flags = unsafe { libc::fcntl(reading, libc::F_GETFL) };
+                assert!(flags >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(reading, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    0
+                );
+                wait_for_vfork_completion(&pair);
+                unsafe { libc::_exit(42) };
+            }
+            crate::r#unsafe::close_descriptor(report[1]);
+            let mut line = Vec::new();
+            loop {
+                let mut bytes = [0_u8; 256];
+                let read = unsafe { libc::read(report[0], bytes.as_mut_ptr().cast(), bytes.len()) };
+                if read <= 0 {
+                    break;
+                }
+                line.extend_from_slice(&bytes[..read as usize]);
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(waiter, &mut status, 0) }, waiter);
+            let line = String::from_utf8_lossy(&line);
+            assert!(
+                libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == crate::trap::inherited_filter::TERMINAL_STATUS,
+                "waiter status {status:#x}, line {line:?}"
+            );
+            assert!(
+                line.contains("the vfork completion socket can't carry its parent's wait")
+                    && line.contains(&format!("the read failed (errno {})", libc::EAGAIN))
+                    && line.contains("the child may exec"),
+                "the terminal line names the failure: {line:?}"
+            );
+        });
+    }
+
+    /// A fork child that can't close an inherited end ends by name,
+    /// since its death is what closes that end. A filter fakes the
+    /// close of the writing end, which is the one that would hold a
+    /// vfork parent past its child's exec.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn a_fork_child_that_cant_close_an_inherited_end_ends_by_name() {
+        crate::run_isolated(
+            crate::isolated_name!(a_fork_child_that_cant_close_an_inherited_end_ends_by_name),
+            a_fork_child_that_cant_close_an_inherited_end_ends_by_name_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn a_fork_child_that_cant_close_an_inherited_end_ends_by_name_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let mut report = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                assert_eq!(unsafe { libc::dup2(report[1], 2) }, 2);
+                let pair = vfork_completion_pair(true).expect("a pair");
+                suppress_close_of(
+                    VFORK_COMPLETION_SLOTS[pair.writing]
+                        .fd
+                        .load(Ordering::Acquire),
+                );
+                vfork_completion_in_fork_child(None);
+                unsafe { libc::_exit(42) };
+            }
+            crate::r#unsafe::close_descriptor(report[1]);
+            let mut line = Vec::new();
+            loop {
+                let mut bytes = [0_u8; 256];
+                let read = unsafe { libc::read(report[0], bytes.as_mut_ptr().cast(), bytes.len()) };
+                if read <= 0 {
+                    break;
+                }
+                line.extend_from_slice(&bytes[..read as usize]);
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            let line = String::from_utf8_lossy(&line);
+            assert!(
+                libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == crate::trap::inherited_filter::TERMINAL_STATUS,
+                "child status {status:#x}, line {line:?}"
+            );
+            assert!(
+                line.contains("an inherited completion end is still open in a fork child"),
+                "the terminal line names the failure: {line:?}"
+            );
+        });
+    }
+
+    /// A caught signal that arrives during the completion wait stays
+    /// pending until the wait ends. The sibling sends it, gives a
+    /// handler every chance to run, and only then marks the second
+    /// stage and closes the child's copy of the writing end, so the
+    /// stage the handler records says when it ran: the first without
+    /// the block, the second with it. This is the gate-off case, and
+    /// the second stage is still inside a real dispatch, since the
+    /// guard restores the mask as the wait returns; the block keeps
+    /// the handler out of the wait, and
+    /// `the_delivery_gates_mask_stays_in_force_after_the_wait` is the
+    /// case where it can't run until the return to guest code.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn a_caught_signal_waits_for_the_vfork_completion_wait() {
+        crate::run_isolated(
+            crate::isolated_name!(a_caught_signal_waits_for_the_vfork_completion_wait),
+            a_caught_signal_waits_for_the_vfork_completion_wait_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn a_caught_signal_waits_for_the_vfork_completion_wait_isolated() {
+        static STAGE: AtomicU32 = AtomicU32::new(1);
+        static HANDLER_STAGE: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn record_stage(_signal: libc::c_int) {
+            HANDLER_STAGE.store(STAGE.load(Ordering::Acquire), Ordering::Release);
+        }
+        in_child_with_soft_nofile(2048, || {
+            let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+            action.sa_sigaction = record_stage as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(unsafe { libc::sigemptyset(&raw mut action.sa_mask) }, 0);
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, core::ptr::null_mut()) },
+                0
+            );
+            let pair = vfork_completion_pair(true).expect("a pair");
+            let writing = VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .load(Ordering::Acquire);
+            // The child's copy: the wait closes this process's own
+            // end, so without the copy the read would end at once.
+            let child_copy = unsafe { libc::fcntl(writing, libc::F_DUPFD_CLOEXEC, 40) };
+            assert!(child_copy >= 40);
+            let waiter = unsafe { libc::pthread_self() };
+            let sibling = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert_eq!(unsafe { libc::pthread_kill(waiter, libc::SIGUSR1) }, 0);
+                // Long enough for an unblocked handler on a loaded
+                // host, and it ends as soon as one runs.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while HANDLER_STAGE.load(Ordering::Acquire) == 0
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                STAGE.store(2, Ordering::Release);
+                crate::r#unsafe::close_descriptor(child_copy);
+            });
+            wait_for_vfork_completion(&pair);
+            sibling.join().unwrap();
+            assert_eq!(
+                HANDLER_STAGE.load(Ordering::Acquire),
+                2,
+                "the guest's handler ran inside the wait"
+            );
+            assert_eq!(VFORK_COMPLETION_LIVE.load(Ordering::Acquire), 0);
+        });
+    }
+
+    /// Under the signal-delivery gate the wait's mask is the gate's
+    /// runtime mask and it stays in force after the wait, so a caught
+    /// signal sent during the wait is still pending when the wait
+    /// returns rather than delivered into the rest of the dispatch.
+    /// The completion is what installs the guest's saved mask, and it
+    /// isn't here, so this checks the kernel's mask and the pending
+    /// signal directly.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn the_delivery_gates_mask_stays_in_force_after_the_wait() {
+        crate::run_isolated(
+            crate::isolated_name!(the_delivery_gates_mask_stays_in_force_after_the_wait),
+            the_delivery_gates_mask_stays_in_force_after_the_wait_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn the_delivery_gates_mask_stays_in_force_after_the_wait_isolated() {
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn record(_signal: libc::c_int) {
+            RAN.store(1, Ordering::Release);
+        }
+        in_child_with_soft_nofile(2048, || {
+            // SAFETY: this isolated child installs the gate once, before
+            // any runtime signal action of its own.
+            unsafe {
+                crate::guest::runtime_mask::enable(
+                    true,
+                    crate::guest::runtime_mask::reserved_for(false, 0),
+                );
+            }
+            let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+            action.sa_sigaction = record as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(unsafe { libc::sigemptyset(&raw mut action.sa_mask) }, 0);
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, core::ptr::null_mut()) },
+                0
+            );
+            // The guest's mask as a dispatch wouldn't find it under the
+            // gate, so the wait has to add the runtime mask itself.
+            let empty = 0_u64;
+            assert_eq!(
+                unsafe {
+                    raw_syscall6(
+                        libc::SYS_rt_sigprocmask,
+                        [
+                            libc::SIG_SETMASK as u64,
+                            (&raw const empty) as u64,
+                            0,
+                            core::mem::size_of::<u64>() as u64,
+                            0,
+                            0,
+                        ],
+                    )
+                },
+                0
+            );
+            let pair = vfork_completion_pair(true).expect("a pair");
+            let writing = VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .load(Ordering::Acquire);
+            let child_copy = unsafe { libc::fcntl(writing, libc::F_DUPFD_CLOEXEC, 40) };
+            assert!(child_copy >= 40);
+            let waiter = unsafe { libc::pthread_self() };
+            let sibling = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert_eq!(unsafe { libc::pthread_kill(waiter, libc::SIGUSR1) }, 0);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                crate::r#unsafe::close_descriptor(child_copy);
+            });
+            wait_for_vfork_completion(&pair);
+            sibling.join().unwrap();
+            assert_eq!(RAN.load(Ordering::Acquire), 0, "the handler ran in the dispatch");
+            let mut mask = 0_u64;
+            let mut pending = 0_u64;
+            assert_eq!(
+                unsafe {
+                    raw_syscall6(
+                        libc::SYS_rt_sigprocmask,
+                        [
+                            libc::SIG_BLOCK as u64,
+                            0,
+                            (&raw mut mask) as u64,
+                            core::mem::size_of::<u64>() as u64,
+                            0,
+                            0,
+                        ],
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    raw_syscall6(
+                        libc::SYS_rt_sigpending,
+                        [
+                            (&raw mut pending) as u64,
+                            core::mem::size_of::<u64>() as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                mask & crate::guest::runtime_mask::runtime_mask(),
+                crate::guest::runtime_mask::runtime_mask(),
+                "the runtime mask isn't in force after the wait: {mask:#x}"
+            );
+            assert!(
+                pending & (1_u64 << (libc::SIGUSR1 - 1)) != 0,
+                "the signal isn't pending for the completion: {pending:#x}"
+            );
+        });
+    }
+
+    /// The `F_DUPFD` probe never duplicates a completion end. A filter
+    /// fakes the probe's close, so what stays open names the
+    /// descriptor the probe copied: the recorded one, although both
+    /// ends sit below it in the protected list. A copy of a writing
+    /// end there would be recorded in the parent, which could then
+    /// never see end of file.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn the_f_dupfd_probe_never_copies_a_completion_end() {
+        crate::run_isolated(
+            crate::isolated_name!(the_f_dupfd_probe_never_copies_a_completion_end),
+            the_f_dupfd_probe_never_copies_a_completion_end_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn the_f_dupfd_probe_never_copies_a_completion_end_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let pair = vfork_completion_pair(true).expect("a pair");
+            let ends = [
+                VFORK_COMPLETION_SLOTS[pair.reading]
+                    .fd
+                    .load(Ordering::Acquire),
+                VFORK_COMPLETION_SLOTS[pair.writing]
+                    .fd
+                    .load(Ordering::Acquire),
+            ];
+            let recorded = place_runtime_fd(open_eventfd()).unwrap();
+            record_runtime_fd(recorded).unwrap();
+            assert!(
+                ends.iter().all(|&end| end < recorded),
+                "the ends {ends:?} don't come first in the protected list"
+            );
+            let lowest = dup_at_least(0, 0);
+            assert!(lowest >= 0);
+            let lowest = lowest as libc::c_int;
+            assert_eq!(unsafe { libc::close(lowest) }, 0);
+            suppress_close_of(lowest);
+            let mut dup = event(libc::SYS_fcntl, [0, libc::F_DUPFD as u64, 0, 0, 0, 0]);
+            assert!(!unsafe { protect_runtime_descriptors(&mut dup, true) });
+            assert!(is_open(lowest), "the filter kept the probe open");
+            assert_eq!(identity_of(lowest), identity_of(recorded));
+            for end in ends {
+                assert_ne!(identity_of(lowest), identity_of(end));
+                assert!(is_open(end) && is_runtime_owned_fd(end));
+            }
+        });
+    }
+
+    /// A relocation that waited for the Tool-heap locks looks at the
+    /// slots again once it holds them. This test holds a heap lock
+    /// directly while a sibling relocates a writing end, and in that
+    /// window it moves the first end away and puts another pair's end
+    /// at the same number, which is the state a sibling's `dup2` and
+    /// a later vfork leave together. Checking only the slot found
+    /// before the locks would call the number free and leave the new
+    /// end there for the guest's call to close.
+    #[cfg(all(feature = "coordinator-rpc", target_arch = "x86_64"))]
+    #[test]
+    fn a_relocation_rescans_the_completion_slots_after_the_locks() {
+        crate::run_isolated(
+            crate::isolated_name!(a_relocation_rescans_the_completion_slots_after_the_locks),
+            a_relocation_rescans_the_completion_slots_after_the_locks_isolated,
+        );
+    }
+
+    #[cfg(all(feature = "coordinator-rpc", target_arch = "x86_64"))]
+    fn a_relocation_rescans_the_completion_slots_after_the_locks_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let pair = vfork_completion_pair(true).expect("a pair");
+            let number = VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .load(Ordering::Acquire);
+            let guard = super::super::alloc::hold_tool_heap_lock_for_test();
+            let entered = std::sync::Arc::new(AtomicBool::new(false));
+            let sibling = {
+                let entered = std::sync::Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    entered.store(true, Ordering::Release);
+                    relocate_vfork_completion(number)
+                })
+            };
+            while !entered.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Well past the sibling's first scan: without the rescan
+            // it has already settled on the first pair's slot.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // The first end moves away, and another pair's end takes
+            // its number. The second pair is staged by hand because
+            // making one takes the locks this thread holds.
+            let moved = unsafe { libc::fcntl(number, libc::F_DUPFD_CLOEXEC, 40) };
+            assert!(moved >= 40 && moved != number);
+            VFORK_COMPLETION_SLOTS[pair.writing]
+                .fd
+                .store(moved, Ordering::Release);
+            crate::r#unsafe::close_descriptor(number);
+            let other = unix_pair();
+            assert_eq!(unsafe { libc::dup3(other[0], number, libc::O_CLOEXEC) }, number);
+            crate::r#unsafe::close_descriptor(other[0]);
+            let index = VFORK_COMPLETION_SLOTS
+                .iter()
+                .position(|slot| slot.fd.load(Ordering::Acquire) == -1)
+                .expect("a free slot");
+            let (device, inode) = identity_of(number);
+            VFORK_COMPLETION_SLOTS[index]
+                .device
+                .store(device, Ordering::Release);
+            VFORK_COMPLETION_SLOTS[index]
+                .inode
+                .store(inode, Ordering::Release);
+            VFORK_COMPLETION_SLOTS[index]
+                .fd
+                .store(number, Ordering::Release);
+            VFORK_COMPLETION_LIVE.fetch_add(1, Ordering::AcqRel);
+            drop(guard);
+
+            assert_eq!(sibling.join().unwrap(), Some(Ok(())));
+            let now = VFORK_COMPLETION_SLOTS[index].fd.load(Ordering::Acquire);
+            assert_ne!(now, number, "the new end was left where the guest takes it");
+            assert!(is_open(now) && is_runtime_owned_fd(now));
+            assert_eq!(identity_of(now), (device, inode));
+            assert!(!is_open(number), "the guest's call gets the number");
+            assert_eq!(
+                VFORK_COMPLETION_SLOTS[pair.writing]
+                    .fd
+                    .load(Ordering::Acquire),
+                moved,
+                "the first end wasn't moved twice"
+            );
+            crate::r#unsafe::close_descriptor(other[1]);
+        });
     }
 
     /// A guest `F_DUPFD` whose answer under Linux would be a number the runtime

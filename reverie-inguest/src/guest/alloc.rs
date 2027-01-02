@@ -802,13 +802,21 @@ pub(crate) struct ForkQuiesce {
 /// order; both are taken so the physical fork that follows is safe
 /// whichever heap the consumer selected (and for fixture readers).
 ///
-/// The caller issues the fork syscall with no allocation between this
+/// The fork caller issues its syscall with no allocation between this
 /// call and the guard's drop in either process — allocation here would
 /// spin on the lock the caller itself holds — and drops the guard
 /// immediately after the syscall returns, before any other Rust code
-/// runs in the child. The calling thread cannot already hold a heap
-/// lock: heap critical sections contain no syscall or other trap point,
-/// and fork forwarding never runs inside `allocate`/`deallocate`.
+/// runs in the child. Because every physical fork the Tool host makes
+/// takes these locks, the vfork completion descriptors take them too
+/// for the windows in which a socket exists that no slot names yet
+/// (`protect::vfork_completion_pair`, `relocate_vfork_completion`): a
+/// sibling's fork then lands before the socket or after its slots
+/// record it, never between. Those callers allocate nothing either,
+/// and they block signals first, so no handler can allocate on the
+/// thread that holds the locks. The calling thread cannot already hold
+/// a heap lock: heap critical sections contain no syscall or other
+/// trap point, and neither fork forwarding nor descriptor protection
+/// runs inside `allocate`/`deallocate`.
 #[cfg(any(feature = "coordinator-rpc", test))]
 pub(crate) fn quiesce_for_fork() -> ForkQuiesce {
     // Both spans' metadata are process-lifetime storage (the BSS heap,

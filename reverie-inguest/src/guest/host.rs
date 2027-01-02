@@ -5689,6 +5689,15 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         }
     }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
+        // The exit-only wait takes the same mask the completion
+        // socket's wait does (`protect::block_signals_for_vfork_wait`).
+        // Under the signal-delivery gate that's the gate's runtime
+        // mask, left in force until the completion installs the
+        // guest's. With the gate off the block protects this wait and
+        // nothing after it, since the mask comes back inside the
+        // dispatch and a signal that arrived meanwhile runs its
+        // handler nested in the runtime then.
+        let _blocked = super::protect::block_signals_for_vfork_wait();
         let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         loop {
             let waited = unsafe {
