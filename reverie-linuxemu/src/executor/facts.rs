@@ -101,15 +101,17 @@ pub(crate) struct AddressSpaces<S: reverie::provider::AddressSpaceOwner = GuestM
     >,
 );
 impl<S: reverie::provider::AddressSpaceOwner> Default for AddressSpaces<S> {
-    fn default() -> Self { Self(Default::default()) }
+    fn default() -> Self {
+        Self(Default::default())
+    }
 }
 impl<S: reverie::provider::AddressSpaceOwner> std::fmt::Debug for AddressSpaces<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AddressSpaces").field("processes", &self.0.len()).finish()
+        f.debug_struct("AddressSpaces")
+            .field("processes", &self.0.len())
+            .finish()
     }
 }
-
-
 
 impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// Read the file creation mask of a live thread in this run. A pending
@@ -550,10 +552,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
-{
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// `reverie::Guest::memory_map` for thread `tid`, a live thread of this
     /// task's process, from the address space `memory` the process's
     /// syscalls change: the mappings the executor can list exactly as Linux
@@ -746,22 +745,29 @@ where
             .address_spaces
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (memory, space, image) = spaces.0.get(&key).ok_or(reverie::FactError::NotProvided)?;
-        let (space, image) = (*space, *image);
-        let Some(memory) = S::upgrade(memory) else {
+        let found = spaces.0.get(&key).and_then(|(memory, space, image)| {
+            S::upgrade(memory).map(|memory| (memory, *space, *image))
+        });
+        if found.is_none() {
             spaces.0.remove(&key);
-            return Err(reverie::FactError::NotProvided);
-        };
+        }
         drop(spaces);
-        // The task may have exited between the two tables. Recheck its exact
-        // process and generation now that neither lock is held.
-        let lifecycle = self.state.task_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let task = lifecycle.get(tid).ok_or(reverie::FactError::Errno(reverie::Errno::ESRCH))?;
+        // The task may have exited between the two tables, and its last exit
+        // takes the record with it. Recheck its exact process and generation
+        // before answering for the record, found or not.
+        let lifecycle = self
+            .state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let task = lifecycle
+            .get(tid)
+            .ok_or(reverie::FactError::Errno(reverie::Errno::ESRCH))?;
         if (task.tgid, task.process_generation) != key {
             return Err(reverie::FactError::Errno(reverie::Errno::ESRCH));
         }
         drop(lifecycle);
-        Ok((memory, space, image))
+        found.ok_or(reverie::FactError::NotProvided)
     }
 
     /// Records this process's address space, and what its image fixed, as
@@ -2984,7 +2990,10 @@ mod signal_sets_tests {
     fn a_reader_never_finds_an_execing_thread_gone() {
         let directory = Directory::new();
         let mut memory = GuestMemory::new(0, PAGE).unwrap();
-        let parent = std::rc::Rc::new(ElfExecutor::<GuestMemory>::new(test_state(&directory.0), false));
+        let parent = std::rc::Rc::new(ElfExecutor::<GuestMemory>::new(
+            test_state(&directory.0),
+            false,
+        ));
         let mut child = parent
             .fork_child(parent.state.pid + 30, false, false)
             .unwrap();
@@ -3378,7 +3387,8 @@ mod memory_map_tests {
     /// (`ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child`).
     fn forked(memory: &GuestMemory) -> GuestMemory {
         let child = memory.snapshot().unwrap();
-        ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
+        ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child))
+            .unwrap();
         child
     }
 
@@ -4712,12 +4722,17 @@ mod memory_map_tests {
     fn a_stale_space_id_refuses_another_processs_map() {
         let directory = Directory::new();
         let (executor, memory) = loaded(&directory);
-        let mut child = executor.fork_child(executor.state.pid + 40, false, false).unwrap();
+        let mut child = executor
+            .fork_child(executor.state.pid + 40, false, false)
+            .unwrap();
         let child_memory = forked(&memory);
         child.address_space = Some(child_memory.clone());
         child.record_address_space();
         assert!(executor.memory_map(&memory, child.state.tid).is_ok());
         child_memory.retire_shared_files_for_exec().unwrap();
-        assert_eq!(executor.memory_map(&memory, child.state.tid), Err(reverie::FactError::NotProvided));
+        assert_eq!(
+            executor.memory_map(&memory, child.state.tid),
+            Err(reverie::FactError::NotProvided)
+        );
     }
 }

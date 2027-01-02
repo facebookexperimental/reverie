@@ -153,9 +153,15 @@ fn uname_identity_survives_fork_and_exec() {
     let root = TestDir::new();
     let mut state = test_state(&root.0);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    assert_eq!(test_personality_uname(&mut memory, &mut state), default_utsname());
+    assert_eq!(
+        test_personality_uname(&mut memory, &mut state),
+        default_utsname()
+    );
     let mut forked = state.try_clone_for_fork(2).unwrap();
-    assert_eq!(test_personality_uname(&mut memory, &mut forked), default_utsname());
+    assert_eq!(
+        test_personality_uname(&mut memory, &mut forked),
+        default_utsname()
+    );
     let mut replacement = test_state(&root.0);
     replacement.inherit_process_state(forked);
     assert_eq!(
@@ -281,7 +287,10 @@ fn uname_answers_every_configured_field_and_keeps_them_across_fork_and_exec() {
         "all 390 bytes, padding included"
     );
     let mut forked = state.try_clone_for_fork(2).unwrap();
-    assert_eq!(test_personality_uname(&mut memory, &mut forked), distinctive_utsname());
+    assert_eq!(
+        test_personality_uname(&mut memory, &mut forked),
+        distinctive_utsname()
+    );
     let mut replacement = test_state(&root.0);
     replacement.inherit_process_state(forked);
     assert_eq!(
@@ -311,13 +320,34 @@ fn system_identity_refuses_a_field_that_doesnt_fit() {
     );
     let long = [b'x'; 65];
     for (label, identity) in [
-        ("sysname", crate::elf::SystemIdentity::new(&long, b"n", b"r", b"v", b"m", b"d")),
-        ("nodename", crate::elf::SystemIdentity::new(b"s", &long, b"r", b"v", b"m", b"d")),
-        ("release", crate::elf::SystemIdentity::new(b"s", b"n", &long, b"v", b"m", b"d")),
-        ("version", crate::elf::SystemIdentity::new(b"s", b"n", b"r", &long, b"m", b"d")),
-        ("machine", crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", &long, b"d")),
-        ("domainname", crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", b"m", &long)),
-        ("machine", crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", b"a\0b", b"d")),
+        (
+            "sysname",
+            crate::elf::SystemIdentity::new(&long, b"n", b"r", b"v", b"m", b"d"),
+        ),
+        (
+            "nodename",
+            crate::elf::SystemIdentity::new(b"s", &long, b"r", b"v", b"m", b"d"),
+        ),
+        (
+            "release",
+            crate::elf::SystemIdentity::new(b"s", b"n", &long, b"v", b"m", b"d"),
+        ),
+        (
+            "version",
+            crate::elf::SystemIdentity::new(b"s", b"n", b"r", &long, b"m", b"d"),
+        ),
+        (
+            "machine",
+            crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", &long, b"d"),
+        ),
+        (
+            "domainname",
+            crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", b"m", &long),
+        ),
+        (
+            "machine",
+            crate::elf::SystemIdentity::new(b"s", b"n", b"r", b"v", b"a\0b", b"d"),
+        ),
     ] {
         let error = identity.expect_err("a field that doesn't fit was stored");
         assert!(

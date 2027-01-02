@@ -1428,7 +1428,6 @@ mod shared_file_dispatch_tests {
             memory.read_raw(WORD, &mut bytes).unwrap();
             i32::from_ne_bytes(bytes)
         };
-        let write_back = |copy: &GuestMemory| reverie::provider::AddressSpaceOwner::return_vfork(copy, BOOT_RESERVED_END);
         // The window ends while the parent still uses the address space.
         let mut f = fixture();
         let parent = f.take_executor();
@@ -1437,7 +1436,7 @@ mod shared_file_dispatch_tests {
         let copy = f.memory.snapshot_sharing_address_space().unwrap();
         child.set_clear_child_tid(Some(WORD));
         vfork_window_steps::record();
-        assert!(child.release_vfork_mm(&copy, write_back).unwrap());
+        assert!(child.release_vfork_mm(&copy).unwrap());
         assert_eq!(vfork_window_steps::take(), ["clear", "write-back", "wake"]);
         assert!(!copy.has_vfork_parent());
         assert_eq!(child.take_clear_child_tid(), None);
@@ -1446,7 +1445,7 @@ mod shared_file_dispatch_tests {
         // already closed, so a later registration and word stay untouched.
         copy.write_raw(WORD, &77_i32.to_ne_bytes()).unwrap();
         child.set_clear_child_tid(Some(WORD));
-        assert!(!child.release_vfork_mm(&copy, write_back).unwrap());
+        assert!(!child.release_vfork_mm(&copy).unwrap());
         assert_eq!(child.take_clear_child_tid(), Some(WORD));
         assert_eq!(word(&copy), 77);
         // A fork's copy has no window: the registration stays for the
@@ -1455,7 +1454,7 @@ mod shared_file_dispatch_tests {
         let mut forked = parent.fork_child(3, false, false).unwrap();
         let fork = f.memory.snapshot().unwrap();
         forked.set_clear_child_tid(Some(WORD));
-        assert!(!forked.release_vfork_mm(&fork, write_back).unwrap());
+        assert!(!forked.release_vfork_mm(&fork).unwrap());
         assert_eq!(forked.take_clear_child_tid(), Some(WORD));
         assert_eq!((word(&f.memory), word(&fork)), (91, 91));
         // A parent that exec'd during the window has another address space,
@@ -1465,7 +1464,7 @@ mod shared_file_dispatch_tests {
         child.set_clear_child_tid(Some(WORD));
         f.memory.retire_shared_files_for_exec().unwrap();
         vfork_window_steps::record();
-        assert!(child.release_vfork_mm(&copy, write_back).unwrap());
+        assert!(child.release_vfork_mm(&copy).unwrap());
         assert_eq!(vfork_window_steps::take(), ["clear"]);
         assert_eq!(word(&f.memory), 91);
         // A parent whose process committed its exit (here its only task's
@@ -1483,7 +1482,7 @@ mod shared_file_dispatch_tests {
         f.memory.write_raw(WORD + 8, b"other").unwrap();
         parent.retire_current_thread(ExitStatus::Exited(3), true);
         vfork_window_steps::record();
-        assert!(child.release_vfork_mm(&copy, write_back).unwrap());
+        assert!(child.release_vfork_mm(&copy).unwrap());
         assert_eq!(vfork_window_steps::take(), Vec::<&str>::new());
         assert!(!copy.has_vfork_parent());
         assert_eq!(child.take_clear_child_tid(), None);

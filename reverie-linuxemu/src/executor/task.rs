@@ -609,10 +609,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
-{
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(state: LoadedStaticElf<S>, capture_output: bool) -> Self {
         let output = capture_output.then(CapturedOutput::default);
@@ -905,7 +902,6 @@ where
         }
     }
 
-    /// A worker cannot wait for a fork that needs the leader's exit hooks.
     /// Installs an extension composition on this executor's state
     /// ([`LoadedStaticElf::install_extension_table`]). Composition
     /// does this before the state is handed to a backend; the table
@@ -1428,12 +1424,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         }
         self.state.file_retirement.drain_unlocked();
 
-        let accepted = match accept_socket(
-            &mut memory.view(),
-            &self.state,
-            request.args(),
-            flags,
-        ) {
+        let accepted = match accept_socket(&mut memory.view(), &self.state, request.args(), flags) {
             Ok(file) => self.state.file_retirement.stage(file),
             Err(error) => return Some(Ok(error)),
         };
@@ -1485,35 +1476,33 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             ));
         }
         if number == libc::SYS_clone3 as u64 {
-            return Some(
-                match read_clone3(&memory.view(), args[0], args[1]) {
-                    Ok(request) if request.flags & libc::CLONE_THREAD as u64 != 0 => self
-                        .prepare_thread(
-                            request.flags,
-                            request.child_stack,
-                            request.parent_tid,
-                            request.child_tid,
-                            request.tls,
-                        ),
-                    Ok(request) => match validate_process_clone_flags(request.flags) {
-                        Err(refused) => self.refuse_clone_flags(refused),
-                        Ok(())
-                            if request.flags & PROCESS_CLONE_TID_FLAGS != 0
-                                || request.parent_tid.is_some()
-                                || request.child_tid.is_some() =>
-                        {
-                            self.refuse_clone_flags(CloneFlagsRefused::unsupported(
-                                libc::ENOTSUP,
-                                CLONE_FLAGS_REFUSAL,
-                            ))
-                        }
-                        Ok(()) => {
-                            self.prepare_fork(request.child_stack, None, None, None, request.flags)
-                        }
-                    },
-                    Err(error) => self.refuse_clone3_fields(error),
+            return Some(match read_clone3(&memory.view(), args[0], args[1]) {
+                Ok(request) if request.flags & libc::CLONE_THREAD as u64 != 0 => self
+                    .prepare_thread(
+                        request.flags,
+                        request.child_stack,
+                        request.parent_tid,
+                        request.child_tid,
+                        request.tls,
+                    ),
+                Ok(request) => match validate_process_clone_flags(request.flags) {
+                    Err(refused) => self.refuse_clone_flags(refused),
+                    Ok(())
+                        if request.flags & PROCESS_CLONE_TID_FLAGS != 0
+                            || request.parent_tid.is_some()
+                            || request.child_tid.is_some() =>
+                    {
+                        self.refuse_clone_flags(CloneFlagsRefused::unsupported(
+                            libc::ENOTSUP,
+                            CLONE_FLAGS_REFUSAL,
+                        ))
+                    }
+                    Ok(()) => {
+                        self.prepare_fork(request.child_stack, None, None, None, request.flags)
+                    }
                 },
-            );
+                Err(error) => self.refuse_clone3_fields(error),
+            });
         }
         if number == libc::SYS_execve as u64 || number == libc::SYS_execveat as u64 {
             return Some(self.prepare_exec(memory, request, None));
@@ -1863,8 +1852,12 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         let mut validation_memory = match reverie::provider::AddressSpaceOwner::empty_like(memory) {
             Ok(memory) => memory,
             Err(error) => {
-                self.unsupported_refusal =
-                    Some(exec_validation_memory_refusal((reverie::provider::Arena::backing_end(&memory.view())-reverie::provider::Arena::backing_base(&memory.view())) as usize, &error));
+                self.unsupported_refusal = Some(exec_validation_memory_refusal(
+                    (reverie::provider::Arena::backing_end(&memory.view())
+                        - reverie::provider::Arena::backing_base(&memory.view()))
+                        as usize,
+                    &error,
+                ));
                 return negative_errno(libc::ENOMEM);
             }
         };
@@ -2201,6 +2194,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         Ok(())
     }
 
+    /// A worker cannot wait for a fork that needs the leader's exit hooks.
     /// Keep the handles in process-owned storage until all worker hooks finish.
     pub fn transfer_child_processes_to_owner(&mut self) {
         debug_assert!(!self.is_thread_group_leader());
@@ -2589,8 +2583,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             // and WNOHANG before checking a prospective scalar store. waitid's
             // existing no-result path writes its zero-valued fields instead.
             if (waitid_call || ready)
-                && let Err(error) =
-                    preflight_wait_scalar_outputs(&memory.view(), args, waitid_call)
+                && let Err(error) = preflight_wait_scalar_outputs(&memory.view(), args, waitid_call)
             {
                 return Some(Err(error));
             }
@@ -2654,7 +2647,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// carries the store back only when the window ends
     /// ([`ElfExecutor::release_vfork_mm`]).
     pub fn vfork_window_holds_clear_child_tid(&self, memory: &S) -> bool {
-        self.is_thread_group_leader() && memory.vfork_parent().is_some()
+        self.is_thread_group_leader() && memory.is_borrowed()
     }
 
     /// At the return from a fatal signal of this task's process: a process
@@ -2699,11 +2692,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// decision with it.
     ///
     /// [`TaskLifecycleTable::process_exit_committed`]: crate::elf::TaskLifecycleTable
-    pub fn release_vfork_mm(
-        &mut self,
-        child: &S,
-        write_back: impl FnOnce(&S) -> crate::Result<bool>,
-    ) -> crate::Result<bool> {
+    pub fn release_vfork_mm(&mut self, child: &S) -> crate::Result<bool> {
         if !self.vfork_window_holds_clear_child_tid(child) {
             return Ok(false);
         }
@@ -2718,14 +2707,13 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             reverie::provider::AddressSpaceOwner::abandon_vfork(child);
             return Ok(true);
         }
-        let parent = reverie::provider::AddressSpaceOwner::vfork_parent(child);
         if let Some(address) = clear_child_tid {
             let _ = child.view().put_user_i32(address, 0);
             #[cfg(any(test, feature = "test-support"))]
             crate::memory::vfork_window_steps::note("clear");
         }
-        let reached = write_back(child)?;
-        if let (Some(address), Some(parent), true) = (clear_child_tid, parent, reached) {
+        let wake = reverie::provider::AddressSpaceOwner::end_borrow(child)?;
+        if let (Some(address), Some(parent)) = (clear_child_tid, wake) {
             let _ = futex(
                 &parent.view(),
                 &[address, libc::FUTEX_WAKE as u64, 1, 0, 0, 0],
@@ -2736,6 +2724,11 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         Ok(true)
     }
 
+    /// Takes a staged action for a caller that will carry it out. The
+    /// record stays here, because this executor stays borrowed through
+    /// every runner and the runner closes it where the child exists or
+    /// the image is replaced. Cleanup that won't carry one out uses
+    /// [`Self::drain_process_action`] instead.
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {
         self.process_action.take()
     }
@@ -3098,7 +3091,7 @@ impl AbandonedRuns {
 
 /// A dropped run's root as its reaper sees it. Retirement needs to join the
 /// children and then drop the owner; it doesn't need the executor type, so
-/// M4 can move address-space ownership without moving the reaper.
+/// address-space ownership can move without moving the reaper.
 pub(crate) trait ParkedRoot: Send {
     fn join_after_failure(&mut self);
     #[cfg(test)]
@@ -3112,7 +3105,7 @@ pub(crate) struct ParkedChildren {
     pub(crate) orphans: Vec<i32>,
 }
 
-impl ParkedRoot for ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ParkedRoot for ElfExecutor<S> {
     fn join_after_failure(&mut self) {
         let _ = self.join_child_processes_after_failure();
     }
@@ -3219,7 +3212,10 @@ impl RunAdmission {
         )
     }
 
-    pub fn root(&self, executor: ElfExecutor) -> RunningRoot {
+    pub fn root<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>>(
+        &self,
+        executor: ElfExecutor<S>,
+    ) -> RunningRoot<S> {
         RunningRoot {
             executor: Some(executor),
             runs: self.runs.clone(),
@@ -3262,40 +3258,45 @@ impl Drop for RunAdmission {
 /// thread it has not reaped. Instead this releases the root's descriptors, as
 /// its exit would, so no child waits on them, and parks the executor, with
 /// every child it owns, in its backend's `AbandonedRuns`.
-pub struct RunningRoot {
-    pub(super) executor: Option<ElfExecutor>,
+pub struct RunningRoot<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory>
+{
+    pub(super) executor: Option<ElfExecutor<S>>,
     pub(super) runs: Arc<Mutex<AbandonedRuns>>,
     pub(super) reaper: DroppedRunReaper,
 }
 
-impl RunningRoot {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> RunningRoot<S> {
     /// The run returned, so its root has already joined its children.
-    pub fn returned(mut self) -> ElfExecutor {
+    pub fn returned(mut self) -> ElfExecutor<S> {
         self.executor
             .take()
             .expect("KVM root executor already returned")
     }
 }
 
-impl std::ops::Deref for RunningRoot {
-    type Target = ElfExecutor;
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::Deref
+    for RunningRoot<S>
+{
+    type Target = ElfExecutor<S>;
 
-    fn deref(&self) -> &ElfExecutor {
+    fn deref(&self) -> &ElfExecutor<S> {
         self.executor
             .as_ref()
             .expect("KVM root executor already returned")
     }
 }
 
-impl std::ops::DerefMut for RunningRoot {
-    fn deref_mut(&mut self) -> &mut ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::DerefMut
+    for RunningRoot<S>
+{
+    fn deref_mut(&mut self) -> &mut ElfExecutor<S> {
         self.executor
             .as_mut()
             .expect("KVM root executor already returned")
     }
 }
 
-impl Drop for RunningRoot {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> Drop for RunningRoot<S> {
     fn drop(&mut self) {
         if let Some(mut executor) = self.executor.take() {
             executor.release_files_on_exit();
@@ -3503,7 +3504,16 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> Drop for Elf
         if self.state.tid == self.state.pid {
             lifecycle.forget_process_exit(self.state.pid, self.process_generation);
         }
+        let last = !lifecycle.has_process(self.state.pid, self.process_generation);
         drop(lifecycle);
+        if last {
+            self.state
+                .address_spaces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .0
+                .remove(&(self.state.pid, self.process_generation));
+        }
         drop(_transaction);
         // The entry's gone, so nothing can commit this task's exit now.
         // Its life closes as dropped rather than as backend failure, and

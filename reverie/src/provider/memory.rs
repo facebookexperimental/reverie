@@ -847,9 +847,7 @@ pub trait Arena: Mappings {
     /// addresses; a memory that stores another kind translates here.
     fn install_cursors(&self, cursors: Cursors);
     /// The boot ranges this memory reserves for itself.
-    fn boot_map(&self) -> BootMap {
-        BootMap { reserved_end: self.backing_base(), scratch: [(0, 0); 2] }
-    }
+    fn boot_map(&self) -> BootMap;
     /// Clears every mapping and cursor, for a new image.
     fn clear_access(&self);
     /// Clears the windows, so a new image can lay the space out again.
@@ -912,14 +910,30 @@ impl SpaceId {
     }
 }
 
+/// What a space may do while it is borrowed: `false` where the backend runs
+/// the borrower on a copy that can't carry the effect back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VforkLimits {
+    /// Whether the child may move the break.
+    pub may_move_break: bool,
+    /// Whether it may create threads.
+    pub may_create_threads: bool,
+}
+
 /// The owner of an address space. Handlers borrow its view inside their
 /// layout transaction; observers hold only the weak handle, which never
 /// keeps the space alive.
 pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
+    /// This memory's vfork limits.
+    const VFORK: VforkLimits;
     /// What this memory reports when it refuses or fails.
     type Error;
     /// The borrowed arena view handlers use.
-    type View<'a>: Arena + Mappings<Error = Self::Error> + GuestMemoryAccess<Error = Self::Error> + AddressSpace + Clone
+    type View<'a>: Arena
+        + Mappings<Error = Self::Error>
+        + GuestMemoryAccess<Error = Self::Error>
+        + AddressSpace
+        + Clone
     where
         Self: 'a;
     /// A handle that doesn't keep the space alive.
@@ -936,12 +950,7 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn upgrade(weak: &Self::Weak) -> Option<Self>;
     /// Attaches this space's context to a run failure. A memory with no
     /// deferred shared-file state returns it unchanged.
-    fn capture_failure(
-        &self,
-        error: Self::Error,
-    ) -> Self::Error {
-        error
-    }
+    fn capture_failure(&self, error: Self::Error) -> Self::Error;
     /// One deferred-notification scope.
     type Deferred<'a>
     where
@@ -952,24 +961,16 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn rebind_from(&mut self, other: &Self);
     /// Makes an empty space with this one's geometry.
     fn empty_like(&self) -> Result<Self, Self::Error>;
-    /// Whether this space is a vfork copy.
-    fn shares_parent(&self) -> bool {
-        false
-    }
-    /// The parent space a vfork copy returns changes to.
-    fn vfork_parent(&self) -> Option<Self> {
-        None
-    }
+    /// Whether a vfork borrow is open.
+    fn is_borrowed(&self) -> bool;
     /// Drops a vfork copy's changes because its parent exited.
-    fn abandon_vfork(&self) {}
-    /// Returns a vfork copy's changes; true when they reached the parent.
-    fn return_vfork(&self, _user_start: u64) -> Result<bool, Self::Error> { Ok(false) }
+    fn abandon_vfork(&self);
+    /// Ends the borrow and returns the handle to wake through, if any. An error ends the run, never a fault errno.
+    fn end_borrow(&self) -> Result<Option<Self>, Self::Error>;
     /// Lets a memory observe a dispatch, for its own tests.
     fn observe_dispatch(&self, _number: u64, _args: &[u64; 6]) {}
     /// A failure recorded outside the current call, if any.
-    fn pending_failure(&self) -> Option<Self::Error> {
-        None
-    }
+    fn pending_failure(&self) -> Option<Self::Error>;
 }
 
 /// What a loader reserves backing for.

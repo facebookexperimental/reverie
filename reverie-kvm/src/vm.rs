@@ -2655,9 +2655,7 @@ impl KvmBackend {
     /// changes to private memory, and the wake), and nothing outside a
     /// window. Returns whether a window ended.
     pub(crate) fn release_vfork_mm(&self, executor: &mut ElfExecutor) -> Result<bool> {
-        executor.release_vfork_mm(&self.memory, |child| {
-            reverie::provider::AddressSpaceOwner::return_vfork(child, BOOT_RESERVED_END)
-        })
+        executor.release_vfork_mm(&self.memory)
     }
 
     /// Ends this vfork child's window, if one is open (`release_vfork_mm`),
@@ -10532,7 +10530,8 @@ mod tests {
                 parent
                     .install_static_elf(&minimal_test_elf(&[HLT]), "/bin/fork-transport")
                     .unwrap();
-                let leader = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
+                let leader =
+                    ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
                 let sibling = leader.thread_child(2).unwrap();
                 let initial = parent.vcpu.get_regs().unwrap();
                 let mut worker = KvmBackend::from_thread_state(
@@ -11130,7 +11129,8 @@ mod tests {
         parent
             .install_static_elf(&minimal_test_elf(&[0xf4]), "/bin/fork-family-reparenting")
             .unwrap();
-        let mut executor = ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
+        let mut executor =
+            ElfExecutor::<GuestMemory>::new(parent.static_elf.take().unwrap(), false);
         let registers = parent.vcpu.get_regs().unwrap();
         stage_process_syscall_return(
             &mut parent.memory,
@@ -11456,7 +11456,8 @@ mod tests {
                         "/page-fault-boundary",
                     )
                     .unwrap();
-                let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
+                let mut executor =
+                    ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
                 backend.thread_ownership = ThreadOwnership::Tool;
                 let mut registers = backend.vcpu.get_regs().unwrap();
                 registers.rcx = 0x7777;
@@ -12966,7 +12967,8 @@ mod tests {
         // This fixture later enters Tool lifecycle hooks. Start accounting
         // before its manual first guest entry, just as the production runner does.
         backend.vcpu.track_clock().unwrap();
-        let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
+        let mut executor =
+            ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), false);
         let frame_address = match backend
             .vcpu
             .run()

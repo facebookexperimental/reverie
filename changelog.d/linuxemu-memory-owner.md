@@ -1,0 +1,1 @@
+- LinuxEmu loads, dispatches and checks tasks over an address-space owner, though its error type and some loader geometry still come from KVM.

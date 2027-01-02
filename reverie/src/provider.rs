@@ -119,6 +119,7 @@ pub use memory::UserAddress;
 pub use memory::UserLayout;
 pub use memory::UserMappingRun;
 pub use memory::UserMappingRuns;
+pub use memory::VforkLimits;
 pub use memory::WindowPage;
 pub use request::SyscallRequest;
 

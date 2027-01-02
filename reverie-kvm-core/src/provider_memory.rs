@@ -64,6 +64,10 @@ impl LentOperandMut for UserWriteAlias<'_> {
 pub struct ProviderMemory<'a>(pub &'a GuestMemory);
 
 impl reverie::provider::AddressSpaceOwner for GuestMemory {
+    const VFORK: reverie::provider::VforkLimits = reverie::provider::VforkLimits {
+        may_move_break: false,
+        may_create_threads: false,
+    };
     type Error = crate::Error;
     type View<'a> = ProviderMemory<'a>;
     type Weak = crate::memory::WeakGuestMemory;
@@ -93,17 +97,17 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn empty_like(&self) -> Result<Self> {
         GuestMemory::new(self.guest_base(), self.len())
     }
-    fn shares_parent(&self) -> bool {
-        self.shares_parent_address_space()
-    }
-    fn vfork_parent(&self) -> Option<Self> {
-        GuestMemory::vfork_parent(self)
+    fn is_borrowed(&self) -> bool {
+        self.has_vfork_parent()
     }
     fn abandon_vfork(&self) {
         self.abandon_vfork_changes();
     }
-    fn return_vfork(&self, user_start: u64) -> Result<bool> {
-        Ok(self.return_vfork_changes(user_start)?.is_some())
+    fn end_borrow(&self) -> Result<Option<Self>> {
+        let parent = GuestMemory::vfork_parent(self);
+        Ok(self
+            .return_vfork_changes(crate::bootstrap::BOOT_RESERVED_END)?
+            .and(parent))
     }
     fn observe_dispatch(&self, number: u64, args: &[u64; 6]) {
         #[cfg(any(test, feature = "test-support"))]
@@ -918,12 +922,7 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
             },
         )
     }
-    fn sync(
-        &self,
-        a: reverie::provider::UserAddress,
-        l: usize,
-        flags: i32,
-    ) -> Result<i64> {
+    fn sync(&self, a: reverie::provider::UserAddress, l: usize, flags: i32) -> Result<i64> {
         let p = self.physical(a, l as u64).ok_or_else(|| {
             crate::Error::HostIo(std::io::Error::other(
                 "the address is not a user address of this space",
@@ -957,10 +956,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
     fn set_identity_end(&self, backing: u64) {
         self.0.set_user_identity_end(backing);
     }
-    fn map_stack_window(
-        &self,
-        length: u64,
-    ) -> Result<reverie::provider::UserAddress> {
+    fn map_stack_window(&self, length: u64) -> Result<reverie::provider::UserAddress> {
         // The arena is shared, and installing windows writes through it.
         let mut memory = self.0.clone();
         crate::bootstrap::map_user_stack_window(&mut memory, length)
@@ -1026,12 +1022,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
     fn zero_storage(&self, s: u64, l: usize) -> Result<()> {
         self.0.zero_raw(s, l)
     }
-    fn map_storage(
-        &self,
-        s: u64,
-        l: u64,
-        p: reverie::provider::Permissions,
-    ) -> Result<()> {
+    fn map_storage(&self, s: u64, l: u64, p: reverie::provider::Permissions) -> Result<()> {
         self.0.map_user_permissions(s, l, p.readable, p.writable)
     }
     fn record_storage_file(&self, s: u64, l: u64, o: Option<u64>) {

@@ -157,7 +157,11 @@ impl ProcessBinding {
         *self.parent.lock().unwrap_or_else(|p| p.into_inner()) = parent;
     }
 
-    pub(super) fn rebind<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>, files: &Arc<Mutex<FileTableState>>) {
+    pub(super) fn rebind<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+        files: &Arc<Mutex<FileTableState>>,
+    ) {
         // Caller holds the authoritative file table and process transaction.
         let mut lifecycle = state
             .task_lifecycle
@@ -183,7 +187,11 @@ impl ProcessBinding {
 
 /// Record `state`'s image as process `key`'s (`ParentDeathState::images`),
 /// or that it has no file, under the lifecycle lock the caller holds.
-fn record_image<S: reverie::provider::AddressSpaceOwner>(lifecycle: &mut TaskLifecycleTable, key: ProcessKey, state: &LoadedStaticElf<S>) {
+fn record_image<S: reverie::provider::AddressSpaceOwner>(
+    lifecycle: &mut TaskLifecycleTable,
+    key: ProcessKey,
+    state: &LoadedStaticElf<S>,
+) {
     match &state.executable_file {
         Some(file) => lifecycle
             .parent_death
@@ -560,7 +568,10 @@ impl ProcessSignalRegistry {
     /// its guest-visible parent is the outside init that adopts orphans. An
     /// executor built from any other state leaves the reaper unknown, which
     /// keeps reparenting fail-closed.
-    pub(super) fn install_namespace_reaper<S: reverie::provider::AddressSpaceOwner>(&self, root: &LoadedStaticElf<S>) {
+    pub(super) fn install_namespace_reaper<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        root: &LoadedStaticElf<S>,
+    ) {
         if !root.is_traced_tree_root {
             return;
         }

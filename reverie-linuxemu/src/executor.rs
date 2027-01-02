@@ -32,7 +32,6 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use reverie::ExitStatus;
 use reverie::Signal;
-use reverie::provider::MappingRecords;
 use reverie::provider::Mappings;
 use reverie::provider::UserAddress;
 use reverie::provider::lifecycle::CallRecord;
@@ -56,6 +55,7 @@ use crate::elf::TASK_COMM_LEN;
 use crate::elf::initialize_regular_create_directory_policy;
 use crate::elf::load_static_elf_image_of;
 use crate::error::ErrorExt;
+#[cfg(test)]
 use crate::memory::AllocationCursors;
 use crate::memory::MMAP_BASE;
 #[cfg(test)]
@@ -67,6 +67,7 @@ use crate::provider_memory::GuestMemoryAccess;
 use crate::provider_memory::LentOperand;
 use crate::provider_memory::LentOperandMut;
 use crate::provider_memory::MapError;
+#[cfg(test)]
 use crate::provider_memory::ProviderMemory;
 use crate::provider_memory::RangeState;
 use crate::signal::DISABLED_ALTSTACK;
@@ -587,7 +588,8 @@ fn guest_host_address<M: GuestMemoryAccess<Error = crate::Error>>(
 /// base update (from `arch_prctl`) and the exit code (from `exit`/`exit_group`).
 /// This lets a Reverie tool's `tail_inject` drive the same guest-kernel that
 /// `reverie_kvm::KvmBackend::run_static_elf` uses directly.
-pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory> {
+pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory>
+{
     pub state: LoadedStaticElf<S>,
     task_generation: u64,
     process_generation: u64,
@@ -678,23 +680,18 @@ pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error = crate::Er
 /// always has them, since the loader sets them; a bare fixture gets the
 /// values `native_loaded_state` describes, installed on first use so later
 /// edits build on them.
+#[cfg(test)]
 fn cursors(memory: &GuestMemory) -> AllocationCursors {
-    if let Some(cursors) = memory.allocation_cursors() {
-        return cursors;
-    }
-    #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
-    {
-        let cursors = AllocationCursors {
+    memory.allocation_cursors().unwrap_or_else(|| {
+        let c = AllocationCursors {
             program_break: BOOT_RESERVED_END,
             mmap_base: BOOT_RESERVED_END + PAGE_SIZE,
             mmap_next: BOOT_RESERVED_END + PAGE_SIZE,
             mmap_limit: BOOT_RESERVED_END + 2 * PAGE_SIZE,
         };
-        memory.set_allocation_cursors(cursors);
-        cursors
-    }
-    #[cfg(not(any(test, feature = "test-support", feature = "native-test-support")))]
-    panic!("a memory with no allocation cursors was never loaded")
+        memory.set_allocation_cursors(c);
+        c
+    })
 }
 
 /// A memory's cursors in user addresses, with the fixture fallback.
@@ -782,9 +779,13 @@ const fn negative_errno(errno: libc::c_int) -> i64 {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
-pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf { native_loaded_state_for(cwd) }
+pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
+    native_loaded_state_for(cwd)
+}
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
-pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(cwd: &std::path::Path) -> LoadedStaticElf<S> {
+pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(
+    cwd: &std::path::Path,
+) -> LoadedStaticElf<S> {
     let private_copy_gate = PrivateCopyGate::default();
     // As a loaded guest's (`load_static_elf`).
     mapping_list::comparison_probe();
@@ -896,9 +897,13 @@ pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(cwd: &st
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_state(cwd: &std::path::Path) -> LoadedStaticElf { test_state_for(cwd) }
+pub fn test_state(cwd: &std::path::Path) -> LoadedStaticElf {
+    test_state_for(cwd)
+}
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_state_for<S: reverie::provider::AddressSpaceOwner>(cwd: &std::path::Path) -> LoadedStaticElf<S> {
+pub fn test_state_for<S: reverie::provider::AddressSpaceOwner>(
+    cwd: &std::path::Path,
+) -> LoadedStaticElf<S> {
     let mut state = native_loaded_state_for(cwd);
     state.children = ChildWaitContext::test_root();
     state
@@ -49144,8 +49149,10 @@ mod child_panic_owner_tests {
         // join route. This constructs terminal fork outcomes; it does not run
         // a guest or inject a Tool callback into the fork execution loop.
         for route in ["discard", "blocking", "pending", "completed", "transferred"] {
-            let mut leader =
-                ElfExecutor::<GuestMemory>::new(native_loaded_state(std::path::Path::new("/")), false);
+            let mut leader = ElfExecutor::<GuestMemory>::new(
+                native_loaded_state(std::path::Path::new("/")),
+                false,
+            );
             let mut worker = leader.thread_child(7).unwrap();
             let global = Arc::new(());
             let run = crate::failure::RunFailure::new(&global);

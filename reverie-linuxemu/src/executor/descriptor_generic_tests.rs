@@ -1728,7 +1728,10 @@ fn fadvise64_matches_native_for_host_backed_descriptors() {
     let fixtures: Vec<(&str, std::fs::File)> = vec![
         ("regular file", opened(&regular_path, libc::O_RDWR)),
         ("write-only file", opened(&regular_path, libc::O_WRONLY)),
-        ("directory", opened(&root.0, libc::O_RDONLY | libc::O_DIRECTORY)),
+        (
+            "directory",
+            opened(&root.0, libc::O_RDONLY | libc::O_DIRECTORY),
+        ),
         ("O_PATH", opened(&regular_path, libc::O_PATH)),
         ("pipe read end", pipe_reader),
         (
@@ -1737,8 +1740,14 @@ fn fadvise64_matches_native_for_host_backed_descriptors() {
         ),
         // SAFETY: each creation call below takes only scalar flags (and, for
         // signalfd, the live mask above) and returns a new descriptor.
-        ("eventfd", created(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }, "eventfd")),
-        ("epoll", created(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }, "epoll")),
+        (
+            "eventfd",
+            created(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }, "eventfd"),
+        ),
+        (
+            "epoll",
+            created(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }, "epoll"),
+        ),
         (
             "signalfd",
             created(
@@ -1761,10 +1770,22 @@ fn fadvise64_matches_native_for_host_backed_descriptors() {
             ),
         ),
         ("memfd", syncfs_memfd("fadvise-ordinary")),
-        ("inotify", created(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }, "inotify")),
-        ("/dev/zero", opened(std::path::Path::new("/dev/zero"), libc::O_RDONLY)),
-        ("/dev/null", opened(std::path::Path::new("/dev/null"), libc::O_RDWR)),
-        ("/dev/urandom", opened(std::path::Path::new("/dev/urandom"), libc::O_RDONLY)),
+        (
+            "inotify",
+            created(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }, "inotify"),
+        ),
+        (
+            "/dev/zero",
+            opened(std::path::Path::new("/dev/zero"), libc::O_RDONLY),
+        ),
+        (
+            "/dev/null",
+            opened(std::path::Path::new("/dev/null"), libc::O_RDWR),
+        ),
+        (
+            "/dev/urandom",
+            opened(std::path::Path::new("/dev/urandom"), libc::O_RDONLY),
+        ),
         (
             "native /proc/self/status",
             opened(std::path::Path::new("/proc/self/status"), libc::O_RDONLY),
@@ -1776,14 +1797,28 @@ fn fadvise64_matches_native_for_host_backed_descriptors() {
         assert!(guest >= 0, "{label}: {guest}");
         for (row, offset, length, advice) in fadvise_argument_rows() {
             assert_eq!(
-                fadvise_guest(&mut memory, &mut state, guest as u64, offset, length, advice),
+                fadvise_guest(
+                    &mut memory,
+                    &mut state,
+                    guest as u64,
+                    offset,
+                    length,
+                    advice
+                ),
                 fadvise_native(native.as_raw_fd() as u64, offset, length, advice),
                 "{label}, {row} (offset {offset:#x}, length {length:#x}, advice {advice:#x})"
             );
         }
         // Only the low int word of the descriptor counts, on both sides.
         assert_eq!(
-            fadvise_guest(&mut memory, &mut state, (1_u64 << 32) | guest as u64, 0, 0, 0),
+            fadvise_guest(
+                &mut memory,
+                &mut state,
+                (1_u64 << 32) | guest as u64,
+                0,
+                0,
+                0
+            ),
             fadvise_native((1_u64 << 32) | native.as_raw_fd() as u64, 0, 0, 0),
             "{label}, descriptor with high bits"
         );
@@ -1818,7 +1853,12 @@ fn fadvise64_matches_native_for_guest_created_descriptors() {
     let mut state = test_state(&root.0);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     assert_eq!(
-        syscall_result(&mut memory, &mut state, libc::SYS_pipe2, [0x300, 0, 0, 0, 0, 0]),
+        syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_pipe2,
+            [0x300, 0, 0, 0, 0, 0]
+        ),
         0
     );
     let mut pipe = [0_u8; 8];
@@ -1833,8 +1873,16 @@ fn fadvise64_matches_native_for_guest_created_descriptors() {
     let [native_pipe, _writer] = pipe_fionread_host_pipe();
     let native_proc = std::fs::File::open("/proc/self/status").unwrap();
     for (label, guest, native) in [
-        ("guest pipe", guest_pipe as u64, native_pipe.as_raw_fd() as u64),
-        ("guest /proc/self/status", guest_proc as u64, native_proc.as_raw_fd() as u64),
+        (
+            "guest pipe",
+            guest_pipe as u64,
+            native_pipe.as_raw_fd() as u64,
+        ),
+        (
+            "guest /proc/self/status",
+            guest_proc as u64,
+            native_proc.as_raw_fd() as u64,
+        ),
     ] {
         for (row, offset, length, advice) in fadvise_argument_rows() {
             assert_eq!(

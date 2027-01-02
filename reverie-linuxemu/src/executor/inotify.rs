@@ -154,7 +154,10 @@ pub(super) fn inotify_fionread<M: GuestMemoryAccess<Error = crate::Error>>(
     0
 }
 
-pub(super) fn inotify_init1<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, raw_flags: u64) -> i64 {
+pub(super) fn inotify_init1<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    raw_flags: u64,
+) -> i64 {
     // SYSCALL_DEFINE1(inotify_init1, int, flags) consumes the low int word.
     let flags = raw_flags as libc::c_int;
     if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
@@ -193,7 +196,10 @@ fn inotify_add_watch_preflight(host_fd: RawFd, mask: u32, valid: libc::c_int) ->
     }
 }
 
-pub(super) fn inotify_add_watch<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn inotify_add_watch<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -247,7 +253,10 @@ pub(super) fn inotify_add_watch<M: GuestMemoryAccess<Error = crate::Error>, S: r
     }
 }
 
-pub(super) fn inotify_rm_watch<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn inotify_rm_watch<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };

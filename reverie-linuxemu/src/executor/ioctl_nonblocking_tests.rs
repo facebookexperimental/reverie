@@ -116,7 +116,11 @@ fn ioctl_fionbio_reads_one_int_and_changes_only_nonblocking() {
     let mut f = FionbioFixture::new();
     assert!(f.root.0.starts_with(std::env::temp_dir()));
     assert!(f.executor.state.files[&1].metadata().unwrap().is_file());
-    assert_eq!(f.flags(1), libc::O_WRONLY, "the capture pipe, not its carrier");
+    assert_eq!(
+        f.flags(1),
+        libc::O_WRONLY,
+        "the capture pipe, not its carrier"
+    );
     assert_eq!(
         f.call(
             libc::SYS_fcntl,

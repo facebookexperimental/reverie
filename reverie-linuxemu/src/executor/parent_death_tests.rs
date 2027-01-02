@@ -438,7 +438,8 @@ fn pdeath_signal_zero_covers_group_exec_empty_and_ignored_batches() {
     for image_replaced in [false, true] {
         for ignored in [false, true] {
             let root = TestDir::new();
-            let mut leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
+            let mut leader =
+                cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
             let _run = pdeath_adopt(&leader);
             let mut creator = leader.thread_child(2).unwrap();
             let mut sibling = leader.thread_child(4).unwrap();
@@ -738,7 +739,8 @@ fn pdeath_pipe_chld_ignore_and_standard_coalescing_preserve_first_siginfo() {
     for signal in [libc::SIGPIPE, libc::SIGCHLD, libc::SIGWINCH, libc::SIGUSR1] {
         for ignored in [false, true] {
             let root = TestDir::new();
-            let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
+            let leader =
+                cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
             let _run = pdeath_adopt(&leader);
             let mut creator = leader.thread_child(2).unwrap();
             let mut child = creator.fork_child(3, false, false).unwrap();
@@ -988,7 +990,8 @@ fn pdeath_ignored_generation_obeys_mask_observer_and_real_disposition_transition
             for observed in [false, true] {
                 for handler_before_publication in [false, true] {
                     let root = TestDir::new();
-                    let leader = cleanup.executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
+                    let leader = cleanup
+                        .executor(ElfExecutor::<GuestMemory>::new(test_state(&root.0), true));
                     let _run = pdeath_adopt(&leader);
                     let mut creator = leader.thread_child(2).unwrap();
                     let mut child = creator.fork_child(3, false, false).unwrap();

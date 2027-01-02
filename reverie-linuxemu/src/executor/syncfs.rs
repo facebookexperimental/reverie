@@ -7,7 +7,11 @@
 // directories, pipes, sockets and nonreserved memfds use Linux syncfs, including
 // its exact writeback errno. Private synthetic storage and captured output stay
 // unsupported (ENOSYS); their host filesystem is not the guest filesystem.
-pub(super) fn sync_filesystem<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, raw_fd: u64, capture_output: bool) -> i64 {
+pub(super) fn sync_filesystem<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    raw_fd: u64,
+    capture_output: bool,
+) -> i64 {
     // fs/sync.c's SYSCALL_DEFINE1(syncfs, int, fd) consumes the low int word;
     // fdget excludes O_PATH before performing any filesystem operation.
     let fd = raw_fd as libc::c_int;

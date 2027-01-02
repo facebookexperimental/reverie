@@ -39,13 +39,13 @@ pub use reverie::Errno;
 pub use reverie::UnsupportedOperation;
 pub use reverie::UnsupportedRefusal;
 
+#[cfg(test)]
 use crate::GuestMemory;
 use crate::credentials::LauncherIdentity;
 use crate::elf::LoadedStaticElf;
 use crate::elf::STACK_LIMIT;
 use crate::elf::TASK_COMM_LEN;
 use crate::provider_memory::GuestMemoryAccess;
-use crate::provider_memory::ProviderMemory;
 
 /// Which kind of run an [`ExtensionTable`] composes.
 ///
@@ -563,20 +563,32 @@ pub struct ExtensionCtx<'a> {
     state: &'a mut dyn ExtensionState,
 }
 
+pub(crate) struct ExtensionCopies<'a> {
+    pub read_exact: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<()>,
+    pub copy_from: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<usize>,
+    pub write_exact: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+    pub copy_to: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+    pub copy_to_prefix: &'a dyn Fn(u64, &[u8]) -> crate::Result<usize>,
+    pub put_i32: &'a dyn Fn(u64, i32) -> crate::Result<()>,
+    pub put_u64: &'a dyn Fn(u64, u64) -> crate::Result<()>,
+}
 impl<'a> ExtensionCtx<'a> {
     pub(crate) fn new<S: reverie::provider::AddressSpaceOwner>(
-        read_exact: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<()>,
-        copy_from: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<usize>,
-        write_exact: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
-        copy_to: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
-        copy_to_prefix: &'a dyn Fn(u64, &[u8]) -> crate::Result<usize>,
-        put_i32: &'a dyn Fn(u64, i32) -> crate::Result<()>,
-        put_u64: &'a dyn Fn(u64, u64) -> crate::Result<()>,
+        copies: ExtensionCopies<'a>,
         state: &'a mut LoadedStaticElf<S>,
         slot: ExtensionSlotId,
         number: u64,
         args: [u64; 6],
     ) -> Option<Self> {
+        let ExtensionCopies {
+            read_exact,
+            copy_from,
+            write_exact,
+            copy_to,
+            copy_to_prefix,
+            put_i32,
+            put_u64,
+        } = copies;
         let pid = state.pid;
         let tid = state.tid;
         let pgid = state.pgid;
@@ -906,7 +918,10 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 /// Answers `number` from `state`'s extension table, or `None` when
 /// no extension registered it. Called only from the core dispatch's
 /// default arm, so a core arm always wins over an extension.
-pub(crate) fn execute_extension_syscall<O: reverie::provider::AddressSpaceOwner<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(crate) fn execute_extension_syscall<
+    O: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &O,
     state: &mut LoadedStaticElf<S>,
     number: u64,
@@ -925,7 +940,21 @@ pub(crate) fn execute_extension_syscall<O: reverie::provider::AddressSpaceOwner<
     let copy_to_prefix = |a, s: &[u8]| view.copy_to_user_prefix(a, s);
     let put_i32 = |a, v| view.put_user_i32(a, v);
     let put_u64 = |a, v| view.put_user_u64(a, v);
-    let mut ctx = ExtensionCtx::new(&read_exact, &copy_from, &write_exact, &copy_to, &copy_to_prefix, &put_i32, &put_u64, state, slot, number, *args)?;
+    let mut ctx = ExtensionCtx::new(
+        ExtensionCopies {
+            read_exact: &read_exact,
+            copy_from: &copy_from,
+            write_exact: &write_exact,
+            copy_to: &copy_to,
+            copy_to_prefix: &copy_to_prefix,
+            put_i32: &put_i32,
+            put_u64: &put_u64,
+        },
+        state,
+        slot,
+        number,
+        *args,
+    )?;
     Some(handler(&mut ctx))
 }
 
@@ -1053,7 +1082,10 @@ mod tests {
             .value
     }
 
-    fn set_slot_value<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, value: i64) {
+    fn set_slot_value<S: reverie::provider::AddressSpaceOwner>(
+        state: &mut LoadedStaticElf<S>,
+        value: i64,
+    ) {
         state.extensions[0]
             .as_deref_mut()
             .expect("slot is populated")

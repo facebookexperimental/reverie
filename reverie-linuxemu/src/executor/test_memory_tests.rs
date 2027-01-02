@@ -149,7 +149,11 @@ impl TestMemory {
     }
     /// Backing a whole image load can use: identity from zero, unlike the
     /// windowed default the handler cases rely on.
-    fn for_loading() -> Self { let mut m=Self::new(); m.geometry=(0,64*1024*1024); m }
+    fn for_loading() -> Self {
+        let mut m = Self::new();
+        m.geometry = (0, 64 * 1024 * 1024);
+        m
+    }
 
     fn end(&self) -> u64 {
         self.base + (TEST_PAGES as u64) * PAGE_SIZE
@@ -1276,10 +1280,16 @@ impl reverie::provider::Mappings for TestMemory {
         if self.offset(a.get(), b.len()).is_err() {
             // Arena backing, through a window or identity.
             let windows = self.lock().windows.clone();
-            let backing = windows.iter().find(|w| a.get() >= w.2 && a.get() + b.len() as u64 <= w.3)
+            let backing = windows
+                .iter()
+                .find(|w| a.get() >= w.2 && a.get() + b.len() as u64 <= w.3)
                 .map(|w| w.0 + a.get() - w.2)
-                .or_else(|| (a.get() >= self.geometry.0 && a.get() + b.len() as u64 <= self.geometry.1).then_some(a.get()));
-            return backing.is_some_and(|s| reverie::provider::Arena::write_storage(self, s, b).is_ok());
+                .or_else(|| {
+                    (a.get() >= self.geometry.0 && a.get() + b.len() as u64 <= self.geometry.1)
+                        .then_some(a.get())
+                });
+            return backing
+                .is_some_and(|s| reverie::provider::Arena::write_storage(self, s, b).is_ok());
         }
         let _s = self.lock();
         self.copy_out(a.get(), b);
@@ -1651,7 +1661,9 @@ impl reverie::provider::Arena for TestMemory {
     }
     fn map_stack_window(&self, l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
         let user = (1_u64 << 47) - l;
-        self.lock().windows.push((self.backing_end() - l, self.backing_end(), user, user + l));
+        self.lock()
+            .windows
+            .push((self.backing_end() - l, self.backing_end(), user, user + l));
         Ok(reverie::provider::UserAddress::new(user))
     }
     fn watch_stack_window(&self) {
@@ -1661,14 +1673,33 @@ impl reverie::provider::Arena for TestMemory {
         self.lock().watched = false;
     }
     fn map_identity(&self, s: u64, l: u64, a: bool) -> Result<(), crate::Error> {
-        self.map_storage(s, l, reverie::provider::Permissions { readable: a, writable: a })
+        self.map_storage(
+            s,
+            l,
+            reverie::provider::Permissions {
+                readable: a,
+                writable: a,
+            },
+        )
     }
     fn protect_storage(&self, s: u64, l: u64, p: u8) -> Result<(), crate::Error> {
-        self.map_storage(s, l, reverie::provider::Permissions { readable: p & 1 != 0, writable: p & 2 != 0 })
+        self.map_storage(
+            s,
+            l,
+            reverie::provider::Permissions {
+                readable: p & 1 != 0,
+                writable: p & 2 != 0,
+            },
+        )
     }
-    fn install_cursors(&self, c: reverie::provider::Cursors) { self.lock().cursors = Some(c); }
+    fn install_cursors(&self, c: reverie::provider::Cursors) {
+        self.lock().cursors = Some(c);
+    }
     fn boot_map(&self) -> reverie::provider::BootMap {
-        reverie::provider::BootMap { reserved_end: self.backing_base() + 1024 * 1024, scratch: [(0, 0); 2] }
+        reverie::provider::BootMap {
+            reserved_end: self.backing_base() + 1024 * 1024,
+            scratch: [(0, 0); 2],
+        }
     }
     fn clear_access(&self) {
         let mut s = self.lock();
@@ -2117,8 +2148,7 @@ fn the_loader_runs_on_the_test_memory() {
 fn an_executor_can_own_the_second_memory() {
     let directory = std::env::temp_dir();
     let memory = TestMemory::new();
-    let mut executor =
-        ElfExecutor::<TestMemory>::new(test_state_for(&directory), false);
+    let mut executor = ElfExecutor::<TestMemory>::new(test_state_for(&directory), false);
     executor.address_space = Some(memory.clone());
     assert!(executor.address_space.is_some());
     drop(executor);
@@ -2128,16 +2158,21 @@ fn an_executor_can_own_the_second_memory() {
 
 #[test]
 fn memory_independent_facts_answer_over_the_second_memory() {
-    let executor =
-        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
     assert!(executor.signal_sets(executor.state.tid).is_ok());
     assert!(executor.descriptor_status(-1).is_err());
-    assert!(executor
-        .link_path(executor.state.tid, reverie::PathLink::Descriptor(-1))
-        .is_err());
+    assert!(
+        executor
+            .link_path(executor.state.tid, reverie::PathLink::Descriptor(-1))
+            .is_err()
+    );
 }
 
 impl reverie::provider::AddressSpaceOwner for TestMemory {
+    const VFORK: reverie::provider::VforkLimits = reverie::provider::VforkLimits {
+        may_move_break: false,
+        may_create_threads: false,
+    };
     type Error = crate::Error;
     type View<'a> = Self;
     type Weak = (std::sync::Weak<TestShared>, u64, (u64, u64));
@@ -2151,9 +2186,29 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         (Arc::downgrade(&self.inner), self.base, self.geometry)
     }
     type Deferred<'a> = ();
-    fn rebind_from(&mut self, other: &Self) { *self = other.clone(); }
+    fn rebind_from(&mut self, other: &Self) {
+        *self = other.clone();
+    }
     fn defer_notifications(&self) {}
-    fn empty_like(&self) -> crate::Result<Self> { Ok(Self::new()) }
+    fn empty_like(&self) -> crate::Result<Self> {
+        let mut m = Self::new();
+        m.base = self.base;
+        m.geometry = self.geometry;
+        Ok(m)
+    }
+    fn capture_failure(&self, error: crate::Error) -> crate::Error {
+        error
+    }
+    fn is_borrowed(&self) -> bool {
+        false
+    }
+    fn abandon_vfork(&self) {}
+    fn end_borrow(&self) -> crate::Result<Option<Self>> {
+        Ok(None)
+    }
+    fn pending_failure(&self) -> Option<crate::Error> {
+        None
+    }
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
             inner: weak.0.upgrade()?,
@@ -2178,13 +2233,37 @@ fn another_processs_map_answers_over_the_second_memory() {
     other.address_space = Some(other_memory.clone());
     other.record_address_space();
     assert!(executor.memory_map(&memory, other.state.tid).is_ok());
-    assert!(executor.memory_map_overlaps(&memory, other.state.tid, 0, 1).is_ok());
+    assert!(
+        executor
+            .memory_map_overlaps(&memory, other.state.tid, 0, 1)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_processs_observer_leaves_when_its_last_task_goes() {
+    let executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let mut state = test_state_for(&std::env::temp_dir());
+    state.pid = executor.state.pid + 40;
+    state.tid = state.pid;
+    state.pgid = state.pid;
+    state.task_lifecycle = executor.state.task_lifecycle.clone();
+    state.address_spaces = executor.state.address_spaces.clone();
+    let mut other = ElfExecutor::<TestMemory>::new(state, false);
+    // Held past the exit, so only the exit can take the record away.
+    let memory = TestMemory::new();
+    other.address_space = Some(memory.clone());
+    other.record_address_space();
+    let records = executor.state.address_spaces.clone();
+    assert_eq!(records.lock().unwrap().0.len(), 1);
+    drop(other);
+    assert!(records.lock().unwrap().0.is_empty());
+    drop(memory);
 }
 
 #[test]
 fn binding_the_second_memory_records_its_observer() {
-    let mut executor =
-        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let mut executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
     let memory = TestMemory::new();
     executor.bind_address_space(&memory);
     assert_eq!(executor.state.address_spaces.lock().unwrap().0.len(), 1);
@@ -2193,8 +2272,7 @@ fn binding_the_second_memory_records_its_observer() {
 
 #[test]
 fn forking_and_validation_memory_work_over_the_second_memory() {
-    let executor =
-        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
     let child = executor.fork_child(2, false, false).unwrap();
     assert_eq!(child.state.pid, 2);
     assert!(child.address_space.is_none());
@@ -2206,12 +2284,12 @@ fn forking_and_validation_memory_work_over_the_second_memory() {
 #[test]
 fn the_second_memory_has_no_vfork_parent() {
     let memory = TestMemory::new();
-    assert!(memory.vfork_parent().is_none());
+    assert!(!memory.is_borrowed());
     let parent = GuestMemory::new(0, 1024 * 1024).unwrap();
     let copy = parent.snapshot_sharing_address_space().unwrap();
-    assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_some());
+    assert!(reverie::provider::AddressSpaceOwner::is_borrowed(&copy));
     reverie::provider::AddressSpaceOwner::abandon_vfork(&copy);
-    assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_none());
+    assert!(!reverie::provider::AddressSpaceOwner::is_borrowed(&copy));
 }
 
 #[test]
@@ -2219,14 +2297,9 @@ fn a_whole_image_loads_on_the_second_memory() {
     use reverie::provider::Mappings as _;
     let mut memory = TestMemory::for_loading();
     let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
-    let loaded = crate::elf::load_static_elf(
-        &mut memory,
-        &image,
-        &["second"],
-        &[],
-        &std::env::temp_dir(),
-    )
-    .unwrap();
+    let loaded =
+        crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir())
+            .unwrap();
     assert_eq!(loaded.entry_point, 0x20_0000);
     assert!(loaded.stack_pointer > (1_u64 << 47) - crate::elf::STACK_LIMIT);
     let cursors = memory.cursors().expect("the loader installed cursors");
@@ -2235,14 +2308,20 @@ fn a_whole_image_loads_on_the_second_memory() {
     let s = memory.lock();
     assert_eq!(&s.arena[&0x20_0000][..2], &[0x90, 0xf4]);
     assert!(s.watched, "the stack window is watched");
-    assert!(s.windows.len() >= 2, "mapping and stack windows: {:?}", s.windows);
+    assert!(
+        s.windows.len() >= 2,
+        "mapping and stack windows: {:?}",
+        s.windows
+    );
 }
 
 #[test]
 fn dispatch_runs_on_the_loaded_second_memory() {
     let mut memory = TestMemory::for_loading();
     let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
-    let mut state = crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir()).unwrap();
+    let mut state =
+        crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir())
+            .unwrap();
     // brk(0) is a layout call, so it runs under the transaction too.
     let request = crate::SyscallRequest::new(libc::SYS_brk as u64, [0; 6]);
     match execute_basic_syscall(&mut memory, &mut state, &request) {
@@ -2250,16 +2329,24 @@ fn dispatch_runs_on_the_loaded_second_memory() {
         _ => panic!("brk(0) did not continue on the second memory"),
     }
     let request = crate::SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
-    assert!(matches!(execute_basic_syscall(&mut memory, &mut state, &request), SyscallAction::Continue { .. }));
+    assert!(matches!(
+        execute_basic_syscall(&mut memory, &mut state, &request),
+        SyscallAction::Continue { .. }
+    ));
 }
 
 #[test]
 fn checked_dispatch_runs_on_the_loaded_second_memory() {
     let mut memory = TestMemory::for_loading();
     let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
-    let state = crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir()).unwrap();
+    let state =
+        crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir())
+            .unwrap();
     let expected = state.mm.heap_base;
     let mut executor = ElfExecutor::<TestMemory>::new(state, false);
     let request = crate::SyscallRequest::new(libc::SYS_brk as u64, [0; 6]);
-    assert_eq!(executor.execute_checked(&request, &memory).unwrap() as u64, expected);
+    assert_eq!(
+        executor.execute_checked(&request, &memory).unwrap() as u64,
+        expected
+    );
 }

@@ -728,7 +728,11 @@ fn terminal_open_answer<S: reverie::provider::AddressSpaceOwner>(state: &mut Loa
     Some(negative_errno(libc::ENOSYS))
 }
 
-fn terminal_refused_before_open<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, stat: &libc::stat, flags: u64) -> bool {
+fn terminal_refused_before_open<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    stat: &libc::stat,
+    flags: u64,
+) -> bool {
     // /dev/tty (5,0) lets the host open decide: the kernel answers ENXIO
     // with no controlling terminal, and an inherited one is still refused
     // by name on the opened object.

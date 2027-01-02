@@ -517,7 +517,10 @@ impl TaskLifecycleTable {
         generation
     }
 
-    pub(crate) fn register_child<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> u64 {
+    pub(crate) fn register_child<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>,
+    ) -> u64 {
         let generation = self.register_with_signals(
             state.tid,
             state.pid,
@@ -529,7 +532,10 @@ impl TaskLifecycleTable {
         generation
     }
 
-    pub(crate) fn ensure_registered_task<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> u64 {
+    pub(crate) fn ensure_registered_task<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>,
+    ) -> u64 {
         let generation = self.ensure_registered(state.tid, state.pid, state.pgid, state.dumpable);
         self.signal_targets
             .insert(state.tid, state.thread_signals.downgrade());
@@ -872,6 +878,11 @@ impl TaskLifecycleTable {
 
     pub fn get(&self, tid: i32) -> Option<TaskLifecycleState> {
         self.tasks.get(&tid).copied()
+    }
+    pub(crate) fn has_process(&self, tgid: i32, generation: u64) -> bool {
+        self.tasks
+            .values()
+            .any(|t| t.tgid == tgid && t.process_generation == generation)
     }
 
     /// The (effective, permitted, inheritable) sets a foreign
@@ -2734,16 +2745,13 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 // TODO-HUMAN-REVIEW(PR-92): Review script loading and executable resolution.
 /// Loads `image` as exec'd by the filename `argv[0]`; see
 /// [`load_static_elf_with_execfn`].
-pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner>(
+pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     image: &[u8],
     argv: &[&str],
     envp: &[&str],
     cwd: &Path,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     load_static_elf_with_execfn(memory, image, None, argv, envp, cwd)
 }
 
@@ -2753,17 +2761,14 @@ where
 /// script keeps it: for a script Linux still records the script's filename
 /// there, not the interpreter's. Given explicitly, it is also the script's
 /// own argument after the interpreter (bprm->interp), whatever `argv[0]` is.
-pub fn load_static_elf_with_execfn<S: reverie::provider::AddressSpaceOwner>(
+pub fn load_static_elf_with_execfn<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
     argv: &[&str],
     envp: &[&str],
     cwd: &Path,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     load_image_of(
         memory,
         image,
@@ -2855,7 +2860,7 @@ pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
 /// execing task's: the loader takes a duplicate of its working-directory
 /// handle and never reopens the directory by its recorded path.
 #[allow(clippy::too_many_arguments)]
-pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner>(
+pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     image: &[u8],
     executable_file: Option<Arc<File>>,
@@ -2865,10 +2870,7 @@ pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner>(
     envp: &[&str],
     fs_context: &FsContext,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     let loaded = load_image_of(
         memory,
         image,
@@ -2892,7 +2894,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_image_of<S: reverie::provider::AddressSpaceOwner>(
+fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     image: &[u8],
     executable_file: Option<Arc<File>>,
@@ -2902,10 +2904,7 @@ fn load_image_of<S: reverie::provider::AddressSpaceOwner>(
     envp: &[&str],
     cwd: CwdSource<'_>,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     initialize_regular_create_directory_policy()?;
     // Fix the host core_pattern before the first image runs (`core_dump`).
     crate::core_dump::host_core_pattern();
@@ -2935,16 +2934,13 @@ where
 
 /// Loads the image read from `file` as exec'd by the filename `argv[0]`; see
 /// [`load_static_elf_file_with_execfn`].
-pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner>(
+pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     file: File,
     argv: &[&str],
     envp: &[&str],
     cwd: &Path,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     load_static_elf_file_with_execfn(memory, file, None, argv, envp, cwd)
 }
 
@@ -2960,17 +2956,14 @@ where
 /// names it, by `execfn` as given, not by the path `file` resolves to; with
 /// no `execfn`, the path of `file` is the filename it is named by, as a
 /// native exec of that file under any `argv[0]` names it.
-pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner>(
+pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     file: File,
     execfn: Option<&[u8]>,
     argv: &[&str],
     envp: &[&str],
     cwd: &Path,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     load_static_elf_file_composed(
         memory,
         file,
@@ -3160,7 +3153,7 @@ fn read_file_image(file: &File) -> std::io::Result<Vec<u8>> {
 /// passes it to a `#!` interpreter (bprm->interp): the exec filename, then
 /// each interpreter's name as its script's `#!` line gives it. `None` keeps
 /// the older rule: the retained file's path, else `argv[0]` resolved.
-fn load_executable<S: reverie::provider::AddressSpaceOwner>(
+fn load_executable<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
@@ -3172,10 +3165,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner>(
     executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-) -> Result<LoadedStaticElf<S>>
-where
-    S: reverie::provider::AddressSpaceOwner<Error = Error>,
-{
+) -> Result<LoadedStaticElf<S>> {
     // A vfork child that shares its parent's stack-window record
     // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
     // before anything can fail. Planning refuses an image before the loader
@@ -3490,10 +3480,7 @@ where
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
     // it; identity addresses are already physical.
-    begin_image(
-        &view,
-        &boot,
-    )?;
+    begin_image(&view, &boot)?;
     install_arena(&view, &arena)?;
     match &pie_window {
         Some(window) => install_segments(
@@ -3523,10 +3510,7 @@ where
             )?;
         }
         if let Some(gap) = layout.reserved_gap() {
-            reserve_vdso_gap(
-                &view,
-                mmap_window.physical(gap.end),
-            )?;
+            reserve_vdso_gap(&view, mmap_window.physical(gap.end))?;
         }
     }
 
@@ -3539,22 +3523,13 @@ where
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
         view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)?;
     }
-    view.reserve_backing(
-        stack_start,
-        STACK_LIMIT,
-        reverie::provider::Reserved::Stack,
-    )?;
-    let stack_window =
-        view.map_stack_window(STACK_LIMIT)?;
+    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack)?;
+    let stack_window = view.map_stack_window(STACK_LIMIT)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
     assert_eq!(stack_window.get(), layout.stack().start);
-    write_user_stack(
-        &view,
-        stack.pointer(),
-        stack.bytes(),
-    )?;
+    write_user_stack(&view, stack.pointer(), stack.bytes())?;
     let (stack_pointer, auxv) = (stack.pointer(), stack.auxv().to_vec());
     let stack_executable = elf.stack_executable();
     // The stack's mapping as Linux's setup_arg_pages makes it: read-write,
@@ -3568,9 +3543,7 @@ where
     )?;
     // The window as this image starts with it: from here on, every change to
     // it is counted (`GuestMemory::user_stack_window_pages`).
-    reverie::provider::Arena::watch_stack_window(
-        &view,
-    );
+    reverie::provider::Arena::watch_stack_window(&view);
     let program_break = layout.main().start_brk();
     // The cursors speak user addresses, as the layout does; a memory that
     // stores another kind translates them itself.

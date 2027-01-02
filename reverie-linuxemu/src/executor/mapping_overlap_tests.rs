@@ -729,7 +729,10 @@ fn seeded_spaces(work: bool) -> Seen {
                 check(&executor, &memory, &arenas, &mut seen, work, &context);
             }
             let child_memory = memory.snapshot().unwrap();
-            ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
+            ElfExecutor::<GuestMemory>::inherit_mappings_in_forked_child(&ProviderMemory(
+                &child_memory,
+            ))
+            .unwrap();
             let child = executor
                 .fork_child(executor.state.pid + 40, false, false)
                 .unwrap();

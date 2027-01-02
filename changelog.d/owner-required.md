@@ -1,0 +1,1 @@
+- `Arena::boot_map` and the owner failure and vfork methods are required, so a memory cannot lose that state silently.
