@@ -342,6 +342,7 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
             if let Some(successor) = &bootstrap.successor {
                 let _ = BOOTSTRAP_SUCCESSOR.set(successor.clone());
             }
+            #[cfg(feature = "coordinator-rpc")]
             if let Some(life) = bootstrap.lifecycle {
                 let table = crate::r#unsafe::map_lifecycle_table(life.table_fd)?;
                 crate::fork::lifecycle_table::install(table, life.pipe_fd)?;
@@ -351,6 +352,13 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
                 if life.root {
                     crate::fork::lifecycle_table::adopt_root();
                 }
+            }
+            #[cfg(not(feature = "coordinator-rpc"))]
+            if bootstrap.lifecycle.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "lifecycle table needs coordinator-rpc",
+                ));
             }
             Ok(Some(bootstrap))
         }

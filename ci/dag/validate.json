@@ -181,7 +181,7 @@
       "labels": [
         "full"
       ],
-      "cmd": "rust-script --test scripts/unsafe-census.rs && ./scripts/unsafe-census.rs check --base auto && ./scripts/unsafe-census.rs compare-cargo-metadata && source scripts/stable-features.sh && ./scripts/unsafe-census.rs compare-dep-info --check-target reverie-liteinst/extract-harness=aarch64-unknown-linux-gnu --skip-workspace 'reverie-proc-grammar/fuzz=cargo-fuzz targets, built with nightly and libFuzzer, with no tracked lockfile' --extra-pass \".=--workspace --features ${STABLE_FEATURES_REGULAR// /,}\" --extra-pass '.=-p reverie-ptrace --lib --target aarch64-unknown-linux-gnu' && bash scripts/unsafe-census-test.sh",
+      "cmd": "rust-script --test scripts/unsafe-census.rs && ./scripts/unsafe-census.rs check --base auto && ./scripts/unsafe-census.rs compare-cargo-metadata && source scripts/stable-features.sh && ./scripts/unsafe-census.rs compare-dep-info --check-target reverie-liteinst/extract-harness=aarch64-unknown-linux-gnu --skip-workspace 'reverie-proc-grammar/fuzz=cargo-fuzz targets, built with nightly and libFuzzer, with no tracked lockfile' --extra-pass \".=--workspace --features ${STABLE_FEATURES_REGULAR// /,}\" --extra-pass '.=-p reverie-ptrace --lib --target aarch64-unknown-linux-gnu' --extra-pass '.=-p reverie-inguest --lib' --extra-pass '.=-p reverie-inguest --lib --no-default-features' && bash scripts/unsafe-census-test.sh",
       "deps": [],
       "env": {
         "PKG_CONFIG_ALLOW_CROSS": "1"

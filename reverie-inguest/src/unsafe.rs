@@ -678,7 +678,7 @@ unsafe extern "C" fn report_installation_trap(
 /// `base` must hold one table, be writable by every process in the run,
 /// and outlive them all.
 #[cfg(any(
-    test,
+    all(test, feature = "coordinator-rpc"),
     all(
         feature = "exec-stop",
         feature = "loader-private-runtime",
@@ -702,7 +702,7 @@ pub(crate) unsafe fn lifecycle_table_at(
 /// must be empty, so a second call can't overwrite a live table; this
 /// sizes it, initializes the table, and leaks the mapping for the run.
 #[cfg(any(
-    test,
+    all(test, feature = "coordinator-rpc"),
     all(
         feature = "exec-stop",
         feature = "loader-private-runtime",
@@ -738,7 +738,7 @@ pub(crate) fn lifecycle_table_file(
     Ok(unsafe { lifecycle_table_at(base.cast()) })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordinator-rpc"))]
 /// Forks a child that claims `slot` and exits, answering its pid.
 pub(crate) fn fork_claiming(
     table: &'static crate::fork::lifecycle_table::LifecycleTable,
@@ -756,6 +756,7 @@ pub(crate) fn fork_claiming(
 }
 
 /// This process's ID, which takes no pointers and can't fail.
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn own_pid() -> i32 {
     // SAFETY: getpid takes no pointers and can't fail.
     let pid = unsafe { crate::trap::raw_syscall6(libc::SYS_getpid, [0; 6]) };
@@ -763,10 +764,12 @@ pub(crate) fn own_pid() -> i32 {
 }
 
 /// The table a run installed, as an address only this module can set.
+#[cfg(feature = "coordinator-rpc")]
 static INSTALLED_TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Records the run's table. It outlives the run by its type, so no caller
 /// can name an address that isn't one.
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn install_table(table: &'static crate::fork::lifecycle_table::LifecycleTable) {
     INSTALLED_TABLE.store(
         std::ptr::from_ref(table) as usize,
@@ -775,6 +778,7 @@ pub(crate) fn install_table(table: &'static crate::fork::lifecycle_table::Lifecy
 }
 
 /// The installed table, where a run made one.
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn installed_table() -> Option<&'static crate::fork::lifecycle_table::LifecycleTable> {
     let base = INSTALLED_TABLE.load(std::sync::atomic::Ordering::Acquire);
     // SAFETY: only install_table writes this, and only from a table that
@@ -950,6 +954,7 @@ pub(crate) fn lifecycle_memfd() -> std::io::Result<std::fs::File> {
 /// program has no business seeing it and recording ends at an exec. A
 /// descriptor that isn't open, or one too small to hold the table, refuses
 /// by name rather than crashing on first access.
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn map_lifecycle_table(
     fd: i32,
 ) -> std::io::Result<&'static crate::fork::lifecycle_table::LifecycleTable> {
@@ -1000,7 +1005,7 @@ pub(crate) fn map_lifecycle_table(
     Ok(unsafe { &*(base as *const crate::fork::lifecycle_table::LifecycleTable) })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "coordinator-rpc"))]
 mod lifecycle_table_fd_tests {
     #[test]
     fn a_negative_table_descriptor_refuses_by_name() {

@@ -1820,6 +1820,7 @@ unsafe fn relocate_runtime_fd(fd: libc::c_int) -> Result<(), i64> {
             if LIFECYCLE_PIPE_FD.load(Ordering::Acquire) != fd {
                 return Ok(());
             }
+            #[cfg(feature = "coordinator-rpc")]
             if let Some(table) = crate::fork::lifecycle_table::table() {
                 table.fail(crate::fork::lifecycle_table::TableFailure::PipeLost);
             }

@@ -29,6 +29,7 @@
 
 /// The lifecycle table, beside the fork code that writes it. `lib.rs`
 /// is pinned, so it can't live there.
+#[cfg(feature = "coordinator-rpc")]
 #[path = "lifecycle_table.rs"]
 pub(crate) mod lifecycle_table;
 
