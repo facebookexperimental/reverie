@@ -1,0 +1,1 @@
+- `AddressSpaceOwner` says whether a space is a vfork copy, and LinuxEmu's dispatch asks the owner instead of KVM.

@@ -51,7 +51,7 @@ pub(super) fn vfork_child_moves_break<S: reverie::provider::AddressSpaceOwner>(
     number: u64,
     args: &[u64; 6],
 ) -> bool {
-    owner.shares_parent_address_space()
+    reverie::provider::AddressSpaceOwner::shares_parent(owner)
         && number == libc::SYS_brk as u64
         && args[0] >= state.mm.min_break
         && args[0] != cursors(owner).program_break
@@ -82,7 +82,7 @@ pub(super) fn vfork_child_creates_thread(
     number: u64,
     args: &[u64; 6],
 ) -> bool {
-    if !memory.shares_parent_address_space() {
+    if !reverie::provider::AddressSpaceOwner::shares_parent(memory) {
         return false;
     }
     let flags = if number == libc::SYS_clone as u64 {

@@ -571,6 +571,8 @@ pub trait MappingRecords {
     /// Gives the window's declared pages of a page-aligned range one lineage, skipping the rest.
     fn set_stack_lineage(&self, address: u64, length: u64, lineage: u32);
     /// Whether this space is still shared with the parent it came from.
+    /// Whether this space is a vfork copy of its parent's.
+    /// Whether this space is a vfork copy of its parent's.
     fn shares_parent_address_space(&self) -> bool;
     /// The end of the user address space.
     fn user_address_end(&self) -> u64;
@@ -916,6 +918,10 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
         error: Self::Error,
     ) -> Self::Error {
         error
+    }
+    /// Whether this space is a vfork copy.
+    fn shares_parent(&self) -> bool {
+        false
     }
     /// A failure recorded outside the current call, if any.
     fn pending_failure(&self) -> Option<Self::Error> {
