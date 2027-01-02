@@ -2162,6 +2162,9 @@ pub struct KvmBackend {
     intercept_rdtsc: bool,
     cpuid_interception: crate::cpuid_instruction::Interception,
     pub(crate) static_elf: Option<LoadedStaticElf>,
+    // The installed image's refusal log, kept beside it because a run
+    // takes the image and a failed run still owes its refusals.
+    refusal_log: Option<Arc<reverie_linuxemu::extension::RefusalLog>>,
     pub(crate) stdin: Arc<Mutex<Option<File>>>,
     pub(crate) native_exit_broker: Option<crate::native_exit_broker::BrokerClient>,
     pub(crate) root_pid: i32,
@@ -2614,6 +2617,7 @@ impl KvmBackend {
             intercept_rdtsc: false,
             cpuid_interception: crate::cpuid_instruction::Interception::default(),
             static_elf: None,
+            refusal_log: None,
             stdin: Arc::new(Mutex::new(stdin)),
             native_exit_broker: None,
             root_pid: 1,
@@ -3025,6 +3029,7 @@ impl KvmBackend {
             self.hypercall_instruction,
         )?;
         self.memory.enable_user_access();
+        self.refusal_log = Some(loaded.refusal_log.clone());
         self.static_elf = Some(loaded);
         // A new image starts a new task lifetime: nothing staged for an
         // earlier one survives (on the base it died with that executor).
@@ -6833,6 +6838,18 @@ impl KvmBackend {
         // accepted by XsaveImage::restore_from_signal above.
         unsafe { self.vcpu.set_xsave(&xsave)? };
         Ok(Some(restored))
+    }
+
+    /// Every refusal the installed run recorded, folded by call, or
+    /// nothing before an image installs. A standalone caller reads
+    /// this after the run however it ended, because a guest that
+    /// shrugged off a refusal otherwise looks like a pass; a
+    /// tool-hosted run records none.
+    pub fn recorded_refusals(&self) -> Vec<reverie_linuxemu::extension::RecordedRefusal> {
+        self.refusal_log
+            .as_ref()
+            .map(|log| log.snapshot())
+            .unwrap_or_default()
     }
 
     /// Runs the installed static ELF and its forked children until the root exits.

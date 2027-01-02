@@ -296,6 +296,65 @@ pub(super) fn flock_takes_effect(operation: u32) -> bool {
 /// The typed refusal, if any, that a `flock` result carries. Linux's flock
 /// never fails with ENOSYS, so every ENOSYS answer to a valid lock operation is
 /// this backend's own refusal; every other result carries none.
+/// A core wait arm's ENOSYS, in a standalone run. Linux's own
+/// pselect6, ppoll, epoll_pwait2 and sleeps never answer ENOSYS, so
+/// every such answer is this backend declining a wait: a timeout it
+/// doesn't implement, a mask it can't wait under, or a stop signal a
+/// scalar return can't express. A tool-hosted run records nothing,
+/// since the tool owns guest time and retries.
+pub(super) fn waiting_refusal(
+    request: &SyscallRequest,
+    result: i64,
+    mode: CompositionMode,
+    skipped: Option<&'static str>,
+) -> Option<reverie::UnsupportedRefusal> {
+    if mode != CompositionMode::Standalone {
+        return None;
+    }
+    if let Some(diagnostic) = skipped {
+        return Some(reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Waiting,
+            reverie::Errno::ENOSYS,
+            diagnostic,
+        ));
+    }
+    (result == negative_errno(libc::ENOSYS)
+        && matches!(
+            request.number(),
+            x if x == libc::SYS_pselect6 as u64
+                || x == libc::SYS_ppoll as u64
+                || x == libc::SYS_epoll_pwait2 as u64
+                || x == libc::SYS_nanosleep as u64
+                || x == libc::SYS_clock_nanosleep as u64
+                || x == libc::SYS_rt_sigsuspend as u64
+        ))
+    .then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Waiting,
+            reverie::Errno::ENOSYS,
+            "this waiting form isn't implemented for a standalone run",
+        )
+    })
+}
+
+/// An unmodeled prctl option or personality change, standalone only.
+pub(super) fn process_state_refusal(
+    request: &SyscallRequest,
+    result: i64,
+    mode: CompositionMode,
+) -> Option<reverie::UnsupportedRefusal> {
+    (mode == CompositionMode::Standalone
+        && result == negative_errno(libc::ENOSYS)
+        && matches!(request.number(), x if x == libc::SYS_prctl as u64 || x == libc::SYS_personality as u64))
+    .then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::ProcessState,
+            reverie::Errno::ENOSYS,
+            "this process state isn't modeled for a standalone run",
+        )
+    })
+}
+
 pub(super) fn flock_refusal(
     request: &SyscallRequest,
     result: i64,
@@ -629,6 +688,14 @@ pub(super) fn extension_refusal_record(
 pub(crate) const UNIMPLEMENTED_SYSCALL_REFUSAL: &str = "KVM does not implement this Linux \
      syscall, and no extension in this standalone composition answered it";
 
+/// The retired x86_64 numbers, measured against a 7.1 kernel that
+/// answers each with ENOSYS: `uselib`, `_sysctl`, `create_module`,
+/// `get_kernel_syms`, `query_module`, `nfsservctl` through
+/// `security`, `set_thread_area`, `get_thread_area`,
+/// `lookup_dcookie`, `epoll_ctl_old`, `epoll_wait_old` and `vserver`.
+const RETIRED_SYSCALLS: [u64; 17] = [
+    134, 156, 174, 177, 178, 180, 181, 182, 183, 184, 185, 205, 211, 212, 214, 215, 236,
+];
 /// The typed refusal, if any, that a call nobody answered carries in
 /// a standalone run: a call Linux defines, with no core arm and no
 /// registered extension handler. It stands last in the chain, so
@@ -641,7 +708,11 @@ pub(crate) const UNIMPLEMENTED_SYSCALL_REFUSAL: &str = "KVM does not implement t
 /// kept beside them. The dispatch's default arm says the core has no
 /// arm for the number (`unanswered`), and `Sysno::new` says Linux
 /// defines it, so a number Linux doesn't define keeps Linux's own
-/// plain ENOSYS and a core arm's ENOSYS is never unanswered.
+/// plain ENOSYS and a core arm's ENOSYS is never unanswered. The
+/// syscall table also names calls Linux retired, which its own kernel
+/// answers with ENOSYS, and those aren't this refusal either: a guest
+/// that probes one got the right answer, so recording a refusal would
+/// fail evidence for correct behaviour.
 pub(super) fn unimplemented_syscall_refusal(
     request: &SyscallRequest,
     result: i64,
@@ -652,7 +723,11 @@ pub(super) fn unimplemented_syscall_refusal(
         .ok()
         .and_then(reverie::syscalls::Sysno::new)
         .is_some();
-    (mode == CompositionMode::Standalone && known && unanswered(fallback, result)).then(|| {
+    (mode == CompositionMode::Standalone
+        && known
+        && !RETIRED_SYSCALLS.contains(&request.number())
+        && unanswered(fallback, result))
+    .then(|| {
         reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::UnimplementedSyscall,
             reverie::Errno::ENOSYS,

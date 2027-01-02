@@ -33,6 +33,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 pub use reverie::Errno;
 pub use reverie::UnsupportedOperation;
@@ -69,6 +70,52 @@ pub enum CompositionMode {
     /// unless a more specific refusal names it. `seccomp` is
     /// refused in this mode too.
     Standalone,
+}
+
+/// One refusal a standalone run recorded, and how often. The number
+/// rides along because a refusal alone can't name the call: every
+/// unimplemented call carries the same one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordedRefusal {
+    /// The syscall number the guest made.
+    pub syscall: u64,
+    /// What the backend refused, and what the guest got instead.
+    pub refusal: UnsupportedRefusal,
+    /// How many times this run refused it, across every process.
+    pub count: u64,
+}
+
+/// Every refusal one standalone run recorded, folded by call. Fork,
+/// thread clone and exec share the one log, since a shell's children
+/// are where most refusals happen; a tool-hosted run records nothing,
+/// because its tool takes each refusal as it happens. Folding isn't
+/// tidiness: a guest can loop on a refused call, so the log holds one
+/// row per call rather than one per attempt.
+#[derive(Debug, Default)]
+pub struct RefusalLog {
+    rows: Mutex<Vec<RecordedRefusal>>,
+}
+
+impl RefusalLog {
+    pub(crate) fn record(&self, syscall: u64, refusal: UnsupportedRefusal) {
+        let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        match rows
+            .iter_mut()
+            .find(|row| row.syscall == syscall && row.refusal == refusal)
+        {
+            Some(row) => row.count += 1,
+            None => rows.push(RecordedRefusal {
+                syscall,
+                refusal,
+                count: 1,
+            }),
+        }
+    }
+
+    /// The rows so far, in the order this run first refused each call.
+    pub fn snapshot(&self) -> Vec<RecordedRefusal> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 /// The slot an extension's per-task state occupies in registration

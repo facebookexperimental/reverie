@@ -1187,7 +1187,16 @@ pub(super) fn poll<M: GuestMemoryAccess<Error = crate::Error>>(
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
-    poll_with_timeout(memory, state, args, 0)
+    // A tool drives its own waits as probes, so its poll never parks
+    // the supervisor. A standalone run has no tool, and dropping the
+    // timeout there meant a shell waiting on a child got nothing
+    // ready at once, twice, and a refusal for a wait nobody made.
+    let timeout = if state.extension_table.identity().is_some() {
+        args[2] as libc::c_int
+    } else {
+        0
+    };
+    poll_with_timeout(memory, state, args, timeout)
 }
 
 // TODO-HUMAN-REVIEW(PR-172): Review host-blocking KVM ppoll timeout and signal-mask semantics.
@@ -1365,9 +1374,10 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
     }
     let may_wait = timeout != 0 && !invalid.iter().any(|invalid| *invalid);
 
-    // SYS_poll remains nonblocking for deterministic personality calls. The
-    // concurrent KVM ppoll path may block in the host so QEMU's root event loop
-    // can wait for worker eventfds without spinning on virtual clock reads.
+    // A tool-hosted SYS_poll passes a zero timeout, so it never blocks. A
+    // standalone poll blocks in the host, and so may the concurrent KVM ppoll
+    // path, so QEMU's root event loop can wait for worker eventfds without
+    // spinning on virtual clock reads. A guest signal ends neither wait.
     // A missing guest descriptor is already ready with POLLNVAL. Still probe
     // the other descriptors, but never wait for them before reporting it.
     let deadline = u64::try_from(timeout)

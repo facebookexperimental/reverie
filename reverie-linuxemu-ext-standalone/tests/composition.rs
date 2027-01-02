@@ -1328,3 +1328,215 @@ fn maxrss_grows_with_a_mapping_and_stays() {
         "a child starts from its own usage, not the parent's old peak"
     );
 }
+
+/// Refusals gather across a fork, folded by call, and an answered
+/// call leaves no row. This is what lets a shell's evidence fail on a
+/// child that carried on past ENOSYS.
+#[test]
+fn refusals_gather_across_a_fork_and_fold_by_call() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    assert!(executor.recorded_refusals().is_empty());
+    call(&mut executor, &memory, libc::SYS_getuid, [0; 6]);
+    call(&mut executor, &memory, libc::SYS_seccomp, [0; 6]);
+    call(&mut executor, &memory, libc::SYS_acct, [0; 6]);
+    let mut child = executor.fork_child(7, false, false).expect("fork child");
+    call(&mut child, &memory, libc::SYS_seccomp, [0; 6]);
+    call(&mut child, &memory, libc::SYS_setsid, [0; 6]);
+    let rows = executor.recorded_refusals();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.syscall, row.refusal.operation, row.count))
+            .collect::<Vec<_>>(),
+        [
+            (libc::SYS_seccomp as u64, UnsupportedOperation::Seccomp, 2),
+            (
+                libc::SYS_acct as u64,
+                UnsupportedOperation::UnimplementedSyscall,
+                1
+            ),
+            (
+                libc::SYS_setsid as u64,
+                UnsupportedOperation::ProcessGroups,
+                1
+            ),
+        ],
+        "{rows:?}"
+    );
+    assert_eq!(child.recorded_refusals(), rows, "one log for the run");
+    // A thread records into the same log, and its caller sees it.
+    let mut thread = executor.thread_child(3).unwrap();
+    call(&mut thread, &memory, libc::SYS_seccomp, [0; 6]);
+    let rows = executor.recorded_refusals();
+    assert_eq!(
+        rows[0].count, 3,
+        "the thread's refusal joined the run's: {rows:?}"
+    );
+    assert_eq!(thread.recorded_refusals(), rows);
+    // A retired call Linux itself answers with ENOSYS isn't a
+    // refusal, so probing one can't fail a run's evidence.
+    assert_eq!(
+        call(&mut executor, &memory, 236, [0; 6]),
+        (errno(libc::ENOSYS), None)
+    );
+    assert_eq!(executor.recorded_refusals(), rows);
+}
+
+/// One table answers identity, limits, affinity and accounting
+/// without a refusal. It runs no shell; that evidence is a guest run.
+#[test]
+fn one_table_answers_the_standalone_calls() {
+    let memory = guest_memory();
+    let mut executor = executor_with_capabilities(0);
+    for (number, args) in [
+        (libc::SYS_getuid, [0; 6]),
+        (
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_STACK as u64, 0, 0x800, 0, 0],
+        ),
+        (libc::SYS_sched_getaffinity, [0, 128, 0x800, 0, 0, 0]),
+        (libc::SYS_sysinfo, [0x800, 0, 0, 0, 0, 0]),
+        (libc::SYS_getrusage, [0, 0x800, 0, 0, 0, 0]),
+    ] {
+        let (result, refusal) = call(&mut executor, &memory, number, args);
+        assert!(
+            result >= 0 && refusal.is_none(),
+            "syscall {number}: {result} {refusal:?}"
+        );
+    }
+}
+
+/// A wait the backend doesn't implement records a typed refusal, so
+/// an empty file means the run finished with none recorded. make -j2
+/// calls pselect6 with no timeout, which is exactly this case; a
+/// zero timeout is a readiness probe and stays clean, and a select
+/// that returned nothing ready without waiting records one too.
+#[test]
+fn a_skipped_wait_records_a_typed_refusal() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    let (result, refusal) = call(
+        &mut executor,
+        &memory,
+        libc::SYS_pselect6,
+        [0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(result, errno(libc::ENOSYS));
+    assert_eq!(
+        operation(refusal),
+        Some(UnsupportedOperation::Waiting),
+        "pselect6 by name"
+    );
+    memory.write_raw(0x800, &[0; 16]).unwrap();
+    let (result, refusal) = call(
+        &mut executor,
+        &memory,
+        libc::SYS_pselect6,
+        [0, 0, 0, 0, 0x800, 0],
+    );
+    assert_eq!(
+        (result, operation(refusal)),
+        (0, None),
+        "a zero timeout probes"
+    );
+    let (result, refusal) = call(&mut executor, &memory, libc::SYS_select, [0, 0, 0, 0, 0, 0]);
+    assert_eq!(result, 0);
+    assert_eq!(
+        operation(refusal),
+        Some(UnsupportedOperation::Waiting),
+        "select didn't wait"
+    );
+    // A suspend with nothing pending, an unknown prctl option and a
+    // personality change are declined the same way.
+    memory.write_raw(0x800, &[0; 8]).unwrap();
+    let (result, refusal) = call(
+        &mut executor,
+        &memory,
+        libc::SYS_rt_sigsuspend,
+        [0x800, 8, 0, 0, 0, 0],
+    );
+    assert_eq!(
+        (result, operation(refusal)),
+        (errno(libc::ENOSYS), Some(UnsupportedOperation::Waiting))
+    );
+    for (number, args) in [
+        (libc::SYS_prctl, [9999, 0, 0, 0, 0, 0]),
+        (libc::SYS_personality, [0x0040_0000, 0, 0, 0, 0, 0]),
+    ] {
+        let (result, refusal) = call(&mut executor, &memory, number, args);
+        assert_eq!(
+            (result, operation(refusal)),
+            (
+                errno(libc::ENOSYS),
+                Some(UnsupportedOperation::ProcessState)
+            ),
+            "syscall {number}"
+        );
+    }
+    let recorded = executor.recorded_refusals();
+    assert_eq!(
+        recorded.len(),
+        5,
+        "all reach the run's evidence: {recorded:?}"
+    );
+}
+
+/// A shell probes `/dev/tty` and polls a child, so neither may record
+/// a refusal: Linux gives ENXIO with no controlling terminal, and a
+/// standalone poll really waits.
+#[test]
+fn a_shells_terminal_probe_and_poll_are_ordinary() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    memory.write_raw(0x100, b"/dev/tty\0").unwrap();
+    let (result, refusal) = call(
+        &mut executor,
+        &memory,
+        libc::SYS_openat,
+        [libc::AT_FDCWD as u64, 0x100, 0, 0, 0, 0],
+    );
+    assert_eq!((result, operation(refusal)), (errno(libc::ENXIO), None));
+    // An empty pipe with a short timeout times out for real, and the
+    // run's clock reaches the deadline.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_pipe2,
+            [0x800, 0, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    let mut fds = [0u8; 8];
+    memory.read_raw(0x800, &mut fds).unwrap();
+    let read = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+    let mut pollfd = [0u8; 8];
+    pollfd[..4].copy_from_slice(&read.to_ne_bytes());
+    pollfd[4..6].copy_from_slice(&libc::POLLIN.to_ne_bytes());
+    memory.write_raw(0x900, &pollfd).unwrap();
+    let clock = |executor: &mut ElfExecutor| {
+        let args = [libc::CLOCK_MONOTONIC as u64, 0xa00, 0, 0, 0, 0];
+        assert_eq!(call(executor, &memory, libc::SYS_clock_gettime, args).0, 0);
+        let mut time = [0u8; 16];
+        memory.read_raw(0xa00, &mut time).unwrap();
+        i64::from_ne_bytes(time[..8].try_into().unwrap()) * 1_000_000_000
+            + i64::from_ne_bytes(time[8..].try_into().unwrap())
+    };
+    let before = clock(&mut executor);
+    let started = std::time::Instant::now();
+    let (result, refusal) = call(
+        &mut executor,
+        &memory,
+        libc::SYS_poll,
+        [0x900, 1, 50, 0, 0, 0],
+    );
+    assert_eq!((result, operation(refusal)), (0, None));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(50),
+        "poll didn't wait: {:?}",
+        started.elapsed()
+    );
+    let moved = clock(&mut executor) - before;
+    assert!(moved >= 50_000_000, "the clock moved only {moved} ns");
+}

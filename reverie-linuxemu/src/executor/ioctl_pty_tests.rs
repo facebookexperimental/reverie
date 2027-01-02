@@ -744,7 +744,7 @@ fn a_path_opened_pty_does_not_survive_a_supervisor_exec() {
 /// `/proc/self/fd` link, in a session that has a controlling terminal or has
 /// none. Runs only as the one test of an isolated child, since `setsid`
 /// changes the whole process.
-fn assert_dev_tty_opens(controlling: bool) {
+fn assert_dev_tty_opens(controlling: bool, standalone: bool) {
     // SAFETY: setsid takes no arguments.
     let session = unsafe { libc::setsid() };
     assert!(session >= 0, "setsid: {}", std::io::Error::last_os_error());
@@ -767,7 +767,11 @@ fn assert_dev_tty_opens(controlling: bool) {
 
     let root = TestDir::new();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-    let mut executor = pty_master_executor(&root);
+    let mut executor = if standalone {
+        ElfExecutor::new(standalone_status(&root).0, false)
+    } else {
+        pty_master_executor(&root)
+    };
     let mut open = |path: &str, flags: libc::c_int| {
         memory.write(0x500, &[0; 64]).unwrap();
         memory.write(0x500, path.as_bytes()).unwrap();
@@ -783,7 +787,11 @@ fn assert_dev_tty_opens(controlling: bool) {
     let (path_only, refused) = open("/dev/tty", libc::O_PATH);
     assert!(path_only >= 0, "O_PATH open: {path_only}");
     assert_eq!(refused, None);
-    let expected = if controlling {
+    // A standalone guest never inherits the supervisor's terminal, so
+    // it gets ENXIO even where this session really has one. Without a
+    // controlling terminal the host would answer ENXIO by itself, and
+    // the case wouldn't test the standalone rule at all.
+    let expected = if controlling && !standalone {
         (
             negative_errno(libc::ENOSYS),
             Some(reverie::UnsupportedOperation::Terminal),
@@ -807,7 +815,7 @@ fn assert_dev_tty_opens(controlling: bool) {
 fn dev_tty_without_a_controlling_terminal_is_enxio() {
     const TEST: &str = "dev_tty_without_a_controlling_terminal_is_enxio";
     if host_resources_is_child(TEST) {
-        assert_dev_tty_opens(false);
+        assert_dev_tty_opens(false, false);
     } else {
         host_resources_run_isolated(TEST);
     }
@@ -818,7 +826,19 @@ fn dev_tty_without_a_controlling_terminal_is_enxio() {
 fn dev_tty_with_an_inherited_controlling_terminal_is_refused_by_name() {
     const TEST: &str = "dev_tty_with_an_inherited_controlling_terminal_is_refused_by_name";
     if host_resources_is_child(TEST) {
-        assert_dev_tty_opens(true);
+        assert_dev_tty_opens(true, false);
+    } else {
+        host_resources_run_isolated(TEST);
+    }
+}
+
+/// A standalone guest gets ENXIO even where its supervisor really has a
+/// controlling terminal, and no refusal reaches the run's evidence.
+#[test]
+fn standalone_dev_tty_is_enxio_with_a_controlling_terminal() {
+    const TEST: &str = "standalone_dev_tty_is_enxio_with_a_controlling_terminal";
+    if host_resources_is_child(TEST) {
+        assert_dev_tty_opens(true, true);
     } else {
         host_resources_run_isolated(TEST);
     }

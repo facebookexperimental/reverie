@@ -212,6 +212,19 @@ pub enum UnsupportedOperation {
     /// every limit it had, so a later read never shows a value nothing
     /// enforces. Changes Linux itself refuses keep Linux's errno.
     ResourceLimits,
+    /// A wait Linux would really perform, on a backend that only
+    /// samples readiness or doesn't implement that waiting form: a
+    /// `pselect6` with a timeout, a masked `ppoll` that would wait,
+    /// or a `select`, `poll` or `epoll_wait` that returned nothing
+    /// ready without waiting. The call changed no readiness; the
+    /// diagnostic names the form. A tool that owns guest time and
+    /// retries readiness itself never sees this.
+    Waiting,
+    /// Process state Linux carries and this backend doesn't model:
+    /// a `prctl` option it doesn't know, or a `personality` change
+    /// beyond the flags it tracks. Nothing changed, and the call
+    /// answered ENOSYS rather than pretending.
+    ProcessState,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

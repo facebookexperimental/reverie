@@ -35,7 +35,9 @@ conformance-tools = ["dep:syscalls"]
 runtime = [
     "host",
     "dep:reverie-kvm",
+    "dep:reverie-linuxemu",
     "dep:reverie-linuxemu-ext-procfs",
+    "dep:reverie-linuxemu-ext-standalone",
     "dep:reverie-liteinst",
     "dep:reverie-ptrace",
 ]
@@ -108,6 +110,11 @@ required-features = ["runtime"]
 path = "strace/main.rs"
 
 [[bin]]
+name = "reverie-standalone"
+required-features = ["runtime"]
+path = "standalone.rs"
+
+[[bin]]
 name = "strace_minimal"
 required-features = ["runtime"]
 path = "strace_minimal_launcher.rs"
@@ -119,7 +126,9 @@ libc = "0.2.186"
 nix = { version = "0.30.1", features = ["ptrace", "signal"] }
 reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
 reverie-kvm = { version = "0.5.8", path = "../reverie-kvm", optional = true }
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu", optional = true }
 reverie-linuxemu-ext-procfs = { version = "0.5.8", path = "../reverie-linuxemu-ext-procfs", optional = true }
+reverie-linuxemu-ext-standalone = { version = "0.5.8", path = "../reverie-linuxemu-ext-standalone", optional = true }
 reverie-liteinst = { version = "0.5.8", path = "../reverie-liteinst", default-features = false, features = ["liteinst"], optional = true }
 reverie-ptrace = { version = "0.5.8", path = "../reverie-ptrace", optional = true }
 reverie-util = { version = "0.5.8", path = "../reverie-util" }

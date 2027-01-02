@@ -1808,6 +1808,9 @@ pub struct LoadedStaticElf {
     /// thread group. The core reads them from inside descriptor
     /// allocation and core dumps, so they can't live in an extension.
     pub resource_limits: std::sync::Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
+    /// This run's recorded refusals ([`crate::extension::RefusalLog`]).
+    /// Every process shares it, as the logical clock is shared.
+    pub refusal_log: std::sync::Arc<crate::extension::RefusalLog>,
     // TODO-HUMAN-REVIEW(PR-235): Review virtual dumpability lifecycle semantics.
     // TODO(R1): join Credentials when the signal freeze lifts; frozen readers: executor/sys_signal.rs:3190,3260.
     pub dumpable: bool,
@@ -1888,6 +1891,9 @@ pub struct LoadedStaticElf {
     /// same syscall boundary, which turns it into the typed refusal
     /// `UnsupportedOperation::Signal`. Never carried across fork or exec.
     pub(crate) signal_refusal: Option<&'static str>,
+    /// The wait just executed skipped, in a standalone run. Taken at
+    /// the same boundary as `signal_refusal`, as `Waiting`.
+    pub(crate) wait_refusal: Option<&'static str>,
     /// Why the call just executed was refused with ENOSYS for a pidfd for a
     /// guest process (`crate::executor::GuestPidfd`), if it was. Taken at
     /// the same syscall boundary as `signal_refusal`, as the typed refusal
@@ -2440,6 +2446,7 @@ impl LoadedStaticElf {
                 self.pkey_zero_claimed.load(Ordering::SeqCst),
             )),
             credentials: self.credentials,
+            refusal_log: self.refusal_log.clone(),
             logical_clock: self.logical_clock.clone(),
             peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
@@ -2456,6 +2463,7 @@ impl LoadedStaticElf {
             task_lifecycle: self.task_lifecycle.clone(),
             file_retirement: FileRetirement::default(),
             signal_refusal: None,
+            wait_refusal: None,
             pidfd_refusal: None,
             terminal_refusal: false,
             capability_refusal: None,
@@ -2687,6 +2695,10 @@ impl LoadedStaticElf {
         self.credentials.credential_root = previous.credentials.credential_root;
         self.logical_clock = previous.logical_clock;
         self.peak_rss = previous.peak_rss;
+        // The run's log, not the image's. A shell that execs make
+        // must land make's refusals where the runner reads them, or
+        // an empty refusal file proves nothing.
+        self.refusal_log = previous.refusal_log;
         self.resource_limits = previous.resource_limits;
         self.dumpable = true;
         self.process_signals = std::sync::Arc::new(std::sync::Mutex::new(process_signals));
@@ -3635,6 +3647,7 @@ fn load_executable(
             capability_ambient: capabilities.ambient,
             credential_root: launcher.root,
         },
+        refusal_log: std::sync::Arc::default(),
         logical_clock: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
@@ -3653,6 +3666,7 @@ fn load_executable(
         ))),
         file_retirement: FileRetirement::default(),
         signal_refusal: None,
+        wait_refusal: None,
         pidfd_refusal: None,
         terminal_refusal: false,
         capability_refusal: None,

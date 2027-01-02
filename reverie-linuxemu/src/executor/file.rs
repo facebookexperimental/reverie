@@ -554,13 +554,13 @@ fn open_file<M: GuestMemoryAccess<Error = crate::Error>>(
     if !path_only
         && host_flags & libc::O_DIRECTORY as u64 == 0
         && !(named_create && host_flags & libc::O_EXCL as u64 != 0)
-        && open_host_path(host_dirfd, &path, host_flags & libc::O_NOFOLLOW as u64 != 0)
-            .ok()
-            .and_then(|o| host_stat(o.as_raw_fd()))
-            .is_some_and(|s| terminal_refused_before_open(state, &s, flags))
+        && let Some(answer) =
+            open_host_path(host_dirfd, &path, host_flags & libc::O_NOFOLLOW as u64 != 0)
+                .ok()
+                .and_then(|o| host_stat(o.as_raw_fd()))
+                .and_then(|s| terminal_open_answer(state, &s, flags))
     {
-        state.terminal_refusal = true;
-        return negative_errno(libc::ENOSYS);
+        return answer;
     }
     let target_existed = if named_create {
         let nofollow = host_flags & (libc::O_EXCL | libc::O_NOFOLLOW) as u64 != 0;
@@ -664,6 +664,28 @@ fn adopt_terminal(
         true,
     ))
 }
+
+/// What opening the object behind `stat` answers before a terminal
+/// driver sees it, or `None` where the open goes ahead. A standalone
+/// guest has no controlling terminal, so `/dev/tty` is ENXIO for it, as
+/// on Linux. Shells probe that at startup, and refusing it by name would
+/// fail every shell for a gap that isn't one. A tool-hosted run lets
+/// the host open decide instead, so it records the named refusal only
+/// where it inherited a controlling terminal.
+fn terminal_open_answer(state: &mut LoadedStaticElf, stat: &libc::stat, flags: u64) -> Option<i64> {
+    if state.extension_table.identity().is_some()
+        && terminal_device(stat.st_mode, stat.st_rdev)
+        && (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)) == (5, 0)
+    {
+        return Some(negative_errno(libc::ENXIO));
+    }
+    if !terminal_refused_before_open(state, stat, flags) {
+        return None;
+    }
+    state.terminal_refusal = true;
+    Some(negative_errno(libc::ENOSYS))
+}
+
 fn terminal_refused_before_open(state: &LoadedStaticElf, stat: &libc::stat, flags: u64) -> bool {
     // /dev/tty (5,0) lets the host open decide: the kernel answers ENXIO
     // with no controlling terminal, and an inherited one is still refused
@@ -863,10 +885,10 @@ pub(super) fn open_guest_fd_path(
     if !path_only
         && flags & (libc::O_DIRECTORY | libc::O_NOFOLLOW) as u64 == 0
         && !create_exclusive
-        && host_stat(source_host_fd).is_some_and(|s| terminal_refused_before_open(state, &s, flags))
+        && let Some(answer) =
+            host_stat(source_host_fd).and_then(|s| terminal_open_answer(state, &s, flags))
     {
-        state.terminal_refusal = true;
-        return negative_errno(libc::ENOSYS);
+        return answer;
     }
     let source_alias = output_alias(state, guest_fd);
     if regular_proc && !path_only {

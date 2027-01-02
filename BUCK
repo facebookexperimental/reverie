@@ -4228,6 +4228,16 @@ _EXAMPLES_BINS = {
             ":reverie-linuxemu-ext-procfs",
         ],
     ),
+    # The standalone composition root: no tool, so it links the
+    # extension a tool-hosted runner must never carry.
+    "reverie-standalone": (
+        "reverie-examples/standalone.rs",
+        [
+            ":reverie-linuxemu",
+            ":reverie-linuxemu-ext-procfs",
+            ":reverie-linuxemu-ext-standalone",
+        ],
+    ),
     "strace": (
         "reverie-examples/strace/main.rs",
         [

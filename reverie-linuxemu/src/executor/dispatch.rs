@@ -462,14 +462,32 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_select as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            select(&mut ProviderMemory(memory), state, args)
+            let would_wait = args[4] == 0
+                || read_guest_struct::<libc::timeval>(&ProviderMemory(memory), args[4])
+                    .is_ok_and(|t| t.tv_sec != 0 || t.tv_usec != 0);
+            let result = select(&mut ProviderMemory(memory), state, args);
+            if result == 0 && would_wait {
+                state.wait_refusal = Some("select returned nothing ready without waiting");
+            }
+            result
         }
         _ if number == libc::SYS_pselect6 as u64 => {
             pselect6(&ProviderMemory(memory), state, args, capture_output)
         }
         _ if number == libc::SYS_poll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            poll(&mut ProviderMemory(memory), state, args)
+            let timeout = args[2] as i32;
+            let started = logical_nanos(state);
+            let result = poll(&mut ProviderMemory(memory), state, args);
+            // A standalone poll really waited, so a timeout reached its
+            // deadline. A tool-hosted run has no logical clock to move.
+            if result == 0
+                && timeout > 0
+                && let Some(started) = started
+            {
+                logical_wait_timed_out(state, started.saturating_add(timeout as u64 * 1_000_000));
+            }
+            result
         }
         _ if number == libc::SYS_ppoll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -504,11 +522,19 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_epoll_wait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_wait(&mut ProviderMemory(memory), state, args, false)
+            let result = epoll_wait(&mut ProviderMemory(memory), state, args, false);
+            if result == 0 && args[3] as i32 != 0 {
+                state.wait_refusal = Some("epoll_wait returned nothing ready without waiting");
+            }
+            result
         }
         _ if number == libc::SYS_epoll_pwait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_wait(&mut ProviderMemory(memory), state, args, true)
+            let result = epoll_wait(&mut ProviderMemory(memory), state, args, true);
+            if result == 0 && args[3] as i32 != 0 {
+                state.wait_refusal = Some("epoll_wait returned nothing ready without waiting");
+            }
+            result
         }
         _ if number == libc::SYS_epoll_pwait2 as u64 => {
             let result = epoll_pwait2(&ProviderMemory(memory), state, args);
@@ -1219,6 +1245,13 @@ fn execute_basic_syscall_inner(
 }
 
 impl ElfExecutor {
+    /// Every refusal this run has recorded so far, folded by call
+    /// ([`crate::extension::RefusalLog`]). A tool-hosted run's is
+    /// always empty.
+    pub fn recorded_refusals(&self) -> Vec<crate::extension::RecordedRefusal> {
+        self.state.refusal_log.snapshot()
+    }
+
     /// Execute one static-ELF guest syscall. Backend invariants are typed run
     /// failures: callers must terminate the run rather than encode them as a
     /// Linux syscall errno.
@@ -1359,6 +1392,7 @@ impl ElfExecutor {
         // leave it for the next caller's injection to report.
         self.unsupported_refusal = None;
         self.state.signal_refusal = None;
+        self.state.wait_refusal = None;
         self.state.pidfd_refusal = None;
         self.state.capability_refusal = None;
         self.state.terminal_refusal = false;
@@ -1440,6 +1474,15 @@ impl ElfExecutor {
         // return before that, so a refused exec would carry on. Each
         // of these comes before the call changed anything, so there's
         // nothing to undo.
+        // The same wrapper collects the run's refusals, for the same
+        // reason it ends one here: every route returns through it, so
+        // a refused exec or wait can't slip past the evidence. The
+        // refusal stays in its slot too, for a caller that reads it.
+        if self.state.extension_table.mode() == crate::extension::CompositionMode::Standalone
+            && let Some(refusal) = self.unsupported_refusal
+        {
+            self.state.refusal_log.record(request.number(), refusal);
+        }
         if self.state.extension_table.mode() == crate::extension::CompositionMode::Standalone
             && let Some(refusal) = self.unsupported_refusal
             && matches!(
@@ -1722,6 +1765,10 @@ impl ElfExecutor {
                 let fallback = self.state.syscall_fallback.take();
                 let mode = self.state.extension_table.mode();
                 if let Some(refusal) = extension_refusal_record(fallback)
+                    .or_else(|| {
+                        waiting_refusal(request, result, mode, self.state.wait_refusal.take())
+                    })
+                    .or_else(|| process_state_refusal(request, result, mode))
                     .or_else(|| flock_refusal(request, result))
                     .or_else(|| process_group_refusal(request, result, fallback))
                     .or_else(|| always_refused_refusal(request, result, fallback))

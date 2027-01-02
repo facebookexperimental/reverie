@@ -839,6 +839,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
                 real: true,
             },
         },
+        refusal_log: Arc::default(),
         logical_clock: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peak_rss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: Arc::new(Mutex::new(
@@ -855,6 +856,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         file_retirement: crate::elf::FileRetirement::default(),
         signal_refusal: None,
         terminal_refusal: false,
+        wait_refusal: None,
         pidfd_refusal: None,
         capability_refusal: None,
         syscall_fallback: None,
@@ -28019,6 +28021,34 @@ mod tests {
         assert!(Arc::ptr_eq(&replacement.resource_limits, &limits));
         let kept = replacement.resource_limits.lock().unwrap();
         assert_eq!((kept.core.current, kept.nofile.current), (4096, 6));
+    }
+
+    /// Exec keeps the run's refusal log. This is the shell case: a
+    /// fresh image that records into its own log would leave the
+    /// runner reading an empty one, and empty evidence would prove
+    /// nothing about the program that exec'd.
+    #[test]
+    fn exec_keeps_the_runs_refusal_log() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        let log = state.refusal_log.clone();
+        let mut replacement = test_state_with_table(&root.0, state.extension_table.clone());
+        assert!(
+            !Arc::ptr_eq(&replacement.refusal_log, &log),
+            "a fresh image starts elsewhere"
+        );
+        replacement.inherit_process_state(state);
+        assert!(Arc::ptr_eq(&replacement.refusal_log, &log));
+        // And a refusal the new image earns lands where the runner
+        // reads, folded with whatever came before it.
+        let mut executor = ElfExecutor::new(replacement, false);
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let _ = executor.execute_checked(
+            &SyscallRequest::new(libc::SYS_seccomp as u64, [0; 6]),
+            &memory,
+        );
+        assert_eq!(log.snapshot().len(), 1, "{:?}", log.snapshot());
+        assert_eq!(log.snapshot()[0].syscall, libc::SYS_seccomp as u64);
     }
 
     #[test]

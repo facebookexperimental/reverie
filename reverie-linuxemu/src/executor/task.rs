@@ -1581,6 +1581,9 @@ impl ElfExecutor {
         state.thread_group_leader_name = self.state.thread_group_leader_name.clone();
         state.thp_disabled = self.state.thp_disabled.clone();
         state.logical_clock = self.state.logical_clock.clone();
+        // Already shared through the fork helper; named here with
+        // the other cells a thread keeps, so it can't drift.
+        state.refusal_log = self.state.refusal_log.clone();
         state.peak_rss = self.state.peak_rss.clone();
         state.resource_limits = self.state.resource_limits.clone();
         state.pkey_zero_claimed = self.state.pkey_zero_claimed.clone();
