@@ -3758,9 +3758,10 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         reverie::provider::Reserved::ProgramHeaders,
     )
     .map_err(Into::into)?;
-    view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers])
-        .map_err(Into::into)?;
+    // Only a program whose segments don't hold its headers finds them here.
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
+        view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers])
+            .map_err(Into::into)?;
         view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)
             .map_err(Into::into)?;
     }
@@ -5109,6 +5110,39 @@ mod tests {
                 .read(PROGRAM_HEADERS_ADDRESS, &mut [0])
                 .is_ok()
         );
+    }
+
+    /// `AT_PHDR` names a program's headers in its own image, if a segment holds
+    /// them. Only for a program without such a segment, the loader puts a copy
+    /// into the page kept for that.
+    #[test]
+    fn the_headers_page_is_for_a_program_whose_segments_leave_them_out() {
+        for held in [false, true] {
+            let mut image = test_static_elf(&[0x90, 0xc3]);
+            if held {
+                // The segment starts where the file does.
+                image[72..80].copy_from_slice(&0_u64.to_le_bytes());
+                let length = image.len() as u64;
+                image[96..104].copy_from_slice(&length.to_le_bytes());
+            }
+            let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+            let cwd = std::env::current_dir().unwrap();
+            let loaded = load_static_elf(&mut memory, &image, &["guest"], &[], &cwd).unwrap();
+            memory.enable_user_access();
+            let (_, address) = loaded.auxv.iter().find(|(key, _)| *key == 3).unwrap();
+            let own = TEST_LOAD_ADDRESS + 64;
+            let expected = if held { own } else { PROGRAM_HEADERS_ADDRESS };
+            assert_eq!(*address, expected);
+            let mut headers = [0; 56];
+            memory.user().read(*address, &mut headers).unwrap();
+            assert_eq!(headers, image[64..120]);
+
+            let mut page = [0xff; PAGE_SIZE as usize];
+            memory.read_raw(PROGRAM_HEADERS_ADDRESS, &mut page).unwrap();
+            assert_eq!(page == [0; PAGE_SIZE as usize], held);
+            let reached = memory.user().read(PROGRAM_HEADERS_ADDRESS, &mut [0]);
+            assert_eq!(reached.is_err(), held);
+        }
     }
 
     #[test]
