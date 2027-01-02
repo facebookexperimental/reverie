@@ -52,15 +52,17 @@ use crate::cpu::Cpu;
 use crate::cpu::ExtendedState;
 use crate::window::WINDOW_END;
 
-/// The signals that stop a guest: a refused system call, and the faults an
-/// instruction can raise.
-const SIGNALS: [c_int; 6] = [
+/// The signals that stop a guest: a refused system call, the faults an
+/// instruction can raise, and the push that another guest's exit or a signal
+/// for this task sends ([`super::push`]).
+const SIGNALS: [c_int; 7] = [
     libc::SIGSYS,
     libc::SIGSEGV,
     libc::SIGBUS,
     libc::SIGILL,
     libc::SIGFPE,
     libc::SIGTRAP,
+    libc::SIGURG,
 ];
 
 /// `si_code` of the `SIGSYS` a seccomp filter raises.
@@ -225,8 +227,15 @@ fn action() -> libc::sigaction {
     // SAFETY: a zeroed sigaction is a valid value of it.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = signal_entry as *const () as usize;
-    // With SA_NODEFER and an empty mask the handler runs with the
-    // interrupted mask, so leaving it without rt_sigreturn changes none.
+    // With SA_NODEFER the handler runs with the interrupted mask plus the
+    // push. Blocking that one signal matters twice: a push can't land
+    // inside the entry, and it can't reuse this alternate stack while the
+    // frame that stopped the guest is still being read from it.
+    // SAFETY: the mask is the zeroed action's own.
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaddset(&mut action.sa_mask, libc::SIGURG);
+    }
     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
     action
 }
@@ -239,6 +248,12 @@ static PREVIOUS: OnceLock<[libc::sigaction; SIGNALS.len()]> = OnceLock::new();
 /// sent either ends the process, or leaves [`action`] installed, which guests
 /// need to come back.
 unsafe extern "C" fn host_signal(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    if signal == libc::SIGURG {
+        // A push found this thread in host code. Returning is the whole
+        // point: a blocked host call ends with EINTR, and the code around it
+        // reads why it was pushed.
+        return;
+    }
     // SAFETY: the caller gives the signal's own siginfo.
     let fault = unsafe { (*info).si_code } > 0;
     if fault && signal == libc::SIGSYS {
@@ -405,6 +420,10 @@ pub enum Trap {
     Call(u64),
     /// An instruction of its faulted.
     Fault(Fault),
+    /// Another task pushed it out of guest code, or out of the queue for the
+    /// window. Its processor state is wherever the push found it, and the
+    /// caller decides whether that task still exists.
+    Pushed,
 }
 
 /// A fault as the kernel reported it.
@@ -607,11 +626,19 @@ impl Thread {
                 .save(std::slice::from_raw_parts(image, length))?;
             ((*lane).signal as c_int, *(*lane).info)
         };
+        // The handler ran with the push blocked, and leaving it without
+        // rt_sigreturn keeps it blocked. This is the one mask change on the
+        // way out, and it comes after the frame is copied, so no push can
+        // reuse the alternate stack while anything is still read from it.
+        super::push::unblock();
         let word = |offset: usize| {
             i32::from_ne_bytes(info[offset..offset + 4].try_into().expect("four bytes"))
         };
         let address = u64::from_ne_bytes(info[16..24].try_into().expect("eight bytes"));
         let code = word(8);
+        if signal == libc::SIGURG {
+            return Ok(Trap::Pushed);
+        }
         if code <= 0 {
             // SAFETY: both still lie on this thread's alternate stack.
             unsafe {

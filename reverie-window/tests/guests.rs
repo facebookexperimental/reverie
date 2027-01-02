@@ -59,6 +59,7 @@ const GUESTS: &[(&str, fn())] = &[
     ("exits", exits),
     ("links", links),
     ("orphans", orphans),
+    ("echoes", echoes),
     ("spin", spin),
 ];
 
@@ -364,6 +365,67 @@ fn registers() {
 #[test]
 fn a_system_call_leaves_every_register_alone() {
     runs_as_natively("registers");
+}
+
+/// The signal of a push takes a thread out of its guest wherever that is, and
+/// the guest goes on with all it had. So that guest, which looks at every
+/// register of its own, notices none of them.
+#[test]
+fn a_push_leaves_every_register_alone() {
+    // Runs it and pushes its thread every now and then, if asked to. Returns
+    // how often the guest was entered.
+    let entries = |pushes: bool| -> usize {
+        let mut command = Command::new(RUNNER);
+        command
+            .args(["--counts", "--"])
+            .arg(native("registers").get_program())
+            .env(GUEST, "registers")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut runner = Running(command.spawn().expect("start the runner"));
+        while pushes && runner.0.try_wait().expect("ask for the runner").is_none() {
+            if let Some(thread) = runner.find_guests_thread() {
+                let thread = thread.file_name().and_then(|name| name.to_str());
+                let thread: libc::pid_t =
+                    thread.and_then(|name| name.parse().ok()).expect("its id");
+                // SAFETY: the runner is this test's own child, and hasn't been
+                // waited for. At worst the thread is gone.
+                unsafe { libc::syscall(libc::SYS_tgkill, runner.pid(), thread, libc::SIGURG) };
+            }
+            // The guest gets somewhere before the next one.
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        let (mut output, mut counts) = (String::new(), String::new());
+        let (stdout, stderr) = (runner.0.stdout.take(), runner.0.stderr.take());
+        stdout
+            .expect("its output")
+            .read_to_string(&mut output)
+            .expect("read its output");
+        stderr
+            .expect("its counts")
+            .read_to_string(&mut counts)
+            .expect("read its counts");
+        assert!(
+            runner.0.wait().expect("wait for the runner").success(),
+            "{counts}"
+        );
+        assert_eq!(output, "registers kept\n");
+        let counts = counts
+            .strip_prefix("reverie-window: ")
+            .expect("only the counts");
+        let (entries, _) = counts.split_once(" entries").expect("a number of entries");
+        entries.parse().expect("a number")
+    };
+    let undisturbed = entries(false);
+    let mut more = 0;
+    for _ in 0..100 {
+        more += entries(true).saturating_sub(undisturbed);
+        if more >= 20 {
+            return;
+        }
+    }
+    panic!("only {more} pushes found the guest running");
 }
 
 /// How often [`use_every_register`] ran.
@@ -1181,13 +1243,23 @@ impl Running {
 
     /// The thread that runs the guest, as a directory in `/proc`.
     fn guests_thread(&self) -> PathBuf {
+        self.find_guests_thread().expect("find the guest's thread")
+    }
+
+    /// What `/proc` says of that thread.
+    fn status(&self) -> String {
+        std::fs::read_to_string(self.guests_thread().join("status"))
+            .expect("read the status of the guest's thread")
+    }
+
+    /// The thread that runs the guest, if there is one.
+    fn find_guests_thread(&self) -> Option<PathBuf> {
         std::fs::read_dir(format!("/proc/{}/task", self.pid()))
             .expect("list the runner's threads")
             .map(|task| task.expect("read a thread's entry").path())
             .find(|task| {
                 std::fs::read_to_string(task.join("comm")).is_ok_and(|name| name == "guest-1\n")
             })
-            .expect("find the guest's thread")
     }
 
     /// The signal that ends it, which it has had already. A minute without an
@@ -1203,6 +1275,18 @@ impl Running {
     }
 }
 
+/// The signals that a thread doesn't block, by its `status` in `/proc`.
+fn open_signals(status: &str) -> Vec<c_int> {
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:"))
+        .expect("find its signal mask");
+    let blocked = u64::from_str_radix(mask.trim(), 16).expect("read its signal mask");
+    (1..=64)
+        .filter(|signal| blocked & 1 << (signal - 1) == 0)
+        .collect()
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -1216,16 +1300,6 @@ impl Drop for Running {
 #[test]
 fn a_guest_gets_no_signal_of_the_runners() {
     let mut runner = Running::spinning();
-    let status = std::fs::read_to_string(runner.guests_thread().join("status"))
-        .expect("read the status of the guest's thread");
-    let mask = status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigBlk:"))
-        .expect("find its signal mask");
-    let blocked = u64::from_str_radix(mask.trim(), 16).expect("read its signal mask");
-    let open: Vec<c_int> = (1..=64)
-        .filter(|signal| blocked & 1 << (signal - 1) == 0)
-        .collect();
     let expected = [
         libc::SIGILL,
         libc::SIGTRAP,
@@ -1234,16 +1308,49 @@ fn a_guest_gets_no_signal_of_the_runners() {
         libc::SIGKILL,
         libc::SIGSEGV,
         libc::SIGSTOP,
+        // What takes a thread out of its guest.
+        libc::SIGURG,
         libc::SIGSYS,
         // The C library needs these two for itself.
         32,
         33,
     ];
-    assert_eq!(open, expected);
+    assert_eq!(open_signals(&runner.status()), expected);
 
     // SAFETY: the runner is this test's own child, and hasn't been waited for.
     assert_eq!(unsafe { libc::kill(runner.pid(), libc::SIGTERM) }, 0);
     assert_eq!(runner.ending(), Some(libc::SIGTERM));
+}
+
+/// Gives back each line it reads.
+fn echoes() {
+    for line in io::stdin().lines() {
+        println!("{}", line.expect("read a line"));
+    }
+}
+
+/// The signal of a push also has to reach a thread whose guest waits in a
+/// system call, where it ends the host's call.
+#[test]
+fn a_push_isnt_kept_from_a_guest_that_waits() {
+    let mut command = guest("echoes");
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut runner = Running(command.spawn().expect("start the runner"));
+    let mut input = runner.0.stdin.take().expect("the guest's input");
+    let output = runner.0.stdout.take().expect("the guest's output");
+    input.write_all(b"a line\n").expect("write a line");
+    let mut line = String::new();
+    BufReader::new(output)
+        .read_line(&mut line)
+        .expect("read it back");
+    assert_eq!(line, "a line\n");
+    // It waits for another line, which doesn't come.
+    let mut status = runner.status();
+    while !status.contains("State:\tS") {
+        std::thread::sleep(Duration::from_millis(1));
+        status = runner.status();
+    }
+    assert!(open_signals(&status).contains(&libc::SIGURG), "{status}");
 }
 
 /// The runner handles the signals of faults, its own and its guests'. One that

@@ -37,6 +37,7 @@ pub mod window;
 
 use std::io;
 
+pub use r#unsafe::push;
 pub use r#unsafe::trap;
 
 /// Why a run ended without an exit status of its guest's.

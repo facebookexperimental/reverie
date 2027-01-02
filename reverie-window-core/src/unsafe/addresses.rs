@@ -60,6 +60,13 @@ impl Addresses {
         Ok(addresses)
     }
 
+    /// Addresses that nobody has reserved, for a test of who waits for the
+    /// window. No guest may run with them.
+    #[cfg(test)]
+    pub(crate) fn unreserved() -> Self {
+        Self(())
+    }
+
     fn keep_free(&self, range: Range<u64>, fixed: c_int) -> Result<()> {
         self.mmap(
             &range,

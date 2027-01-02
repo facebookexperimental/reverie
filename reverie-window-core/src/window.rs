@@ -17,9 +17,12 @@
 //! the guest gave it. So LinuxEmu never needs this range, and can work on one
 //! guest's memory while another guest runs.
 
+use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::ops::Range;
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 
@@ -34,6 +37,7 @@ use crate::cpu::Cpu;
 use crate::trap::Thread;
 use crate::trap::Trap;
 use crate::r#unsafe::addresses::Addresses;
+use crate::r#unsafe::push;
 
 /// The first address a guest may use. Linux keeps programs from mapping
 /// anything lower unless the host says otherwise (`vm.mmap_min_addr`).
@@ -60,7 +64,225 @@ pub struct Counts {
 /// The window, which one guest at a time runs in.
 pub struct Window {
     addresses: Addresses,
-    view: Mutex<View>,
+    turns: Turns,
+}
+
+/// One guest task as the window can reach it: its id, whether another task
+/// has pushed it, and the push itself. The pushed check is an acquire load
+/// in the caller's implementation, because the window blocks the signal and
+/// then checks it before entry, and that ordering prevents a lost push.
+pub trait WindowGuest: Send + Sync {
+    fn id(&self) -> i32;
+    fn pushed(&self) -> bool;
+    fn push(&self);
+}
+
+/// Whose turn it is to use the window, and what the window shows meanwhile.
+///
+/// Guests wait here in the open rather than inside a bare mutex, so the
+/// choice of who runs next is one step this crate makes on purpose
+/// (`who_runs_next`), with every waiting guest named. Today that choice is
+/// the guest that has waited longest. A caller that schedules its guests
+/// itself can own that one step later without touching how a guest enters
+/// or leaves, which a mutex would have hidden from it.
+///
+/// The state lock is held only to choose a guest and to change what the
+/// window shows, never while a guest runs. Other guests can therefore join
+/// the queue while one runs, and a guest that waits in a system call isn't
+/// in the queue at all: LinuxEmu holds that host thread outside the window.
+#[derive(Default)]
+struct Turns {
+    state: Mutex<TurnState>,
+}
+
+#[derive(Default)]
+struct TurnState {
+    view: View,
+    waiting: VecDeque<Waiting>,
+    /// The guest using the window now, if one is, so a guest that has waited
+    /// long enough can push it out.
+    running: Option<Running>,
+    next_ticket: u64,
+}
+
+struct Running {
+    ticket: u64,
+    task: Option<Arc<dyn WindowGuest>>,
+}
+
+/// How long a guest may compute while another waits for the window. A guest
+/// that makes system calls gives the window up at each one, so this only
+/// bounds one that doesn't.
+const QUANTUM: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// One guest waiting for the window, in the order it arrived.
+struct Waiting {
+    ticket: u64,
+    /// The guest task, or nothing for the runner's own housekeeping. The
+    /// choice below doesn't read it yet, because waiting longest is enough
+    /// for a prototype; it's here so that a scheduler's choice can.
+    #[expect(
+        dead_code,
+        reason = "who_runs_next chooses by arrival today; the guest is recorded so a scheduler can choose by guest instead"
+    )]
+    guest: Option<i32>,
+    /// This waiter's own wake, so a turn's end can wake only the next guest
+    /// rather than every guest waiting behind it.
+    chosen: Arc<Condvar>,
+}
+
+/// The ticket of the guest that runs next: the one that has waited longest.
+fn who_runs_next(waiting: &VecDeque<Waiting>) -> Option<u64> {
+    waiting.front().map(|waiting| waiting.ticket)
+}
+
+/// One guest's turn in the window. Dropping it lets the next guest be chosen,
+/// even if the guest's entry panicked.
+pub struct Turn<'a> {
+    window: &'a Window,
+    ticket: u64,
+}
+
+impl Turns {
+    /// Waits until `guest` is chosen to use the window, or gives up its place
+    /// if another task pushes it first. A process that's ending shouldn't
+    /// wait for a turn it no longer needs, and a task with a signal to take
+    /// shouldn't wait behind a guest that computes.
+    ///
+    /// A guest that waits a whole quantum pushes the guest that's running.
+    /// That's what takes the processor away from a guest that spins: it stops
+    /// like a fault would stop it, finds nothing pending, and queues again
+    /// behind the guest that pushed it.
+    fn take<'a>(
+        &'a self,
+        window: &'a Window,
+        guest: Option<&Arc<dyn WindowGuest>>,
+    ) -> Option<Turn<'a>> {
+        let mut state = self.lock();
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        let chosen = Arc::new(Condvar::new());
+        state.waiting.push_back(Waiting {
+            ticket,
+            guest: guest.map(|task| task.id()),
+            chosen: chosen.clone(),
+        });
+        loop {
+            if guest.is_some_and(|task| task.pushed()) {
+                state.waiting.retain(|waiting| waiting.ticket != ticket);
+                let next = state.waiting.front().map(|waiting| waiting.chosen.clone());
+                drop(state);
+                // The guest behind this one may be next now.
+                if let Some(next) = next {
+                    next.notify_all();
+                }
+                return None;
+            }
+            if state.running.is_none() && who_runs_next(&state.waiting) == Some(ticket) {
+                state.waiting.retain(|waiting| waiting.ticket != ticket);
+                state.running = Some(Running {
+                    ticket,
+                    task: guest.cloned(),
+                });
+                return Some(Turn { window, ticket });
+            }
+            let (next, timed_out) = chosen
+                .wait_timeout(state, QUANTUM)
+                .expect("a guest's entry panicked");
+            state = next;
+            if timed_out.timed_out()
+                && who_runs_next(&state.waiting) == Some(ticket)
+                && let Some(task) = state
+                    .running
+                    .as_ref()
+                    .and_then(|running| running.task.clone())
+            {
+                // Only the guest at the front pushes, so a queue of waiters
+                // doesn't signal the running guest once each.
+                drop(state);
+                task.push();
+                state = self.lock();
+            }
+        }
+    }
+
+    /// Wakes the queue, so a guest another task has just pushed can notice.
+    /// The signal alone can't do this, because a host condition variable
+    /// goes back to sleep after one.
+    fn wake(&self) {
+        let waiting: Vec<_> = self
+            .lock()
+            .waiting
+            .iter()
+            .map(|waiting| waiting.chosen.clone())
+            .collect();
+        for chosen in waiting {
+            chosen.notify_all();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TurnState> {
+        self.state.lock().expect("a guest's entry panicked")
+    }
+}
+
+impl Turn<'_> {
+    /// Runs the guest until it stops, keeping this turn for the caller.
+    pub fn run(
+        &self,
+        guest: &Arc<dyn WindowGuest>,
+        thread: &Thread,
+        cpu: &mut Cpu,
+        memory: &GuestMemory,
+    ) -> Result<Trap> {
+        self.view(|view| -> Result<()> {
+            view.show(memory, &self.window.addresses)?;
+            view.counts.entries += 1;
+            Ok(())
+        })?;
+        // Block the push for the check, so one can't arrive between it and
+        // the entry and then be forgotten by a guest that computes. The
+        // guest's frame unblocks it again, so a push sent from here on stops
+        // the guest itself.
+        push::block();
+        if guest.pushed() {
+            push::unblock();
+            return Ok(Trap::Pushed);
+        }
+        let trap = thread.run(cpu, &self.window.addresses);
+        // Thread::run unblocks the push once it has copied the frame.
+        trap
+    }
+
+    /// Whether `memory` has changed since the guest was last let run. Another
+    /// thread's system call can change it during this turn, and the window
+    /// shows that only when the guest runs again.
+    pub fn outdated(&self, memory: &GuestMemory) -> bool {
+        self.view(|view| view.outdated(memory))
+    }
+
+    /// Changes what the window shows. Only the guest whose turn it is may, and
+    /// it does so before it runs rather than while it runs.
+    fn view<T>(&self, change: impl FnOnce(&mut View) -> T) -> T {
+        change(&mut self.window.turns.lock().view)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut state = self.window.turns.lock();
+        assert_eq!(
+            state.running.as_ref().map(|running| running.ticket),
+            Some(self.ticket),
+            "a turn ended twice"
+        );
+        state.running = None;
+        let next = state.waiting.front().map(|waiting| waiting.chosen.clone());
+        drop(state);
+        if let Some(next) = next {
+            next.notify_all();
+        }
+    }
 }
 
 /// Where the window's changes go: this process's addresses, or in a test a
@@ -106,39 +328,66 @@ impl Window {
     pub fn reserve() -> Result<Self> {
         Ok(Self {
             addresses: Addresses::reserve()?,
-            view: Mutex::default(),
+            turns: Turns::default(),
         })
     }
 
-    /// Runs the guest `cpu` in `memory` on this thread until it stops. Other
-    /// guests wait meanwhile.
-    pub fn run(&self, thread: &Thread, cpu: &mut Cpu, memory: &GuestMemory) -> Result<Trap> {
-        let mut view = self.lock();
-        view.show(memory, &self.addresses)?;
-        view.counts.entries += 1;
-        // The lock keeps the window as it is until the guest has stopped.
-        thread.run(cpu, &self.addresses)
+    /// Waits for `guest`'s turn. The caller may keep it through calls that
+    /// can't wait, which is what stops two busy guests from remapping the
+    /// window at every system call; it gives the turn up before a call that
+    /// may wait, at an exit, and after a fixed number of calls.
+    pub fn turn(&self, guest: &Arc<dyn WindowGuest>) -> Option<Turn<'_>> {
+        self.turns.take(self, Some(guest))
+    }
+
+    /// Runs one guest entry, taking and dropping a turn for it alone.
+    pub fn run(
+        &self,
+        guest: &Arc<dyn WindowGuest>,
+        thread: &Thread,
+        cpu: &mut Cpu,
+        memory: &GuestMemory,
+    ) -> Result<Trap> {
+        match self.turn(guest) {
+            Some(turn) => turn.run(guest, thread, cpu, memory),
+            None => Ok(Trap::Pushed),
+        }
+    }
+
+    /// Wakes guests waiting for the window, after another task pushes one.
+    pub fn wake(&self) {
+        self.turns.wake();
+    }
+
+    /// Does `work` while no guest runs, which is what copying a memory one
+    /// of its threads is still writing needs.
+    pub fn while_stopped<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _turn = self
+            .turns
+            .take(self, None)
+            .expect("housekeeping isn't pushed");
+        work()
     }
 
     /// Stops showing `memory`, whose process has ended or runs another
     /// program now, so that the files it mapped can be closed.
     pub fn forget(&self, memory: &GuestMemory) -> Result<()> {
-        let mut view = self.lock();
-        match &view.shown {
-            Some(shown) if shown.memory.same_address_space(memory) => {
-                view.replace(None, &self.addresses)
-            }
-            _ => Ok(()),
-        }
+        // Housekeeping takes a turn like a guest does, since it changes the
+        // same addresses a running guest is using.
+        self.turns
+            .take(self, None)
+            .expect("housekeeping isn't pushed")
+            .view(|view| match &view.shown {
+                Some(shown) if shown.memory.same_address_space(memory) => {
+                    view.replace(None, &self.addresses)
+                }
+                _ => Ok(()),
+            })
     }
 
     /// What the window did so far.
     pub fn counts(&self) -> Counts {
-        self.lock().counts
-    }
-
-    fn lock(&self) -> MutexGuard<'_, View> {
-        self.view.lock().expect("a guest's entry panicked")
+        self.turns.lock().view.counts
     }
 }
 
@@ -169,6 +418,14 @@ impl View {
             mapped,
         };
         self.replace(Some(next), place)
+    }
+
+    /// Whether the window shows something else than `memory` as it is now.
+    fn outdated(&self, memory: &GuestMemory) -> bool {
+        !self.shown.as_ref().is_some_and(|shown| {
+            shown.memory.same_address_space(memory)
+                && shown.mapped.version == memory.host_ranges_version()
+        })
     }
 
     /// Changes the window from what it shows to `next`, touching only the
@@ -292,6 +549,9 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::os::fd::AsRawFd;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering::SeqCst;
 
     use super::*;
 
@@ -448,6 +708,20 @@ mod tests {
         assert!(record.pages.borrow().is_empty());
     }
 
+    #[test]
+    fn a_memory_that_changed_since_it_was_shown_is_outdated() {
+        let memories = [memory(&[(0..8, WRITE)]), memory(&[(0..8, WRITE)])];
+        let (mut view, record) = (View::default(), Record::default());
+        assert!(view.outdated(&memories[0]), "nothing is shown");
+        view.show(&memories[0], &record).expect("show a memory");
+        assert!(!view.outdated(&memories[0]));
+        assert!(view.outdated(&memories[1]), "another memory");
+        map(&memories[0], 8..9, WRITE);
+        assert!(view.outdated(&memories[0]), "one more page");
+        view.show(&memories[0], &record).expect("show the change");
+        assert!(!view.outdated(&memories[0]));
+    }
+
     /// A page's contents stay where they are when only its access changes, and
     /// nothing at all happens when the guest changed nothing.
     #[test]
@@ -492,5 +766,107 @@ mod tests {
                 .expect_err("a window left half done");
             assert_eq!(*record.pages.borrow(), left_behind);
         }
+    }
+
+    /// A guest that waits for the window and never runs in it.
+    #[derive(Default)]
+    struct Waiter {
+        /// Whether another task wants it back.
+        wanted: AtomicBool,
+        /// How often it was to leave its guest code.
+        pushes: AtomicU32,
+    }
+
+    impl WindowGuest for Waiter {
+        fn id(&self) -> i32 {
+            0
+        }
+
+        fn pushed(&self) -> bool {
+            self.wanted.load(SeqCst)
+        }
+
+        fn push(&self) {
+            self.pushes.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn waiter() -> (Arc<Waiter>, Arc<dyn WindowGuest>) {
+        let waiter = Arc::new(Waiter::default());
+        (waiter.clone(), waiter)
+    }
+
+    fn window() -> Window {
+        Window {
+            addresses: Addresses::unreserved(),
+            turns: Turns::default(),
+        }
+    }
+
+    /// Waits until `reached`, which another thread sees to. A minute without it
+    /// means it won't come.
+    #[track_caller]
+    fn until(reached: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !reached() {
+            assert!(start.elapsed().as_secs() < 60, "it doesn't come");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_guest_that_has_waited_longest_is_next() {
+        let window = window();
+        let first = window.turn(&waiter().1).expect("a free window");
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for guest in 1..=5 {
+                scope.spawn({
+                    let (window, order) = (&window, &order);
+                    move || {
+                        let _turn = window.turn(&waiter().1).expect("a turn");
+                        order.lock().expect("the order so far").push(guest);
+                    }
+                });
+                // The next one comes when this one is in the queue.
+                until(|| window.turns.lock().waiting.len() == guest);
+            }
+            drop(first);
+        });
+        assert_eq!(order.into_inner().expect("the order"), [1, 2, 3, 4, 5]);
+    }
+
+    /// The one that runs wouldn't stop by itself: it only ends its turn after
+    /// it was pushed.
+    #[test]
+    fn a_guest_that_waits_pushes_the_one_that_runs() {
+        let window = window();
+        let (running, guest) = waiter();
+        let turn = window.turn(&guest).expect("a free window");
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| window.turn(&waiter().1).is_some());
+            until(|| running.pushes.load(SeqCst) > 0);
+            drop(turn);
+            assert!(next.join().expect("the guest that waited"));
+        });
+    }
+
+    #[test]
+    fn a_guest_that_is_wanted_back_leaves_the_queue() {
+        let window = window();
+        let turn = window.turn(&waiter().1).expect("a free window");
+        let (wanted, guest) = waiter();
+        std::thread::scope(|scope| {
+            let leaves = scope.spawn(|| window.turn(&guest).is_none());
+            until(|| window.turns.lock().waiting.len() == 1);
+            let behind = scope.spawn(|| window.turn(&waiter().1).is_some());
+            until(|| window.turns.lock().waiting.len() == 2);
+            wanted.wanted.store(true, SeqCst);
+            window.wake();
+            assert!(leaves.join().expect("the guest that is wanted back"));
+            // The one behind it is next now.
+            drop(turn);
+            assert!(behind.join().expect("the guest behind it"));
+        });
     }
 }

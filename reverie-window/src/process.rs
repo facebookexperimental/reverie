@@ -56,11 +56,13 @@ use reverie_linuxemu::extension::RecordedRefusal;
 use reverie_linuxemu::extension::RefusalLog;
 use reverie_linuxemu::machine::FixedMachine;
 use reverie_window_core::cpu::Cpu;
+use reverie_window_core::push;
 use reverie_window_core::trap::Thread;
 use reverie_window_core::trap::Trap;
 use reverie_window_core::window::Counts;
 use reverie_window_core::window::PLACEMENT;
 use reverie_window_core::window::Window;
+use reverie_window_core::window::WindowGuest;
 
 use crate::Error;
 use crate::Result;
@@ -259,6 +261,25 @@ struct ChildExit {
     _parent: reverie_linuxemu::executor::ProcessSignalBindingGuard,
 }
 
+/// A process's only thread, as the guests know it that want the window next.
+/// Nothing takes it out of its own code yet, so they wait until it stops by
+/// itself.
+struct OnlyThread {
+    host_tid: i32,
+}
+
+impl WindowGuest for OnlyThread {
+    fn id(&self) -> i32 {
+        self.host_tid
+    }
+
+    fn pushed(&self) -> bool {
+        false
+    }
+
+    fn push(&self) {}
+}
+
 impl Process {
     /// The first process's thread.
     fn run_as_root(mut self) {
@@ -301,12 +322,18 @@ impl Process {
     /// Runs the process until it has exited, as far as that is its own doing.
     fn run(&mut self) -> Result<ExitStatus> {
         let thread = Thread::new()?;
+        let guest: Arc<dyn WindowGuest> = Arc::new(OnlyThread {
+            host_tid: push::host_tid(),
+        });
         loop {
             let trap = self
                 .machine
                 .window
-                .run(&thread, &mut self.cpu, &self.memory)?;
+                .run(&guest, &thread, &mut self.cpu, &self.memory)?;
             let exit = match trap {
+                // Somebody outside the run sent the signal of a push. The
+                // guest has nothing to do then, and goes on.
+                Trap::Pushed => None,
                 Trap::Call(number) => self.call(number)?,
                 Trap::Fault(fault) => {
                     self.raise(fault)?;

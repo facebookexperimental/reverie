@@ -33,11 +33,12 @@ directly.
   AVX-512 included. The runner keeps a copy, puts the call's result in it, and
   gives it to `rt_sigreturn`, which restores all of it at once.
 - **Processes.** Each guest process has a memory and a host thread of its own.
-  They share the one range of addresses, so one of them runs at a time. A
-  process that waits in a system call lets the others run. A `vfork` child runs
-  in its parent's memory while the parent waits. Children of a process that has
-  ended get an init outside the run as their parent, with the pid 1, and the run
-  goes on until they have ended too.
+  They share the one range of addresses, so one of them runs at a time, and the
+  one that has waited longest is next. A process that waits in a system call
+  lets the others run. A `vfork` child runs in its parent's memory while the
+  parent waits. Children of a process that has ended get an init outside the run
+  as their parent, with the pid 1, and the run goes on until they have ended
+  too.
 - **Links in `/proc`.** LinuxEmu leaves a process's links to its program,
   working directory and open files to the tool that usually runs over it. The
   runner answers a `readlink` of them as Linux does. A program whose libraries
@@ -58,8 +59,7 @@ directly.
 - Taking the processor away from a guest. One that computes without a system
   call keeps the others waiting until its next one. No signal reaches it before
   that, not even one from its own `alarm`, and a run doesn't end before all of
-  its processes have. Guests don't wait in a line for their turn either, so one
-  that makes many short calls can hold the others back for a while.
+  its processes have.
 - Runs that repeat. Besides the clock, `CPUID`, `RDTSC` and `RDRAND` give a
   guest the host's answers, and the order in which processes run is the host's
   too.
