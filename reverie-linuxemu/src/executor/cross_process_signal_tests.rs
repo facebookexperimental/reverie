@@ -2698,3 +2698,88 @@ fn timer_overruns_snapshot_at_delivery_and_delete_drops_the_signal() {
     assert_eq!(call!(libc::SYS_timer_create,[1,0,0x300,0,0,0]),0);
     assert_eq!(call!(libc::SYS_timer_getoverrun,[0,0,0,0,0,0]),0);
 }
+
+#[test]
+fn a_standalone_machine_agrees_on_its_cpus_and_pipe_size() {
+    let root = TestDir::new();
+    let machine = crate::machine::FixedMachine { cpus: 4, ..crate::machine::FixedMachine::standalone() };
+    let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111])).with_machine(machine).unwrap().build());
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, 16 * PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, 16 * PAGE_SIZE, false).unwrap(); memory.enable_user_access();
+    let read = |executor: &mut ElfExecutor, memory: &mut GuestMemory, path: &str| {
+        memory.write(0x100, format!("{path}\0").as_bytes()).unwrap();
+        let fd = executor.execute(&SyscallRequest::new(libc::SYS_open as u64, [0x100, 0, 0, 0, 0, 0]), memory);
+        assert!(fd >= 0, "{path}: {fd}");
+        let count = executor.execute(&SyscallRequest::new(libc::SYS_read as u64, [fd as u64, 0x800, 0x8000, 0, 0, 0]), memory);
+        let mut bytes = vec![0; count as usize]; memory.read(0x800, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let cpuinfo = read(&mut executor, &mut memory, "/proc/cpuinfo");
+    assert_eq!(cpuinfo.matches("processor\t").count(), 4, "{cpuinfo}");
+    assert!(cpuinfo.contains("siblings\t: 4"));
+    let stat = read(&mut executor, &mut memory, "/proc/stat");
+    assert!(stat.lines().filter(|l| l.starts_with("cpu") && l[3..].starts_with(char::is_numeric)).count() == 4, "{stat}");
+    for (path, want) in [("/sys/devices/system/cpu/online", "0-3\n"), ("/sys/devices/system/cpu/possible", "0-3\n"), ("/sys/devices/system/cpu/kernel_max", "3\n"), ("/sys/devices/system/cpu/cpu3/online", "1\n"), ("/sys/devices/system/cpu/cpu3/topology/core_id", "3\n"), ("/proc/sys/fs/pipe-max-size", "8192\n")] {
+        assert_eq!(read(&mut executor, &mut memory, path), want, "{path}");
+    }
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_pipe2 as u64, [0x100, 0, 0, 0, 0, 0]), &memory), 0);
+    let mut fds = [0u8; 8]; memory.read(0x100, &mut fds).unwrap();
+    let read_fd = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_fcntl as u64, [read_fd as u64, libc::F_GETPIPE_SZ as u64, 0, 0, 0, 0]), &memory), 8192);
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_fcntl as u64, [read_fd as u64, libc::F_SETPIPE_SZ as u64, 65536, 0, 0, 0]), &memory), negative_errno(libc::EPERM));
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_fcntl as u64, [read_fd as u64, libc::F_SETPIPE_SZ as u64, 4096, 0, 0, 0]), &memory), 4096);
+}
+
+#[test]
+fn a_large_machine_renders_siblings_and_a_file_is_not_a_pipe() {
+    let root = TestDir::new();
+    std::fs::write(root.0.join("plain"), b"x").unwrap();
+    let machine = crate::machine::FixedMachine {
+        cpus: 65,
+        ..crate::machine::FixedMachine::standalone()
+    };
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .with_machine(machine)
+        .unwrap()
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, 16 * PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, 16 * PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let path = "/sys/devices/system/cpu/cpu64/topology/thread_siblings";
+    memory.write(0x100, format!("{path}\0").as_bytes()).unwrap();
+    let fd = executor.execute(
+        &SyscallRequest::new(libc::SYS_open as u64, [0x100, 0, 0, 0, 0, 0]),
+        &memory,
+    );
+    assert!(fd >= 0, "{fd}");
+    let count = executor.execute(
+        &SyscallRequest::new(libc::SYS_read as u64, [fd as u64, 0x800, 0x800, 0, 0, 0]),
+        &memory,
+    );
+    let mut bytes = vec![0; count as usize];
+    memory.read(0x800, &mut bytes).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "1,00000000,00000000\n");
+    // A regular file isn't a pipe, whatever size the guest asks for.
+    memory.write(0x100, b"plain\0").unwrap();
+    let fd = executor.execute(
+        &SyscallRequest::new(libc::SYS_open as u64, [0x100, 0, 0, 0, 0, 0]),
+        &memory,
+    );
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_fcntl as u64,
+                [fd as u64, libc::F_SETPIPE_SZ as u64, 65536, 0, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EBADF)
+    );
+}

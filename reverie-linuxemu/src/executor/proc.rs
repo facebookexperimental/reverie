@@ -569,7 +569,71 @@ pub(super) fn synthetic_proc_content_normalized<S: reverie::provider::AddressSpa
     state: &LoadedStaticElf<S>,
     normalized: &[u8],
 ) -> Option<Vec<u8>> {
-    state.extension_proc_content(normalized)
+    machine_content(state, normalized).or_else(|| state.extension_proc_content(normalized))
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review the standalone CPU readers.
+/// A CPU mask as Linux prints it: comma-separated 32-bit groups,
+/// highest first, the first with as many digits as its bits need
+/// and every other padded to eight.
+fn cpu_mask(cpus: u32, set: impl Fn(u32) -> bool) -> String {
+    let groups = cpus.div_ceil(32).max(1);
+    (0..groups).rev().enumerate().map(|(at, group)| {
+        let bits: u64 = (0..32).filter(|b| group * 32 + b < cpus && set(group * 32 + b)).map(|b| 1_u64 << b).sum();
+        if at == 0 {
+            let width = ((cpus.max(1) - 1) % 32 + 1).div_ceil(4) as usize;
+            format!("{bits:0width$x}")
+        } else { format!("{bits:08x}") }
+    }).collect::<Vec<_>>().join(",")
+}
+
+/// Every CPU reader takes its count from the configured machine, so
+/// a guest that counts cpuinfo, reads stat and asks sysfs or its
+/// affinity mask can't get two answers. A tool-hosted run keeps the
+/// tool's files.
+fn machine_content<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    path: &[u8],
+) -> Option<Vec<u8>> {
+    if state.extension_table.mode() != crate::extension::CompositionMode::Standalone {
+        return None;
+    }
+    let machine = state.extension_table.machine();
+    let cpus = machine.cpus.max(1);
+    let list = if cpus == 1 { "0".to_string() } else { format!("0-{}", cpus - 1) };
+    let content = match path {
+        b"/proc/cpuinfo" => (0..cpus).map(|cpu| format!(
+            "processor\t: {cpu}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: Virtual CPU\nstepping\t: 1\nmicrocode\t: 0x0\ncpu MHz\t\t: 1000.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: {cpus}\ncore id\t\t: {cpu}\ncpu cores\t: {cpus}\napicid\t\t: {cpu}\ninitial apicid\t: {cpu}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 16\nwp\t\t: yes\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch invpcid_single ssbd ibrs ibpb stibp fsgsbase bmi1 hle avx2 smep bmi2 erms invpcid rtm rdseed adx smap clflushopt clwb avx512f avx512dq avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx512vbmi umip pku avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid movdiri movdir64b\nbugs\t\t:\nbogomips\t: 2000.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 46 bits physical, 57 bits virtual\npower management:\n\n"
+        )).collect::<String>(),
+        b"/proc/stat" => {
+            let mut out = format!("cpu  0 0 0 {} 0 0 0 0 0 0\n", cpus * 100);
+            for cpu in 0..cpus { out += &format!("cpu{cpu} 0 0 0 100 0 0 0 0 0 0\n"); }
+            out + "intr 0\nctxt 0\nbtime 1767225600\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0 0\n"
+        }
+        b"/proc/sys/fs/pipe-max-size" => format!("{}\n", machine.pipe_max_size),
+        b"/sys/devices/system/cpu/online" | b"/sys/devices/system/cpu/possible"
+        | b"/sys/devices/system/cpu/present" => format!("{list}\n"),
+        b"/sys/devices/system/cpu/kernel_max" => format!("{}\n", cpus - 1),
+        b"/sys/devices/system/cpu/offline" => "\n".to_string(),
+        _ => {
+            let rest = path.strip_prefix(b"/sys/devices/system/cpu/cpu")?;
+            let (number, file) = rest.iter().position(|b| *b == b'/').map(|at| (&rest[..at], &rest[at..]))?;
+            let cpu: u32 = std::str::from_utf8(number).ok()?.parse().ok()?;
+            if cpu >= cpus || number != cpu.to_string().as_bytes() { return None; }
+            match file {
+                b"/online" => "1\n".to_string(),
+                b"/topology/physical_package_id" => "0\n".to_string(),
+                b"/topology/core_id" => format!("{cpu}\n"),
+                b"/topology/thread_siblings_list" => format!("{cpu}\n"),
+                b"/topology/core_siblings_list" => format!("{list}\n"),
+                b"/topology/thread_siblings" => format!("{}\n", cpu_mask(cpus, |c| c == cpu)),
+                b"/topology/core_siblings" => format!("{}\n", cpu_mask(cpus, |_| true)),
+                _ => return None,
+            }
+        }
+    };
+    Some(content.into_bytes())
 }
 
 /// Whether `path` names a served synthetic proc file: a core
@@ -864,5 +928,21 @@ fn synthetic_descriptor_seconds<S: reverie::provider::AddressSpaceOwner>(
     {
         Some(IdentityTimestamps::ProcSnapshot) => Some(0),
         Some(IdentityTimestamps::Host) | None => None,
+    }
+}
+
+#[cfg(test)]
+mod cpu_mask_tests {
+    use super::cpu_mask;
+    #[test]
+    fn masks_pad_like_linux() {
+        assert_eq!(cpu_mask(65, |c| c == 64), "1,00000000,00000000");
+        assert_eq!(cpu_mask(65, |_| true), "1,ffffffff,ffffffff");
+        assert_eq!(cpu_mask(64, |c| c == 63), "80000000,00000000");
+        assert_eq!(cpu_mask(64, |_| true), "ffffffff,ffffffff");
+        assert_eq!(cpu_mask(4, |c| c == 0), "1");
+        assert_eq!(cpu_mask(4, |_| true), "f");
+        assert_eq!(cpu_mask(64, |c| c == 0), "00000000,00000001");
+        assert_eq!(cpu_mask(316, |c| c == 0), "0000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000001");
     }
 }

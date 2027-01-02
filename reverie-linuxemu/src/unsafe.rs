@@ -504,6 +504,16 @@ pub(crate) fn host_pipe_capacity(fd: RawFd) -> usize {
     unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) }.max(0) as usize
 }
 
+pub(crate) fn host_pipe_size(fd: RawFd) -> libc::c_int {
+    // SAFETY: F_GETPIPE_SZ takes no argument.
+    unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) }
+}
+
+pub(crate) fn host_set_pipe_size(fd: RawFd, size: libc::c_int) -> bool {
+    // SAFETY: F_SETPIPE_SZ consumes one int size and touches no memory.
+    (unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, size) }) >= 0
+}
+
 pub(crate) fn host_copy_file_range(
     in_fd: RawFd,
     in_offset: HostOffset<'_>,

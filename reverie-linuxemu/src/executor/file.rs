@@ -2830,12 +2830,26 @@ pub(super) fn fcntl<
             let result = unsafe { libc::fcntl(host_fd, libc::F_GETPIPE_SZ) };
             if result < 0 {
                 io_error(std::io::Error::last_os_error())
+            } else if state.extension_table.mode() == crate::extension::CompositionMode::Standalone {
+                i64::from(result.min(state.extension_table.machine().pipe_max_size as libc::c_int))
             } else {
                 i64::from(result)
             }
         }
         libc::F_SETPIPE_SZ => {
             let size = args[2] as libc::c_int;
+            // The host says what the descriptor is first: a regular
+            // file gives EBADF here, and only a pipe reaches the
+            // machine's limit.
+            // SAFETY: host_fd names a live descriptor; F_GETPIPE_SZ takes no third argument.
+            if crate::r#unsafe::host_pipe_size(host_fd) < 0 {
+                return io_error(std::io::Error::last_os_error());
+            }
+            if state.extension_table.mode() == crate::extension::CompositionMode::Standalone
+                && size > 0 && (args[2] as u32) > state.extension_table.machine().pipe_max_size
+            {
+                return negative_errno(libc::EPERM);
+            }
             // SAFETY: host_fd names a live descriptor; F_SETPIPE_SZ consumes one int size.
             let result = unsafe { libc::fcntl(host_fd, libc::F_SETPIPE_SZ, size) };
             if result < 0 {

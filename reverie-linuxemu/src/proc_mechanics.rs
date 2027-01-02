@@ -119,6 +119,9 @@ pub fn synthetic_statx(
 /// `/proc/self` form, so both spellings resolve identically. Returns
 /// `None` for a path outside `/proc`.
 pub fn normalize_self_path(path: &[u8], own_pid: i32) -> Option<Vec<u8>> {
+    if path.starts_with(b"/sys/devices/system/cpu") {
+        return Some(path.to_vec());
+    }
     if path != b"/proc" && !path.starts_with(b"/proc/") {
         return None;
     }

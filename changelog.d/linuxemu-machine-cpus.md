@@ -1,0 +1,1 @@
+- LinuxEmu: a standalone guest's cpuinfo, stat and sysfs CPU files agree with its configured CPU count, and its pipes start at two pages.

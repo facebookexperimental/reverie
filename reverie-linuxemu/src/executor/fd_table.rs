@@ -2782,6 +2782,14 @@ pub(super) fn pipe2<
     let read_end = unsafe { std::fs::File::from_raw_fd(host_fds[0]) };
     // SAFETY: pipe2 returned two new owned descriptors on success.
     let write_end = unsafe { std::fs::File::from_raw_fd(host_fds[1]) };
+    if state.extension_table.mode() == crate::extension::CompositionMode::Standalone
+        && !crate::r#unsafe::host_set_pipe_size(
+            host_fds[0],
+            state.extension_table.machine().pipe_max_size as libc::c_int,
+        )
+    {
+        return io_error(std::io::Error::last_os_error());
+    }
     let creator = state.pipe_owner_process.clone();
     insert_file_pair(
         memory,

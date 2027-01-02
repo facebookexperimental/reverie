@@ -56,7 +56,9 @@ pub struct FixedMachine {
     pub file_max: u64,
     /// `fs/aio-max-nr`.
     pub aio_max_nr: u64,
-    /// `fs/pipe-max-size`.
+    /// `fs/pipe-max-size`, and the capacity every standalone pipe
+    /// starts with. Two pages is what a tool-hosted run pins, so a
+    /// program sees the same blocking behaviour in both.
     pub pipe_max_size: u32,
     /// The number of CPUs the per-CPU tables render.
     pub cpus: u32,
@@ -93,7 +95,7 @@ impl FixedMachine {
             mmap_min_addr: 65536,
             file_max: 1 << 20,
             aio_max_nr: 65536,
-            pipe_max_size: 1 << 20,
+            pipe_max_size: 8192,
             cpus: 1,
             memory: 2 * 1024 * 1024 * 1024,
         }
