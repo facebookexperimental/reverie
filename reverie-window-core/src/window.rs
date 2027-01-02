@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::time::Duration;
+use std::time::Instant;
 
 use reverie_kvm_core::GuestMemory;
 use reverie_kvm_core::memory::HostRange;
@@ -74,10 +76,12 @@ pub struct Window {
 pub trait WindowGuest: Send + Sync {
     fn id(&self) -> i32;
     fn pushed(&self) -> bool;
-    /// Takes the guest's host thread out of the guest's code. This can run
-    /// after the guest's turn has ended, when that thread does something else
-    /// or has ended too, so the implementor has to keep its id from being
-    /// given to another thread meanwhile.
+    /// Takes the guest's host thread out of the guest's code, by a signal that
+    /// has been sent when this returns. The window calls this only during the
+    /// guest's turn, and that turn doesn't end before this has returned. So
+    /// that thread is still there, and the signal doesn't reach it in
+    /// something it does after the turn. This may use the window, but it
+    /// mustn't wait for the turn to end.
     fn push(&self);
 }
 
@@ -91,12 +95,15 @@ pub trait WindowGuest: Send + Sync {
 /// or leaves, which a mutex would have hidden from it.
 ///
 /// The state lock is held only to choose a guest and to change what the
-/// window shows, never while a guest runs. Other guests can therefore join
-/// the queue while one runs, and a guest that waits in a system call isn't
-/// in the queue at all: LinuxEmu holds that host thread outside the window.
+/// window shows, never while a guest runs or is pushed. Other guests can
+/// therefore join the queue while one runs, and a guest that waits in a system
+/// call isn't in the queue at all: LinuxEmu holds that host thread outside the
+/// window.
 #[derive(Default)]
 struct Turns {
     state: Mutex<TurnState>,
+    /// Woken when a push of the guest that runs has been sent.
+    sent: Condvar,
 }
 
 #[derive(Default)]
@@ -112,12 +119,27 @@ struct TurnState {
 struct Running {
     ticket: u64,
     task: Option<Arc<dyn WindowGuest>>,
+    /// When a guest that waits may push this one. Nobody pushes housekeeping,
+    /// which stops by itself, or a guest whose turn is about to end.
+    until: Option<Instant>,
+    push: Push,
 }
 
-/// How long a guest may compute while another waits for the window. A guest
-/// that makes system calls gives the window up at each one, so this only
-/// bounds one that doesn't.
-const QUANTUM: std::time::Duration = std::time::Duration::from_millis(10);
+/// How far the last push of the guest that runs has come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Push {
+    /// This turn has had none.
+    Never,
+    /// Another thread is sending it.
+    OnItsWay,
+    /// The guest's host thread has it, or gets it from its next system call.
+    Sent,
+}
+
+/// How long a guest may compute while another waits for the window, from the
+/// start of its turn. A guest that makes system calls gives the window up at
+/// each one, so this only bounds one that doesn't.
+const QUANTUM: Duration = Duration::from_millis(10);
 
 /// One guest waiting for the window, in the order it arrived.
 struct Waiting {
@@ -141,10 +163,20 @@ fn who_runs_next(waiting: &VecDeque<Waiting>) -> Option<u64> {
 }
 
 /// One guest's turn in the window. Dropping it lets the next guest be chosen,
-/// even if the guest's entry panicked.
+/// even if the guest's entry panicked. A push from another guest arrives before
+/// that, and none comes after it.
 pub struct Turn<'a> {
     window: &'a Window,
     ticket: u64,
+}
+
+impl TurnState {
+    /// How far the last push in this turn has come.
+    fn push(&self) -> Push {
+        self.running
+            .as_ref()
+            .map_or(Push::Never, |running| running.push)
+    }
 }
 
 impl Turns {
@@ -153,7 +185,7 @@ impl Turns {
     /// wait for a turn it no longer needs, and a task with a signal to take
     /// shouldn't wait behind a guest that computes.
     ///
-    /// A guest that waits a whole quantum pushes the guest that's running.
+    /// The guest that's next pushes the one that has run for a whole quantum.
     /// That's what takes the processor away from a guest that spins: it stops
     /// like a fault would stop it, finds nothing pending, and queues again
     /// behind the guest that pushed it.
@@ -182,32 +214,77 @@ impl Turns {
                 }
                 return None;
             }
-            if state.running.is_none() && who_runs_next(&state.waiting) == Some(ticket) {
-                state.waiting.retain(|waiting| waiting.ticket != ticket);
-                state.running = Some(Running {
-                    ticket,
-                    task: guest.cloned(),
-                });
-                return Some(Turn { window, ticket });
+            // Only the guest at the front pushes, so a queue of waiters
+            // doesn't signal the running guest once each.
+            let mut wait = QUANTUM;
+            if who_runs_next(&state.waiting) == Some(ticket) {
+                let now = Instant::now();
+                let Some(running) = &state.running else {
+                    state.waiting.retain(|waiting| waiting.ticket != ticket);
+                    state.running = Some(Running {
+                        ticket,
+                        task: guest.cloned(),
+                        until: guest.map(|_| now + QUANTUM),
+                        push: Push::Never,
+                    });
+                    return Some(Turn { window, ticket });
+                };
+                match running.until {
+                    Some(until) if until <= now => {
+                        state = self.push_running(state);
+                        continue;
+                    }
+                    Some(until) => wait = until - now,
+                    None => {}
+                }
             }
-            let (next, timed_out) = chosen
-                .wait_timeout(state, QUANTUM)
-                .expect("a guest's entry panicked");
-            state = next;
-            if timed_out.timed_out()
-                && who_runs_next(&state.waiting) == Some(ticket)
-                && let Some(task) = state
-                    .running
-                    .as_ref()
-                    .and_then(|running| running.task.clone())
-            {
-                // Only the guest at the front pushes, so a queue of waiters
-                // doesn't signal the running guest once each.
+            state = chosen
+                .wait_timeout(state, wait)
+                .expect("a guest's entry panicked")
+                .0;
+        }
+    }
+
+    /// Pushes the guest that runs, unless another thread is doing so, and
+    /// gives it another quantum. The state isn't locked meanwhile, but that
+    /// guest's turn doesn't end before the push has been sent ([`Turn`]).
+    fn push_running<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, TurnState>,
+    ) -> MutexGuard<'a, TurnState> {
+        /// Lets the turn end, even if the push panicked.
+        struct Sending<'a>(&'a Turns);
+
+        impl Drop for Sending<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.lock();
+                let running = state.running.as_mut().expect("the turn lasts until now");
+                running.push = Push::Sent;
                 drop(state);
-                task.push();
-                state = self.lock();
+                self.0.sent.notify_all();
             }
         }
+
+        let Some(Running {
+            task: Some(task),
+            until: Some(until),
+            push,
+            ..
+        }) = &mut state.running
+        else {
+            return state;
+        };
+        *until = Instant::now() + QUANTUM;
+        if *push == Push::OnItsWay {
+            return state;
+        }
+        *push = Push::OnItsWay;
+        let task = task.clone();
+        drop(state);
+        let sending = Sending(self);
+        task.push();
+        drop(sending);
+        self.lock()
     }
 
     /// Wakes the queue, so a guest another task has just pushed can notice.
@@ -271,12 +348,21 @@ impl Turn<'_> {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut state = self.window.turns.lock();
-        assert_eq!(
-            state.running.as_ref().map(|running| running.ticket),
-            Some(self.ticket),
-            "a turn ended twice"
-        );
+        let turns = &self.window.turns;
+        let mut state = turns.lock();
+        state
+            .running
+            .as_mut()
+            .filter(|running| running.ticket == self.ticket)
+            .expect("a turn ended twice")
+            .until = None;
+        state = turns
+            .sent
+            .wait_while(state, |state| state.push() == Push::OnItsWay)
+            .expect("a guest's entry panicked");
+        if state.push() == Push::Sent {
+            push::receive();
+        }
         state.running = None;
         let next = state.waiting.front().map(|waiting| waiting.chosen.clone());
         drop(state);
@@ -331,6 +417,15 @@ impl Window {
             addresses: Addresses::reserve()?,
             turns: Turns::default(),
         })
+    }
+
+    /// A window for tests of who uses it. It has no addresses.
+    #[cfg(test)]
+    pub(crate) fn unreserved() -> Self {
+        Self {
+            addresses: Addresses::unreserved(),
+            turns: Turns::default(),
+        }
     }
 
     /// Waits for `guest`'s turn. The caller may keep it through calls that
@@ -797,27 +892,31 @@ mod tests {
         (waiter.clone(), waiter)
     }
 
-    fn window() -> Window {
-        Window {
-            addresses: Addresses::unreserved(),
-            turns: Turns::default(),
-        }
-    }
-
     /// Waits until `reached`, which another thread sees to. A minute without it
     /// means it won't come.
     #[track_caller]
     fn until(reached: impl Fn() -> bool) {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         while !reached() {
             assert!(start.elapsed().as_secs() < 60, "it doesn't come");
             std::thread::yield_now();
         }
     }
 
+    /// Does `work` on another thread. If it waits for good, a minute is enough
+    /// to tell.
+    #[track_caller]
+    fn within_a_minute<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(work()));
+        result
+            .recv_timeout(Duration::from_secs(60))
+            .expect("work that ends")
+    }
+
     #[test]
     fn the_guest_that_has_waited_longest_is_next() {
-        let window = window();
+        let window = Window::unreserved();
         let first = window.turn(&waiter().1).expect("a free window");
         let order = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -841,7 +940,7 @@ mod tests {
     /// it was pushed.
     #[test]
     fn a_guest_that_waits_pushes_the_one_that_runs() {
-        let window = window();
+        let window = Window::unreserved();
         let (running, guest) = waiter();
         let turn = window.turn(&guest).expect("a free window");
         std::thread::scope(|scope| {
@@ -852,9 +951,90 @@ mod tests {
         });
     }
 
+    /// A guest whose push takes a while and uses the window itself.
+    struct PushedSlowly {
+        window: Arc<Window>,
+        /// How many pushes of it have begun, and how many have ended.
+        begun: AtomicU32,
+        ended: AtomicU32,
+    }
+
+    impl WindowGuest for PushedSlowly {
+        fn id(&self) -> i32 {
+            0
+        }
+
+        fn pushed(&self) -> bool {
+            false
+        }
+
+        fn push(&self) {
+            self.window.wake();
+            self.begun.fetch_add(1, SeqCst);
+            std::thread::sleep(3 * QUANTUM);
+            self.ended.fetch_add(1, SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_turn_lasts_until_its_push_has_been_sent() {
+        let window = Arc::new(Window::unreserved());
+        let pushed = Arc::new(PushedSlowly {
+            window: window.clone(),
+            begun: AtomicU32::new(0),
+            ended: AtomicU32::new(0),
+        });
+        // If a push waits for the window for good, so does everyone else.
+        within_a_minute(move || {
+            let guest: Arc<dyn WindowGuest> = pushed.clone();
+            let turn = window.turn(&guest).expect("a free window");
+            std::thread::scope(|scope| {
+                let next = scope.spawn(|| window.turn(&waiter().1).is_some());
+                until(|| pushed.begun.load(SeqCst) > 0);
+                let before = pushed.begun.load(SeqCst);
+                drop(turn);
+                let (begun, ended) = (pushed.begun.load(SeqCst), pushed.ended.load(SeqCst));
+                assert_eq!(begun, ended, "a push goes on after the turn");
+                assert!(
+                    begun <= before + 1,
+                    "{} more pushes in a turn that was to end",
+                    begun - before
+                );
+                assert!(next.join().expect("the guest that waited"));
+            });
+        });
+    }
+
+    /// How long the next guest has waited by then doesn't count.
+    #[test]
+    fn a_guest_has_a_quantum_from_the_start_of_its_turn() {
+        let window = Window::unreserved();
+        let first = window.turn(&waiter().1).expect("a free window");
+        let (second, guest) = waiter();
+        std::thread::scope(|scope| {
+            let computes = scope.spawn(|| {
+                let _turn = window.turn(&guest).expect("a turn");
+                until(|| second.pushes.load(SeqCst) > 0);
+                Instant::now()
+            });
+            until(|| window.turns.lock().waiting.len() == 1);
+            scope.spawn(|| window.turn(&waiter().1).is_some());
+            until(|| window.turns.lock().waiting.len() == 2);
+            std::thread::sleep(QUANTUM / 2);
+            let start = Instant::now();
+            drop(first);
+            let pushed = computes.join().expect("the guest that computes");
+            assert!(
+                pushed - start >= QUANTUM,
+                "pushed after {:?}",
+                pushed - start
+            );
+        });
+    }
+
     #[test]
     fn a_guest_that_is_wanted_back_leaves_the_queue() {
-        let window = window();
+        let window = Window::unreserved();
         let turn = window.turn(&waiter().1).expect("a free window");
         let (wanted, guest) = waiter();
         std::thread::scope(|scope| {

@@ -699,12 +699,15 @@ impl Drop for Thread {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicI32;
     use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::push;
+    use crate::window::Window;
+    use crate::window::WindowGuest;
 
     /// The blocks and the way out of a guest, which these tests use one at a
     /// time. There is no filter of system calls.
@@ -1001,6 +1004,71 @@ mod tests {
             !blocked().contains(&libc::SIGURG),
             "a push can arrive again"
         );
+    }
+
+    /// How many pushes were sent, and how many had been when the last one
+    /// arrived. Two can arrive as one.
+    static SENT: AtomicI32 = AtomicI32::new(0);
+    static ARRIVED: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn arrive(_: c_int) {
+        ARRIVED.store(SENT.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// A guest whose thread is in host code when it's pushed.
+    struct InHostCode(i32);
+
+    impl WindowGuest for InHostCode {
+        fn id(&self) -> i32 {
+            self.0
+        }
+
+        fn pushed(&self) -> bool {
+            false
+        }
+
+        fn push(&self) {
+            SENT.fetch_add(1, Ordering::SeqCst);
+            push::push(self.0);
+        }
+    }
+
+    /// What its thread does next may be a host call that a signal interrupts.
+    #[test]
+    fn a_push_arrives_before_the_turn_ends() {
+        let _blocks = blocks();
+        // SAFETY: zeros are a valid sigaction, and the handler only stores.
+        let before = unsafe {
+            let mut arrives: libc::sigaction = std::mem::zeroed();
+            arrives.sa_sigaction = arrive as *const () as usize;
+            let mut before = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGURG, &arrives, &mut before), 0);
+            before
+        };
+        let window = Window::unreserved();
+        let guest: Arc<dyn WindowGuest> = Arc::new(InHostCode(push::host_tid()));
+        let other: Arc<dyn WindowGuest> = Arc::new(InHostCode(0));
+        let mut late = 0;
+        for round in 0..50 {
+            let start = std::time::Instant::now();
+            let sent = SENT.load(Ordering::SeqCst);
+            let turn = window.turn(&guest).expect("a free window");
+            std::thread::scope(|scope| {
+                scope.spawn(|| window.turn(&other).is_some());
+                while SENT.load(Ordering::SeqCst) == sent {
+                    assert!(start.elapsed().as_secs() < 60, "no push");
+                }
+                for _ in 0..round * 8 {
+                    std::hint::spin_loop();
+                }
+                drop(turn);
+                let arrived = ARRIVED.load(Ordering::SeqCst);
+                late += u32::from(arrived != SENT.load(Ordering::SeqCst));
+            });
+        }
+        // SAFETY: this is the action from above.
+        unsafe { libc::sigaction(libc::SIGURG, &before, std::ptr::null_mut()) };
+        assert_eq!(late, 0, "pushes that arrived after the turn");
     }
 
     /// Code of this process there would have its system calls trapped.

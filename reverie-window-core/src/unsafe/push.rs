@@ -53,6 +53,13 @@ pub fn host_tid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
+/// Returns once the calling thread has every push that was sent to it, unless
+/// it has them [`Blocked`]. The kernel hands a thread its signals when a system
+/// call of its returns, if not before, and this makes one.
+pub(crate) fn receive() {
+    host_tid();
+}
+
 /// Sends the push signal to `host_tid`, a thread of this process.
 ///
 /// The caller holds whatever registration keeps that thread from ending and
