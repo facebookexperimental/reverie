@@ -11505,6 +11505,7 @@ fn child_wait_event_config_authorizing_all(events: &SharedChildWaitEvents) -> u6
             events: Arc::downgrade(events),
             blocked_getpid: None,
             authorize_all_signals: true,
+            order: Arc::default(),
         },
     );
     id
@@ -11515,6 +11516,7 @@ struct ChildWaitEventConfig {
     events: Weak<Mutex<Vec<BackendChildWaitEvent>>>,
     blocked_getpid: Option<i32>,
     authorize_all_signals: bool,
+    order: Arc<Mutex<Vec<(&'static str, i32)>>>,
 }
 
 fn child_wait_event_config_with_block(
@@ -11528,6 +11530,7 @@ fn child_wait_event_config_with_block(
             events: Arc::downgrade(events),
             blocked_getpid,
             authorize_all_signals: false,
+            order: Arc::default(),
         },
     );
     id
@@ -11536,6 +11539,7 @@ fn child_wait_event_config_with_block(
 #[derive(Debug, Default)]
 struct ChildWaitEventLog {
     events: SharedChildWaitEvents,
+    order: Arc<Mutex<Vec<(&'static str, i32)>>>,
     authorize_all_signals: bool,
     control: Mutex<Option<BackendSignalControl>>,
     publications: Mutex<Vec<reverie::ChildExitPublicationResult>>,
@@ -11562,6 +11566,7 @@ impl GlobalTool for ChildWaitEventLog {
                 .events
                 .upgrade()
                 .expect("child wait event config disappeared"),
+            order: config.order.clone(),
             authorize_all_signals: config.authorize_all_signals,
             ..Self::default()
         }
@@ -11667,6 +11672,10 @@ impl GlobalTool for ChildWaitEventLog {
                 .expect("child publication log poisoned")
                 .push(publication);
         }
+        self.order
+            .lock()
+            .unwrap()
+            .push(("wait-event", event.child.tgid.as_raw()));
         self.events
             .lock()
             .expect("child wait-event log poisoned")
@@ -11675,10 +11684,11 @@ impl GlobalTool for ChildWaitEventLog {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ChildWaitEventTool {
     pid: i32,
     blocked_getpid: Option<i32>,
+    order: Arc<Mutex<Vec<(&'static str, i32)>>>,
 }
 
 #[reverie::tool]
@@ -11687,14 +11697,16 @@ impl Tool for ChildWaitEventTool {
     type ThreadState = ();
 
     fn new(pid: Pid, config: &u64) -> Self {
+        let config = CHILD_WAIT_EVENT_CONFIGS
+            .lock()
+            .unwrap()
+            .get(config)
+            .expect("child wait event config disappeared")
+            .clone();
         Self {
             pid: pid.as_raw(),
-            blocked_getpid: CHILD_WAIT_EVENT_CONFIGS
-                .lock()
-                .unwrap()
-                .get(config)
-                .expect("child wait event config disappeared")
-                .blocked_getpid,
+            blocked_getpid: config.blocked_getpid,
+            order: config.order,
         }
     }
 
@@ -11720,6 +11732,16 @@ impl Tool for ChildWaitEventTool {
         } else {
             Ok(guest.inject(syscall).await?)
         }
+    }
+
+    async fn on_exit_process<G: GlobalRPC<Self::GlobalState>>(
+        self,
+        pid: Pid,
+        _global_state: &G,
+        _exit_status: ExitStatus,
+    ) -> Result<(), reverie::Error> {
+        self.order.lock().unwrap().push(("process-exit", pid.as_raw()));
+        Ok(())
     }
 }
 
@@ -12038,6 +12060,17 @@ int main(int argc, char **argv) {
         };
         assert_eq!(status.signal(), Some(libc::SIGSEGV), "mode {mode}");
         assert_eq!(event.forced, forced, "mode {mode}: {event:?}");
+        let order = global.order.lock().unwrap().clone();
+        let at = |kind| {
+            order
+                .iter()
+                .position(|entry| entry.0 == kind && entry.1 == 18)
+                .unwrap_or_else(|| panic!("mode {mode}: missing {kind}: {order:?}"))
+        };
+        assert!(
+            at("wait-event") < at("process-exit"),
+            "mode {mode}: the Tool must admit a forced or ordinary exit before its hook: {order:?}"
+        );
     }
 }
 

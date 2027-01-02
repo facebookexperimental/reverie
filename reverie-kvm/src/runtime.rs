@@ -5226,7 +5226,7 @@ pub struct ToolRunCompletion<G> {
 
 /// Complete the owner after physical worker joins. A fork child's logical wait
 /// result and callback publish immediately after its authoritative process
-/// status, before consuming hooks or recursively joining descendants.
+/// status, before recursively joining descendants.
 fn validate_tool_child_completion(
     completion: reverie::ChildExitCompletion,
     expected_child: reverie::SignalProcessId,
@@ -5321,6 +5321,34 @@ async fn finish_tool_process_after_workers_with_panics<T: Tool>(
             }
         }
     }
+    let mut hook = Some((tool, thread_state));
+    let mut owner = None;
+    macro_rules! run_owner {
+        () => {
+            if let Some((tool, thread_state)) = hook.take() {
+                let result = if pid != tid && panics.worker_execution_panicked() {
+                    drop_panicked_worker_tool(tool, thread_state, panics)
+                } else {
+                    notify_tool_exit_with_panics(
+                        tool,
+                        pid,
+                        tid,
+                        global_state,
+                        config,
+                        thread_state,
+                        ToolExit {
+                            status,
+                            process_exited: pid == tid,
+                        },
+                        failure,
+                        panics,
+                    )
+                    .await
+                };
+                owner = Some(result.map_err(|error| report("owner exit", error)));
+            }
+        };
+    }
     let child_wait = match (
         child_exit,
         outcome.is_ok() && workers.is_ok() && process_status.is_ok(),
@@ -5383,6 +5411,9 @@ async fn finish_tool_process_after_workers_with_panics<T: Tool>(
                                 // already-committed publication decision.
                                 let first_poll =
                                     poll_fn(|cx| Poll::Ready(callback.as_mut().poll(cx))).await;
+                                // The Tool has admitted the exit; it also hears it before
+                                // the parent's wait can return.
+                                run_owner!();
                                 let waitability = executor
                                     .publish_child_wait(
                                         context.child,
@@ -5506,31 +5537,9 @@ async fn finish_tool_process_after_workers_with_panics<T: Tool>(
     } else {
         Ok(())
     };
-    // Worker hooks precede the leader. Owner hooks precede independent forks
-    // that may need the parent's deregistration/accounting to finish.
-    let owner = if pid != tid && panics.worker_execution_panicked() {
-        // An execution panic is not an ordinary returned runtime error. The
-        // Tool API permits this worker's own hook to be bypassed; independently
-        // retained children still completed their consuming cleanup above.
-        drop_panicked_worker_tool(tool, thread_state, panics)
-    } else {
-        notify_tool_exit_with_panics(
-            tool,
-            pid,
-            tid,
-            global_state,
-            config,
-            thread_state,
-            ToolExit {
-                status,
-                process_exited: pid == tid,
-            },
-            failure,
-            panics,
-        )
-        .await
-    }
-    .map_err(|error| report("owner exit", error));
+    // Every path that didn't run the owner's hook before waitability runs it now.
+    run_owner!();
+    let owner = owner.expect("the owner's exit hook ran");
     // Consuming hooks may use retained memory. Route their newly captured
     // obligation before any physical child join, outside all callback scopes.
     let entry = match backend {

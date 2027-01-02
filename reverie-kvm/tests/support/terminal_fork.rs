@@ -584,8 +584,8 @@ fn run_case(test: &str, mode: u8) {
             }
             if matches!(mode, 2 | 6) {
                 assert!(
-                    position("wait-collected").unwrap() < position("thread-exit").unwrap(),
-                    "the parent must be able to reap while the callback still holds physical cleanup: pid={pid} events={at_return:?}"
+                    position("thread-exit").unwrap() < position("wait-collected").unwrap(),
+                    "the Tool must hear the exit before the parent can reap, while the callback still holds physical cleanup: pid={pid} events={at_return:?}"
                 );
             }
             // A successfully joined native pthread can briefly remain in
@@ -656,6 +656,16 @@ fn run_case(test: &str, mode: u8) {
                     .count(),
                 2
             );
+            for pid in [2, 3] {
+                let at = |kind| {
+                    at_return
+                        .iter()
+                        .position(|event| event.pid == pid && event.kind == kind)
+                        .unwrap()
+                };
+                assert!(at("wait-event") < at("process-exit"));
+                assert!(at("process-exit") < at("wait-collected"));
+            }
         } else if mode == 6 {
             assert_eq!(error.matches("child wait hook").count(), 1, "{error}");
             assert_eq!(

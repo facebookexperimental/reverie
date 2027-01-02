@@ -394,8 +394,10 @@ pub trait GlobalTool: Send + Sync + Default {
     /// controlled boundary from an early callback for a still-pending boundary.
     /// This notification alone does not order an otherwise unfenced exit.
     ///
-    /// KVM emits this once from a successfully retired process leader, before
-    /// its consuming hooks or joins of independent child processes. It is not
+    /// KVM emits this once from a successfully retired process leader,
+    /// before joins of independent child processes. For a child with a live
+    /// parent, the Tool has already admitted the exit and run its consuming
+    /// hook; a root's consuming hook follows this call. It is not
     /// a child-wait publication or an ordinary scheduling request. The callback
     /// must settle its exact process generation synchronously and must not wait
     /// for guest progress. A backend failure ends the run instead of emitting
