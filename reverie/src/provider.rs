@@ -97,6 +97,7 @@ pub use memory::BootMap;
 pub use memory::Cursors;
 pub use memory::DeclaredMapping;
 pub use memory::Discarded;
+pub use memory::FutexWord;
 pub use memory::GuestMemoryAccess;
 pub use memory::LentOperand;
 pub use memory::LentOperandMut;

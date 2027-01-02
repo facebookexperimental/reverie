@@ -4799,11 +4799,24 @@ impl UserMemory {
         length: usize,
         copy: &CopyAccess,
     ) -> Result<HostMemoryOperand> {
-        // Preserve the existing Accessible probe, including its actual read;
-        // PI/requeue operands do not gain a new permission policy here.
+        // The accessible probe, including its actual read. Futex words add
+        // their own check before this, in `futex_operand`.
         let mut probe = vec![0; length];
         self.read_admitted(address, &mut probe, copy)?;
         self.retain_translated_range_admitted(address, length, copy)
+    }
+
+    /// A futex word: the readable probe `host_operand` makes, plus, where
+    /// the command stores, the writable check in the same admission. The
+    /// retained arena address is the word's one address, and no lock stays
+    /// held across the host call.
+    pub fn futex_operand(&self, address: u64, stores: bool) -> Result<HostMemoryOperand> {
+        self.memory.with_copy(|copy| {
+            if stores && self.user_writable_prefix_admitted(address, 4, copy)? != 4 {
+                return Err(Error::GuestMemoryAccessDenied { address, length: 4 });
+            }
+            self.host_operand_admitted(address, 4, copy)
+        })
     }
 
     /// Retain a range already admitted by the caller's exact copy/check. This

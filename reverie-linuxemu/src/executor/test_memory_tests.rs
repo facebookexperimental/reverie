@@ -528,6 +528,25 @@ impl GuestMemoryAccess for TestMemory {
         })
     }
 
+    fn lend_futex_word(
+        &self,
+        address: u64,
+        word: reverie::provider::FutexWord,
+    ) -> Result<TestLent, TestMemoryError> {
+        // One lock for both checks, so the word can't change kind between
+        // the readable probe and the writable one.
+        let state = self.lock();
+        self.offset(address, 4)?;
+        let write = word == reverie::provider::FutexWord::Stores;
+        if self.prefix(&state, address, 4, write) != 4 {
+            return Err(Self::denied(address, 4));
+        }
+        Ok(TestLent {
+            address: self.inner.host + (address - self.base) as usize,
+            _memory: self.clone(),
+        })
+    }
+
     /// A protected alias of the memfd: only writable pages are mapped, so a
     /// host syscall faults where Linux's copy would. The state lock stays
     /// held, which keeps mappings still for the loan's life.

@@ -604,16 +604,6 @@ pub fn conventional_exit_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().expect("signaled status has a signal"))
 }
 
-fn guest_host_address<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
-    memory: &M,
-    guest_address: u64,
-    length: usize,
-) -> Result<M::Lent, i64> {
-    memory
-        .lend(guest_address, length)
-        .map_err(|_| negative_errno(libc::EFAULT))
-}
-
 /// A `reverie_kvm::SyscallExecutor` that supplies the static-ELF guest-kernel semantics
 /// (`execute_basic_syscall`) to the tool-driven run loop
 /// (`reverie_kvm::KvmBackend::run_static_elf_with_tool`).

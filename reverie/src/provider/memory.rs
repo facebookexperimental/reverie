@@ -130,6 +130,25 @@ pub trait LentOperandMut {
     fn finish(self) -> Result<(), Self::Error>;
 }
 
+/// What a futex command does with one of its words, measured on Linux for
+/// both private flags and both kinds of mapping. The caller picks it from
+/// the command; the memory only enforces it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FutexWord {
+    /// The loan only needs the word readable, as a wait does. A wake with
+    /// the private flag never touches its word at all, and Linux answers 0
+    /// even on an unreadable page, as it does for a wake-op's first word;
+    /// this loan faults there instead, which is a known difference.
+    Reads,
+    /// The kernel stores to the word, as a PI lock or a wake-op's second
+    /// word does, so a read-only page faults before the call.
+    Stores,
+    /// The kernel stores only if it gets that far, as a private requeue-PI's
+    /// second word does. The page is made ready and lent either way, because
+    /// refusing the loan would invent a fault Linux doesn't give.
+    MayStore,
+}
+
 /// Copies between the provider and guest user memory, with Linux's
 /// `copy_from_user`, `copy_to_user` and `put_user` semantics.
 pub trait GuestMemoryAccess {
@@ -277,6 +296,14 @@ pub trait GuestMemoryAccess {
     /// operand lives, the range keeps its current backing: a concurrent
     /// mapping change cannot redirect the host syscall to other memory.
     fn lend(&self, address: u64, length: usize) -> Result<Self::Lent, Self::Error>;
+
+    /// Lend the four-byte futex word at `address`. Every loan of one word in
+    /// one space returns the same host address, because Linux finds private
+    /// waiters by address, so this can't sit on an alias that's rebuilt each
+    /// time. No lock stays held while the call sleeps. `Stores` faults on a
+    /// word that isn't writable user memory, in the same observation that
+    /// retains it; `Reads` and `MayStore` need it readable.
+    fn lend_futex_word(&self, address: u64, word: FutexWord) -> Result<Self::Lent, Self::Error>;
 
     /// Lend `[address, address + length)` to a host syscall that writes it in
     /// place. Pages of the range that are not writable user memory are not

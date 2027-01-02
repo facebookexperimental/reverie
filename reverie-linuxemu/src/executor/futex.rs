@@ -133,7 +133,19 @@ pub(super) fn futex_in_run<
     {
         return negative_errno(libc::EINVAL);
     }
-    let Ok(uaddr) = guest_host_address(memory, args[0], std::mem::size_of::<u32>()) else {
+    // Which words the kernel stores to, by command. "Private" is the
+    // command's flag, not the mapping's kind: a requeue-PI's second word
+    // may store with it and stores without it.
+    use reverie::provider::FutexWord;
+    let first = if matches!(
+        command,
+        libc::FUTEX_LOCK_PI | libc::FUTEX_UNLOCK_PI | libc::FUTEX_TRYLOCK_PI | libc::FUTEX_LOCK_PI2
+    ) {
+        FutexWord::Stores
+    } else {
+        FutexWord::Reads
+    };
+    let Ok(uaddr) = memory.lend_futex_word(args[0], first) else {
         return negative_errno(libc::EFAULT);
     };
 
@@ -156,13 +168,23 @@ pub(super) fn futex_in_run<
         {
             return negative_errno(libc::EINVAL);
         }
-        match guest_host_address(memory, args[4], std::mem::size_of::<u32>()) {
+        let second = match command {
+            libc::FUTEX_WAKE_OP => FutexWord::Stores,
+            libc::FUTEX_WAIT_REQUEUE_PI | libc::FUTEX_CMP_REQUEUE_PI
+                if operation & libc::FUTEX_PRIVATE_FLAG == 0 =>
+            {
+                FutexWord::Stores
+            }
+            libc::FUTEX_WAIT_REQUEUE_PI | libc::FUTEX_CMP_REQUEUE_PI => FutexWord::MayStore,
+            _ => FutexWord::Reads,
+        };
+        match memory.lend_futex_word(args[4], second) {
             Ok(operand) => {
                 let address = operand.host_address();
                 second_operand = Some(operand);
                 address
             }
-            Err(error) => return error,
+            Err(_) => return negative_errno(libc::EFAULT),
         }
     } else {
         0

@@ -1,0 +1,1 @@
+- Futex words go to the host kernel through their own loan, which knows whether the command stores. A call that must write a read-only word now faults, as Linux does, instead of appearing to write the arena.

@@ -203,6 +203,16 @@ impl GuestMemoryAccess for ProviderMemory<'_> {
         self.0.user().host_operand(address, length)
     }
 
+    fn lend_futex_word(
+        &self,
+        address: u64,
+        word: reverie::provider::FutexWord,
+    ) -> Result<HostMemoryOperand> {
+        self.0
+            .user()
+            .futex_operand(address, word == reverie::provider::FutexWord::Stores)
+    }
+
     fn lend_mut(&self, address: u64, length: usize) -> Result<UserWriteAlias<'_>> {
         self.0.writable_alias(address, length)
     }

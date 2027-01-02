@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! The unchanged-mapping fence must not wait for a retained kernel operand or
 //! for allocation-only mmap file preparation. These controls execute the real
 //! Host adapters; they do not change a mapping while the fence is held.
@@ -843,4 +851,104 @@ fn streamed_mmap_file_reads_do_not_hold_unchanged_mapping_fence() {
     assert_eq!(&actual[..len], &expected[..]);
     assert!(actual[len..].iter().all(|byte| *byte == 0));
     assert!(gate.pending_failure().is_none());
+}
+
+#[test]
+fn a_futex_that_stores_faults_on_a_read_only_word() {
+    const WORD: u64 = 0x1_0000;
+    const SECOND: u64 = WORD + PAGE_SIZE;
+    let memory = GuestMemory::new(WORD, (2 * PAGE_SIZE) as usize).unwrap();
+    memory
+        .map_user_permissions(WORD, PAGE_SIZE, true, true)
+        .unwrap();
+    memory
+        .map_user_permissions(SECOND, PAGE_SIZE, true, false)
+        .unwrap();
+    memory.write_raw(SECOND, &3_u32.to_ne_bytes()).unwrap();
+    memory.enable_user_access();
+    // FUTEX_OP_SET 7, then compare equal: a writable second word ends at 7.
+    let wake_op = [WORD, libc::FUTEX_WAKE_OP as u64, 0, 0, SECOND, 7 << 12];
+    assert_eq!(
+        futex(&ProviderMemory(&memory), &wake_op),
+        negative_errno(libc::EFAULT)
+    );
+    let mut bytes = [0; 4];
+    memory.read_raw(SECOND, &mut bytes).unwrap();
+    assert_eq!(
+        u32::from_ne_bytes(bytes),
+        3,
+        "the read-only word kept its value"
+    );
+    // The PI locks store to their word too.
+    assert_eq!(
+        futex(
+            &ProviderMemory(&memory),
+            &[SECOND, libc::FUTEX_LOCK_PI as u64, 0, 0, 0, 0],
+        ),
+        negative_errno(libc::EFAULT)
+    );
+    // A private wait on a read-only word runs, and a mismatched value
+    // answers EAGAIN at once. Without the flag Linux faults here, which is
+    // one of the named differences, so the test doesn't ask for it.
+    assert_eq!(
+        futex(
+            &ProviderMemory(&memory),
+            &[
+                SECOND,
+                (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        negative_errno(libc::EAGAIN)
+    );
+    memory
+        .map_user_permissions(SECOND, PAGE_SIZE, true, true)
+        .unwrap();
+    assert!(futex(&ProviderMemory(&memory), &wake_op) >= 0);
+    memory.read_raw(SECOND, &mut bytes).unwrap();
+    assert_eq!(u32::from_ne_bytes(bytes), 7);
+}
+
+#[test]
+fn a_private_requeue_pi_lends_its_second_word_either_way() {
+    const WORD: u64 = 0x1_0000;
+    const SECOND: u64 = WORD + PAGE_SIZE;
+    let memory = GuestMemory::new(WORD, (2 * PAGE_SIZE) as usize).unwrap();
+    memory
+        .map_user_permissions(WORD, PAGE_SIZE, true, true)
+        .unwrap();
+    memory
+        .map_user_permissions(SECOND, PAGE_SIZE, true, false)
+        .unwrap();
+    memory.enable_user_access();
+    // The first word doesn't match, so Linux never stores to the second and
+    // answers EAGAIN. Refusing the loan up front would invent an EFAULT.
+    // This is also the named limit's edge: a requeue that really stores
+    // stores here, where Linux faults, because the arena stays writable.
+    assert_eq!(
+        futex(
+            &ProviderMemory(&memory),
+            &[
+                WORD,
+                (libc::FUTEX_WAIT_REQUEUE_PI | libc::FUTEX_PRIVATE_FLAG) as u64,
+                1,
+                0,
+                SECOND,
+                0,
+            ],
+        ),
+        negative_errno(libc::EAGAIN)
+    );
+    // Without the private flag the same second word must be writable,
+    // mismatch or not.
+    assert_eq!(
+        futex(
+            &ProviderMemory(&memory),
+            &[WORD, libc::FUTEX_WAIT_REQUEUE_PI as u64, 1, 0, SECOND, 0],
+        ),
+        negative_errno(libc::EFAULT)
+    );
 }
