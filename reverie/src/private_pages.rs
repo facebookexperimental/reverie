@@ -1033,3 +1033,1333 @@ fn userfaultfd_ioctl(
     touch(pages.remote(), ranges)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRAMP: u64 = TRAMPOLINE_BASE;
+    const SCRATCH: u64 = TRAMP + 0x1000;
+    const PAGE: u64 = 0x1000;
+    /// Where the test view keeps guest memory.
+    const MEM: u64 = 0x1_0000;
+
+    fn pages() -> ProtectedPages {
+        pages_with_scratch(true)
+    }
+
+    fn pages_with_scratch(scratch_is_ours: bool) -> ProtectedPages {
+        ProtectedPages::new(
+            PrivatePage {
+                name: "trampoline",
+                start: TRAMP,
+                end: TRAMP + PAGE,
+            },
+            PrivatePage {
+                name: "repair page",
+                start: SCRATCH,
+                end: SCRATCH + PAGE,
+            },
+            scratch_is_ours,
+            PAGE,
+        )
+    }
+
+    /// A guest with a heap below the pages, a `/proc/self/mem` on 3
+    /// standing at the trampoline, a pipe on 4, a userfaultfd on 5,
+    /// another process's mem on 6, its own mem again through a procfs
+    /// it mounted at `/tmp/p` on 7, a procfs file no candidate matches
+    /// on 8, a tmpfs lookalike named `/proc/42/mem` on 9, a
+    /// descriptor whose identity can't be read on 10, and files on
+    /// 1 GiB and 2 MiB hugetlbfs mounts on 13 and 14.
+    #[derive(Clone)]
+    struct View {
+        memory: Vec<(u64, Vec<u8>)>,
+        heap: Option<(u64, u64)>,
+        shm: Option<u64>,
+        fd_pos: Result<u64, i32>,
+    }
+
+    impl Default for View {
+        fn default() -> Self {
+            Self {
+                memory: Vec::new(),
+                heap: Some((TRAMP - 0x2_0000, TRAMP - 0x1_0000)),
+                shm: Some(PAGE),
+                fd_pos: Ok(TRAMP),
+            }
+        }
+    }
+
+    impl GuestView for View {
+        fn read(&self, address: u64, buf: &mut [u8]) -> bool {
+            for (at, bytes) in &self.memory {
+                let Some(offset) = address.checked_sub(*at) else {
+                    continue;
+                };
+                let offset = offset as usize;
+                if offset + buf.len() <= bytes.len() {
+                    buf.copy_from_slice(&bytes[offset..offset + buf.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+        fn fd_link(&self, fd: i32) -> Result<String, i32> {
+            match fd {
+                3 => Ok("/proc/42/mem".into()),
+                4 => Ok("pipe:[7]".into()),
+                5 => Ok("anon_inode:[userfaultfd]".into()),
+                6 => Ok("/proc/99/task/99/mem".into()),
+                7 => Ok("/tmp/p/42/mem".into()),
+                8 => Ok("/tmp/x/file".into()),
+                9 => Ok("/proc/42/mem".into()),
+                10 => Ok("/tmp/unknown".into()),
+                // A usable descriptor behind an unreadable link, as a
+                // guest that isn't dumpable presents one, on the same
+                // inode as 8; and 11, whose identity is unreadable too.
+                11 | 12 => Err(libc::EACCES),
+                13 | 14 => Ok("/dev/hugepages/file".into()),
+                _ => Err(libc::ENOENT),
+            }
+        }
+        fn fd_file(&self, fd: i32) -> Option<FdFile> {
+            let file = |procfs: bool, device, inode, regular| FdFile {
+                identity: FileIdentity {
+                    device,
+                    inode,
+                    regular,
+                },
+                procfs,
+                hugetlbfs_page_size: None,
+            };
+            match fd {
+                // 3 and 7 are one inode through two mounts of one
+                // procfs; 8 sits on another procfs instance entirely.
+                3 | 7 => Some(file(true, 22, 100, true)),
+                // `statfs` names a pipe for what it is. The mount-table
+                // lookup this replaced found no line for one at all, so
+                // a fake view that spelled its type hid the bug.
+                4 => Some(file(false, 23, 7, false)),
+                5 => Some(file(false, 24, 8, false)),
+                6 => Some(file(true, 22, 200, true)),
+                8 | 12 => Some(file(true, 31, 100, true)),
+                9 => Some(file(false, 25, 100, true)),
+                13 => Some(FdFile {
+                    hugetlbfs_page_size: Some(1 << 30),
+                    ..file(false, 26, 100, true)
+                }),
+                14 => Some(FdFile {
+                    hugetlbfs_page_size: Some(0x20_0000),
+                    ..file(false, 27, 100, true)
+                }),
+                _ => None,
+            }
+        }
+        fn proc_mem_file(&self, pid: i32, tid: Option<i32>) -> Option<FileIdentity> {
+            let identity = |inode| FileIdentity {
+                device: 22,
+                inode,
+                regular: true,
+            };
+            match (pid, tid) {
+                (42, None) => Some(identity(100)),
+                (99, Some(99)) => Some(identity(200)),
+                _ => None,
+            }
+        }
+        fn fd_pos(&self, _fd: i32) -> Result<u64, i32> {
+            self.fd_pos
+        }
+        fn heap(&self) -> Option<(u64, u64)> {
+            self.heap
+        }
+        fn shm_size(&self, _shmid: i32) -> Option<u64> {
+            self.shm
+        }
+        fn pid(&self) -> i32 {
+            42
+        }
+    }
+
+    fn words(values: &[u64]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    }
+
+    fn with_memory(values: &[u64]) -> View {
+        View {
+            memory: vec![(MEM, words(values))],
+            ..View::default()
+        }
+    }
+
+    fn args(values: [u64; 6]) -> SyscallArgs {
+        SyscallArgs::new(
+            values[0] as usize,
+            values[1] as usize,
+            values[2] as usize,
+            values[3] as usize,
+            values[4] as usize,
+            values[5] as usize,
+        )
+    }
+
+    /// One row: a call, and whether the checker refuses it.
+    type Row = (&'static str, Sysno, [u64; 6], View, bool);
+
+    /// Every call on the list, each with a refusal and a near miss the
+    /// kernel still gets to run, plus the partial overlaps, huge
+    /// lengths and unreadable arguments around them.
+    #[test]
+    fn every_call_that_can_touch_a_private_page_is_checked() {
+        let v = View::default;
+        let fixed = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64;
+        let noreplace =
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE) as u64;
+        let plain = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
+        let mut rows: Vec<Row> = vec![
+            (
+                "mmap fixed over the trampoline",
+                Sysno::mmap,
+                [TRAMP, PAGE, 7, fixed, u64::MAX, 0],
+                v(),
+                true,
+            ),
+            (
+                "mmap fixed one byte into it",
+                Sysno::mmap,
+                [TRAMP - PAGE, PAGE + 1, 7, fixed, u64::MAX, 0],
+                v(),
+                true,
+            ),
+            (
+                "mmap noreplace on the repair page",
+                Sysno::mmap,
+                [SCRATCH, PAGE, 3, noreplace, u64::MAX, 0],
+                v(),
+                true,
+            ),
+            (
+                "mmap fixed huge from below",
+                Sysno::mmap,
+                [0, u64::MAX, 3, fixed, u64::MAX, 0],
+                v(),
+                true,
+            ),
+            (
+                "mmap hint inside the trampoline",
+                Sysno::mmap,
+                [TRAMP, PAGE, 7, plain, u64::MAX, 0],
+                v(),
+                false,
+            ),
+            (
+                "mmap fixed just below",
+                Sysno::mmap,
+                [TRAMP - PAGE, PAGE, 7, fixed, u64::MAX, 0],
+                v(),
+                false,
+            ),
+            (
+                "mmap fixed just above",
+                Sysno::mmap,
+                [SCRATCH + PAGE, PAGE, 7, fixed, u64::MAX, 0],
+                v(),
+                false,
+            ),
+            (
+                // 1 byte at the 1 GiB boundary below the trampoline
+                // still covers the whole huge page, trampoline included.
+                "mmap fixed hugetlb rounded over the trampoline",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    fixed | MAP_HUGETLB | (30 << MAP_HUGE_SHIFT),
+                    u64::MAX,
+                    0,
+                ],
+                v(),
+                true,
+            ),
+            (
+                "mmap fixed hugetlb just below",
+                Sysno::mmap,
+                [
+                    (TRAMP & !(0x20_0000 - 1)) - 0x20_0000,
+                    1,
+                    3,
+                    fixed | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT),
+                    u64::MAX,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                // No MAP_HUGETLB: a hugetlbfs file maps at its mount's
+                // page size anyway, so one byte at the 1 GiB boundary
+                // below the trampoline covers it.
+                "mmap fixed hugetlbfs file rounded over the trampoline",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                    13,
+                    0,
+                ],
+                v(),
+                true,
+            ),
+            (
+                "mmap fixed hugetlbfs file just below",
+                Sysno::mmap,
+                [
+                    (TRAMP & !(0x20_0000 - 1)) - 0x20_0000,
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                    14,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                // The flag doesn't move a file's size in either
+                // direction. This 1 GiB file carries a flag saying
+                // 2 MiB, and one byte at the boundary below the
+                // trampoline still covers the whole gigabyte.
+                "mmap fixed 1 GiB file with a 2 MiB flag",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64
+                        | MAP_HUGETLB
+                        | (21 << MAP_HUGE_SHIFT),
+                    13,
+                    0,
+                ],
+                v(),
+                true,
+            ),
+            (
+                // The same file and flag one size further down, where
+                // the gigabyte ends before the trampoline starts.
+                "mmap fixed 1 GiB file with a 2 MiB flag, one size below",
+                Sysno::mmap,
+                [
+                    (TRAMP & !(0x4000_0000 - 1)) - 0x4000_0000,
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64
+                        | MAP_HUGETLB
+                        | (21 << MAP_HUGE_SHIFT),
+                    13,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                // An ordinary file carrying MAP_HUGETLB gets EINVAL,
+                // not a huge page, so the flag rounds nothing here.
+                "mmap fixed ordinary file with a hugetlb flag",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64
+                        | MAP_HUGETLB
+                        | (30 << MAP_HUGE_SHIFT),
+                    9,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                "mmap fixed ordinary file at the same boundary",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                    9,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                // The tracer can't say what filesystem this is, and
+                // the descriptor is there, so it rounds by the
+                // largest page rather than passing as ordinary.
+                "mmap fixed file the tracer can't identify",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                    10,
+                    0,
+                ],
+                v(),
+                true,
+            ),
+            (
+                "mmap fixed missing descriptor",
+                Sysno::mmap,
+                [
+                    TRAMP & !(0x4000_0000 - 1),
+                    1,
+                    3,
+                    (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64,
+                    99,
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                "mmap fixed empty",
+                Sysno::mmap,
+                [TRAMP, 0, 7, fixed, u64::MAX, 0],
+                v(),
+                false,
+            ),
+            (
+                "mremap source is the trampoline",
+                Sysno::mremap,
+                [TRAMP, PAGE, PAGE, 1, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                "mremap zero-size source there",
+                Sysno::mremap,
+                [TRAMP + 8, 0, PAGE, 1, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                "mremap fixed onto the repair page",
+                Sysno::mremap,
+                [MEM, PAGE, PAGE + 1, 3, SCRATCH - 1, 0],
+                v(),
+                true,
+            ),
+            (
+                "mremap destination without fixed",
+                Sysno::mremap,
+                [MEM, PAGE, PAGE, 1, TRAMP, 0],
+                v(),
+                false,
+            ),
+            (
+                "mremap fixed just below",
+                Sysno::mremap,
+                [MEM, PAGE, PAGE, 3, TRAMP - PAGE, 0],
+                v(),
+                false,
+            ),
+            (
+                // One native page moved to the 1 GiB boundary below
+                // the trampoline, from a source that boundary also
+                // divides. A huge-page mapping takes the whole
+                // gigabyte at the destination, trampoline included,
+                // and nothing here says this source isn't one.
+                "mremap fixed, a page a huge page could round over it",
+                Sysno::mremap,
+                [
+                    0x8000_0000,
+                    PAGE,
+                    PAGE,
+                    3,
+                    TRAMP & !(LARGEST_HUGE_PAGE - 1),
+                    0,
+                ],
+                v(),
+                true,
+            ),
+            (
+                // The same move from a source that's only
+                // page-aligned. No huge page size divides both
+                // addresses, so the destination keeps the length the
+                // guest passed.
+                "mremap fixed, a page from a merely page-aligned source",
+                Sysno::mremap,
+                [
+                    0x8000_0000 + PAGE,
+                    PAGE,
+                    PAGE,
+                    3,
+                    TRAMP & !(LARGEST_HUGE_PAGE - 1),
+                    0,
+                ],
+                v(),
+                false,
+            ),
+            (
+                "shmat remap over the trampoline",
+                Sysno::shmat,
+                [1, TRAMP, SHM_REMAP, 0, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                // SHMLBA is the page size, so an attach named inside the
+                // trampoline rounds down onto its start. The old 16 KiB
+                // boundary also caught this one; the two rows below are
+                // the ones it got wrong in either direction.
+                "shmat remap rounded down onto it",
+                Sysno::shmat,
+                [1, TRAMP + PAGE - 1, SHM_REMAP | SHM_RND, 0, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                // One byte below the trampoline rounds to the page
+                // below it, and a segment a byte over a page then covers
+                // the trampoline's first byte. A 16 KiB boundary looked
+                // 12 KiB lower and passed a shape a native probe watched
+                // replace the page.
+                "shmat remap rounded just below, a byte over",
+                Sysno::shmat,
+                [1, TRAMP - 1, SHM_REMAP | SHM_RND, 0, 0, 0],
+                View {
+                    shm: Some(PAGE + 1),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                // Just above the repair page, touching neither page. The
+                // 16 KiB boundary rounded this onto the trampoline and
+                // refused an attach the kernel places where it was asked.
+                "shmat remap rounded, just above both pages",
+                Sysno::shmat,
+                [1, TRAMP + 0x2000, SHM_REMAP | SHM_RND, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "shmat remap, size unreadable",
+                Sysno::shmat,
+                [1, TRAMP - PAGE, SHM_REMAP, 0, 0, 0],
+                View { shm: None, ..v() },
+                true,
+            ),
+            (
+                "shmat plain at the trampoline",
+                Sysno::shmat,
+                [1, TRAMP, 0, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "shmat remap just below",
+                Sysno::shmat,
+                [1, TRAMP - PAGE, SHM_REMAP, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                // One byte asked for at the 1 GiB boundary below the
+                // trampoline. Procfs reports that byte, but a
+                // `SHM_HUGETLB` segment on a 1 GiB page attaches the
+                // whole gigabyte, trampoline included, and nothing
+                // the tracer can read says this segment isn't one.
+                "shmat remap, a byte a huge page could round over it",
+                Sysno::shmat,
+                [1, TRAMP & !(LARGEST_HUGE_PAGE - 1), SHM_REMAP, 0, 0, 0],
+                View {
+                    shm: Some(1),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                // The same byte one page up. No page size larger than
+                // the native one divides this address, so no
+                // huge-page attach can land here and the ordinary
+                // answer stands.
+                "shmat remap, a byte where no huge page can land",
+                Sysno::shmat,
+                [
+                    1,
+                    (TRAMP & !(LARGEST_HUGE_PAGE - 1)) + PAGE,
+                    SHM_REMAP,
+                    0,
+                    0,
+                    0,
+                ],
+                View {
+                    shm: Some(1),
+                    ..v()
+                },
+                false,
+            ),
+            (
+                // A 2 MiB boundary below the trampoline, which the
+                // trampoline itself sits on: rounding a byte up to
+                // that page ends exactly where the trampoline starts.
+                "shmat remap, a byte rounding up to the trampoline",
+                Sysno::shmat,
+                [1, TRAMP - 0x20_0000, SHM_REMAP, 0, 0, 0],
+                View {
+                    shm: Some(1),
+                    ..v()
+                },
+                false,
+            ),
+            (
+                // The kernel answers growth into a mapping with the
+                // old break and malloc carries on, so this is a near
+                // miss the run must survive.
+                "brk growing into the trampoline",
+                Sysno::brk,
+                [TRAMP + 1, 0, 0, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                // The first [heap] line starts at the trampoline here,
+                // above the break's true start, and a request below
+                // that line still shrinks across both pages.
+                "brk below the first heap line, heap past the pages",
+                Sysno::brk,
+                [TRAMP - 0x2_0000, 0, 0, 0, 0, 0],
+                View {
+                    heap: Some((TRAMP, SCRATCH + PAGE)),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                "brk shrinking across both pages",
+                Sysno::brk,
+                [TRAMP - PAGE, 0, 0, 0, 0, 0],
+                View {
+                    heap: Some((TRAMP - 0x2_0000, SCRATCH + PAGE)),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                // The kernel returns the old break for a request below
+                // the start of the break, so a heap far above the
+                // pages asking to shrink below itself touches nothing.
+                "brk below the heap start, heap far above",
+                Sysno::brk,
+                [TRAMP - PAGE, 0, 0, 0, 0, 0],
+                View {
+                    heap: Some((SCRATCH + 0x1_0000, SCRATCH + 0x2_0000)),
+                    ..v()
+                },
+                false,
+            ),
+            (
+                "brk to just below the heap start",
+                Sysno::brk,
+                [TRAMP - 0x2_0001, 0, 0, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                // Shrinking exactly to the heap's start is a real
+                // shrink, and one whose heap runs past both pages
+                // unmaps them.
+                "brk shrinking to the heap start across both pages",
+                Sysno::brk,
+                [TRAMP - 0x2_0000, 0, 0, 0, 0, 0],
+                View {
+                    heap: Some((TRAMP - 0x2_0000, SCRATCH + PAGE)),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                "brk growing up to it",
+                Sysno::brk,
+                [TRAMP, 0, 0, 0, 0, 0],
+                v(),
+                false,
+            ),
+            ("brk asking", Sysno::brk, [0, 0, 0, 0, 0, 0], v(), false),
+            (
+                "brk with no heap yet",
+                Sysno::brk,
+                [TRAMP + PAGE, 0, 0, 0, 0, 0],
+                View { heap: None, ..v() },
+                false,
+            ),
+        ];
+        // The calls that name their range first.
+        for nr in [
+            Sysno::munmap,
+            Sysno::mprotect,
+            Sysno::pkey_mprotect,
+            Sysno::madvise,
+            Sysno::mseal,
+            Sysno::remap_file_pages,
+        ] {
+            rows.push((
+                "range call on the trampoline",
+                nr,
+                [TRAMP, PAGE, 0, 0, 0, 0],
+                v(),
+                true,
+            ));
+            rows.push((
+                "range call, last byte of the repair page",
+                nr,
+                [SCRATCH + PAGE - 1, 1, 0, 0, 0, 0],
+                v(),
+                true,
+            ));
+            rows.push((
+                "range call huge from below",
+                nr,
+                [TRAMP - 1, u64::MAX, 0, 0, 0, 0],
+                v(),
+                true,
+            ));
+            rows.push((
+                "range call just below",
+                nr,
+                [TRAMP - PAGE, PAGE, 0, 0, 0, 0],
+                v(),
+                false,
+            ));
+            rows.push((
+                "range call huge from above",
+                nr,
+                [SCRATCH + PAGE, u64::MAX, 0, 0, 0, 0],
+                v(),
+                false,
+            ));
+            rows.push((
+                "range call empty",
+                nr,
+                [TRAMP, 0, 0, 0, 0, 0],
+                v(),
+                nr == Sysno::remap_file_pages,
+            ));
+        }
+        // Another address space's pages, through iovecs in guest memory.
+        let at_tramp = with_memory(&[TRAMP, PAGE]);
+        let below = with_memory(&[TRAMP - PAGE, PAGE]);
+        let second = with_memory(&[MEM, 8, SCRATCH + PAGE - 1, 1]);
+        rows.extend([
+            (
+                "process_madvise on the trampoline",
+                Sysno::process_madvise,
+                [3, MEM, 1, 4, 0, 0],
+                at_tramp.clone(),
+                true,
+            ),
+            (
+                "process_madvise, second iovec",
+                Sysno::process_madvise,
+                [3, MEM, 2, 4, 0, 0],
+                second.clone(),
+                true,
+            ),
+            (
+                "process_madvise just below",
+                Sysno::process_madvise,
+                [3, MEM, 1, 4, 0, 0],
+                below.clone(),
+                false,
+            ),
+            (
+                "process_madvise, iovecs unreadable",
+                Sysno::process_madvise,
+                [3, MEM, 1, 4, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "process_madvise, too many iovecs",
+                Sysno::process_madvise,
+                [3, MEM, IOV_MAX + 1, 4, 0, 0],
+                at_tramp.clone(),
+                false,
+            ),
+            (
+                "process_vm_writev into a sibling",
+                Sysno::process_vm_writev,
+                [99, MEM, 1, MEM, 1, 0],
+                at_tramp.clone(),
+                true,
+            ),
+            (
+                "process_vm_writev, second iovec",
+                Sysno::process_vm_writev,
+                [42, MEM, 1, MEM, 2, 0],
+                second,
+                true,
+            ),
+            (
+                "process_vm_writev just below",
+                Sysno::process_vm_writev,
+                [99, MEM, 1, MEM, 1, 0],
+                below.clone(),
+                false,
+            ),
+            (
+                "process_vm_writev, iovecs unreadable",
+                Sysno::process_vm_writev,
+                [99, MEM, 1, MEM, 1, 0],
+                v(),
+                false,
+            ),
+            // Only the remote count stays 64 bits in the kernel. The
+            // other two reach `import_iovec` as an `unsigned`, so
+            // 2^32+1 is one iovec there and the call really does touch
+            // the trampoline, as a native probe showed for both.
+            (
+                "process_madvise, count truncated to an unsigned",
+                Sysno::process_madvise,
+                [3, MEM, (1 << 32) + 1, 4, 0, 0],
+                at_tramp.clone(),
+                true,
+            ),
+            (
+                "process_vm_writev, remote count past IOV_MAX at 64 bits",
+                Sysno::process_vm_writev,
+                [99, MEM, 1, MEM, (1 << 32) + 1, 0],
+                at_tramp.clone(),
+                false,
+            ),
+            (
+                "process_vm_writev, local count truncated to an unsigned",
+                Sysno::process_vm_writev,
+                [99, MEM, (1 << 32) + 1, MEM, 1, 0],
+                at_tramp,
+                true,
+            ),
+        ]);
+        // Writes through /proc/<pid>/mem. The iovec lengths are what
+        // matter, not where the buffers are.
+        let long_iov = with_memory(&[MEM, PAGE, MEM, 1]);
+        let short_iov = with_memory(&[MEM, PAGE]);
+        rows.extend([
+            (
+                "write to self mem at its position",
+                Sysno::write,
+                [3, MEM, 3, 0, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                "write to a pipe",
+                Sysno::write,
+                [4, MEM, 3, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "write to self mem, nothing",
+                Sysno::write,
+                [3, MEM, 0, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "write to self mem, position unreadable",
+                Sysno::write,
+                [3, MEM, 3, 0, 0, 0],
+                View {
+                    fd_pos: Err(libc::EIO),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                // A guest the tracer may not read: the link and the
+                // position both answer EACCES, and a plain write is
+                // usually stdout. It goes through, under the named gap.
+                "write, position refused to the tracer",
+                Sysno::write,
+                [11, MEM, 3, 0, 0, 0],
+                View {
+                    fd_pos: Err(libc::EACCES),
+                    ..v()
+                },
+                false,
+            ),
+            (
+                "writev, position refused to the tracer",
+                Sysno::writev,
+                [11, MEM, 1, 0, 0, 0],
+                View {
+                    fd_pos: Err(libc::EACCES),
+                    ..with_memory(&[MEM, PAGE])
+                },
+                false,
+            ),
+            (
+                // The file position spelled as -1, so it's the same
+                // position-based write as the plain two above.
+                "pwritev2 at the position, position refused",
+                Sysno::pwritev2,
+                [11, MEM, 1, u64::MAX, 0, 0],
+                View {
+                    fd_pos: Err(libc::EACCES),
+                    ..with_memory(&[MEM, PAGE])
+                },
+                false,
+            ),
+            (
+                // The registers carry an explicit offset, so an
+                // unreadable guest doesn't get that one through.
+                "pwrite64 onto the trampoline, position refused",
+                Sysno::pwrite64,
+                [11, MEM, 3, TRAMP, 0, 0],
+                View {
+                    fd_pos: Err(libc::EACCES),
+                    ..v()
+                },
+                true,
+            ),
+            (
+                "pwrite64 one byte into the trampoline",
+                Sysno::pwrite64,
+                [3, MEM, 1, TRAMP + PAGE - 1, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                "pwrite64 into another process",
+                Sysno::pwrite64,
+                [6, MEM, 3, SCRATCH, 0, 0],
+                v(),
+                true,
+            ),
+            (
+                "pwrite64 just below",
+                Sysno::pwrite64,
+                [3, MEM, PAGE, TRAMP - PAGE, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "pwrite64 at a negative offset",
+                Sysno::pwrite64,
+                [3, MEM, 3, u64::MAX, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "writev running over the trampoline",
+                Sysno::writev,
+                [3, MEM, 2, 0, 0, 0],
+                View {
+                    fd_pos: Ok(TRAMP - PAGE),
+                    ..long_iov.clone()
+                },
+                true,
+            ),
+            (
+                "writev stopping at it",
+                Sysno::writev,
+                [3, MEM, 1, 0, 0, 0],
+                View {
+                    fd_pos: Ok(TRAMP - PAGE),
+                    ..short_iov.clone()
+                },
+                false,
+            ),
+            (
+                "pwritev onto the repair page",
+                Sysno::pwritev,
+                [3, MEM, 1, SCRATCH, 0, 0],
+                short_iov.clone(),
+                true,
+            ),
+            (
+                "pwritev just above",
+                Sysno::pwritev,
+                [3, MEM, 1, SCRATCH + PAGE, 0, 0],
+                short_iov.clone(),
+                false,
+            ),
+            (
+                "pwritev2 at the file position",
+                Sysno::pwritev2,
+                [3, MEM, 1, u64::MAX, 0, 0],
+                short_iov.clone(),
+                true,
+            ),
+            (
+                "pwritev2 just below",
+                Sysno::pwritev2,
+                [3, MEM, 1, TRAMP - PAGE, 0, 0],
+                short_iov,
+                false,
+            ),
+            (
+                "writev, iovecs unreadable",
+                Sysno::writev,
+                [3, MEM, 1, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                // An int count: 2^32+1 is one iovec for the kernel.
+                "writev, count truncated to an int",
+                Sysno::writev,
+                [3, MEM, (1 << 32) + 1, 0, 0, 0],
+                with_memory(&[MEM, PAGE]),
+                true,
+            ),
+        ]);
+        // The userfaultfd ioctls.
+        for request in USERFAULTFD_IOCTLS {
+            let (hit, miss) = match *request {
+                UFFDIO_COPY | UFFDIO_MOVE => (
+                    with_memory(&[TRAMP, MEM, PAGE, 0]),
+                    with_memory(&[TRAMP - PAGE, MEM, PAGE, 0]),
+                ),
+                _ => (
+                    with_memory(&[SCRATCH, PAGE]),
+                    with_memory(&[SCRATCH + PAGE, PAGE]),
+                ),
+            };
+            rows.push((
+                "userfaultfd ioctl on a private page",
+                Sysno::ioctl,
+                [5, u64::from(*request), MEM, 0, 0, 0],
+                hit,
+                true,
+            ));
+            rows.push((
+                "userfaultfd ioctl beside one",
+                Sysno::ioctl,
+                [5, u64::from(*request), MEM, 0, 0, 0],
+                miss,
+                false,
+            ));
+        }
+        rows.extend([
+            (
+                "UFFDIO_MOVE out of the trampoline",
+                Sysno::ioctl,
+                [5, u64::from(UFFDIO_MOVE), MEM, 0, 0, 0],
+                with_memory(&[MEM, TRAMP, PAGE, 0]),
+                true,
+            ),
+            (
+                "UFFDIO_COPY reading the trampoline",
+                Sysno::ioctl,
+                [5, u64::from(UFFDIO_COPY), MEM, 0, 0, 0],
+                with_memory(&[MEM, TRAMP, PAGE, 0]),
+                false,
+            ),
+            (
+                "userfaultfd request on a pipe",
+                Sysno::ioctl,
+                [4, u64::from(UFFDIO_REGISTER), MEM, 0, 0, 0],
+                with_memory(&[TRAMP, PAGE]),
+                false,
+            ),
+            (
+                // Linux 7.2, and the loop above covers it through the
+                // list; named here with its mode word so a reader can
+                // see the struct shape the checker reads.
+                "UFFDIO_RWPROTECT on the trampoline",
+                Sysno::ioctl,
+                [5, u64::from(UFFDIO_RWPROTECT), MEM, 0, 0, 0],
+                with_memory(&[TRAMP, PAGE, 1]),
+                true,
+            ),
+            (
+                "UFFDIO_API",
+                Sysno::ioctl,
+                [5, 0xc018_aa3f, MEM, 0, 0, 0],
+                with_memory(&[TRAMP, PAGE]),
+                false,
+            ),
+            (
+                // The other Linux 7.2 request toggles descriptor mode
+                // bits and names no range.
+                "UFFDIO_SET_MODE",
+                Sysno::ioctl,
+                [5, 0x4010_aa0a, MEM, 0, 0, 0],
+                with_memory(&[TRAMP, PAGE]),
+                false,
+            ),
+            (
+                "userfaultfd struct unreadable",
+                Sysno::ioctl,
+                [5, u64::from(UFFDIO_REGISTER), MEM, 0, 0, 0],
+                v(),
+                false,
+            ),
+            (
+                "an ordinary ioctl",
+                Sysno::ioctl,
+                [5, 0x5401, TRAMP, 0, 0, 0],
+                v(),
+                false,
+            ),
+        ]);
+        for (name, nr, values, view, refused) in &rows {
+            let got = private_page_touch(*nr, &args(*values), &pages(), view);
+            assert_eq!(
+                got.is_some(),
+                *refused,
+                "{name}: {nr} {values:x?} gave {got:?}"
+            );
+            assert!(checks_private_pages(*nr), "{nr} isn't on the call list");
+        }
+        // The list is the single source: every call on it has rows
+        // above, and no row names a call off it.
+        for nr in PRIVATE_PAGE_SYSCALLS {
+            assert!(rows.iter().any(|row| row.1 == *nr), "{nr} has no row");
+            assert!(
+                rows.iter().any(|row| row.1 == *nr && row.4),
+                "{nr} has no refusal"
+            );
+            assert!(
+                rows.iter().any(|row| row.1 == *nr && !row.4),
+                "{nr} has no near miss"
+            );
+        }
+    }
+
+    /// A repair page the backend didn't set up is the guest's, and a
+    /// call aimed at another process still can't name its address.
+    #[test]
+    fn a_repair_page_that_isnt_ours_stays_guest_memory() {
+        let pages = pages_with_scratch(false);
+        let fixed = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64;
+        let view = with_memory(&[SCRATCH, PAGE]);
+        assert_eq!(
+            private_page_touch(
+                Sysno::mmap,
+                &args([SCRATCH, PAGE, 3, fixed, u64::MAX, 0]),
+                &pages,
+                &view
+            ),
+            None
+        );
+        assert!(
+            private_page_touch(
+                Sysno::mmap,
+                &args([TRAMP, PAGE, 3, fixed, u64::MAX, 0]),
+                &pages,
+                &view
+            )
+            .is_some()
+        );
+        assert!(
+            private_page_touch(
+                Sysno::process_vm_writev,
+                &args([99, MEM, 1, MEM, 1, 0]),
+                &pages,
+                &view
+            )
+            .is_some(),
+            "the target may have a repair page of Reverie's"
+        );
+        assert!(
+            private_page_touch(
+                Sysno::process_vm_writev,
+                &args([42, MEM, 1, MEM, 1, 0]),
+                &pages,
+                &view
+            )
+            .is_some(),
+            "equal pid numbers across namespaces don't prove self"
+        );
+        // A userfaultfd may be a sibling's, handed over with
+        // SCM_RIGHTS, so it acts on that sibling's address space and
+        // its repair page counts even where the caller has none.
+        assert!(
+            private_page_touch(
+                Sysno::ioctl,
+                &args([5, u64::from(UFFDIO_REGISTER), MEM, 0, 0, 0]),
+                &pages,
+                &view
+            )
+            .is_some(),
+            "the userfaultfd may belong to a guest with a repair page"
+        );
+        // The caller's own mem, by contrast, is proven local by inode
+        // even through the procfs it mounted at /tmp/p, so the address
+        // stays its own memory there.
+        assert_eq!(
+            private_page_touch(
+                Sysno::pwrite64,
+                &args([7, MEM, 3, SCRATCH, 0, 0]),
+                &pages,
+                &view
+            ),
+            None
+        );
+    }
+
+    /// A descriptor's path decides nothing. Identity does, and where
+    /// identity can't settle whose memory a procfs file reaches, the
+    /// write is checked against both addresses instead of passing.
+    #[test]
+    fn proc_mem_is_decided_by_identity_not_by_path() {
+        let view = View::default();
+        let at = |fd, offset| {
+            private_page_touch(
+                Sysno::pwrite64,
+                &args([fd, MEM, 3, offset, 0, 0]),
+                &pages(),
+                &view,
+            )
+        };
+        // The guest's own procfs at /tmp/p reaches the trampoline
+        // exactly as /proc does, which a literal prefix missed.
+        assert!(at(7, TRAMP).is_some());
+        // A bind mount, or another pid namespace's procfs: no
+        // candidate matches, and both addresses still count.
+        assert!(at(8, TRAMP).is_some());
+        assert!(at(8, SCRATCH).is_some());
+        assert_eq!(at(8, TRAMP - PAGE), None, "a known range beside them");
+        // A lookalike path on tmpfs reaches no process memory.
+        assert_eq!(at(9, TRAMP), None);
+        // An identity the tracer can't read isn't a pass.
+        assert!(at(10, TRAMP).is_some());
+        // Neither is an unreadable link: only ENOENT (fd 99) says the
+        // descriptor isn't there, while EACCES leaves a usable one.
+        assert!(at(11, TRAMP).is_some(), "EACCES, identity unreadable");
+        assert!(at(12, TRAMP).is_some(), "EACCES on a procfs file");
+        assert_eq!(at(12, TRAMP - PAGE), None, "a known range beside them");
+        assert_eq!(at(99, TRAMP), None, "ENOENT is the kernel's EBADF");
+        let no_pos = View {
+            fd_pos: Err(libc::EIO),
+            ..View::default()
+        };
+        for fd in [8, 10] {
+            assert!(
+                private_page_touch(
+                    Sysno::write,
+                    &args([fd, MEM, 3, 0, 0, 0]),
+                    &pages(),
+                    &no_pos,
+                )
+                .is_some(),
+                "fd {fd} at an unreadable position"
+            );
+        }
+    }
+
+    /// A tagged spelling of the trampoline is the trampoline.
+    #[test]
+    fn a_tagged_address_doesnt_slip_past() {
+        #[cfg(target_arch = "aarch64")]
+        let tagged = TRAMP | (0x5a << 56);
+        #[cfg(not(target_arch = "aarch64"))]
+        let tagged = TRAMP | (1 << 48);
+        assert!(
+            private_page_touch(
+                Sysno::munmap,
+                &args([tagged, PAGE, 0, 0, 0, 0]),
+                &pages(),
+                &View::default()
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn proc_mem_candidates_come_from_the_tail() {
+        assert_eq!(proc_mem_candidate("/proc/42/mem"), Some((42, None)));
+        assert_eq!(
+            proc_mem_candidate("/proc/42/task/43/mem"),
+            Some((42, Some(43)))
+        );
+        assert_eq!(
+            proc_mem_candidate("/proc/42/mem (deleted)"),
+            Some((42, None))
+        );
+        // The mount point is the guest's choice, so it doesn't matter
+        // here; the inode comparison is what settles the candidate.
+        assert_eq!(proc_mem_candidate("/tmp/p/42/mem"), Some((42, None)));
+        assert_eq!(
+            proc_mem_candidate("/tmp/p/42/task/43/mem"),
+            Some((42, Some(43)))
+        );
+        for link in [
+            "/proc/42/maps",
+            "/proc/self/mem",
+            "/tmp/x/mem",
+            "/tmp/x/file",
+            "/proc/42/task/x/mem",
+            "/proc/42/task/mem",
+            "/proc/42/mem/extra",
+            "pipe:[7]",
+        ] {
+            assert_eq!(proc_mem_candidate(link), None, "{link}");
+        }
+    }
+    #[test]
+    fn descriptor_positions_and_namespaces_dont_slip_past() {
+        let high = 0x8000_0000_0000_0000 | TRAMP;
+        let view = View {
+            fd_pos: Ok(high),
+            ..with_memory(&[MEM, PAGE])
+        };
+        for (nr, a) in [
+            (Sysno::write, [3, MEM, PAGE, 0, 0, 0]),
+            (Sysno::pwritev2, [3, MEM, 1, u64::MAX, 0, 0]),
+        ] {
+            let got = private_page_touch(nr, &args(a), &pages(), &view);
+            #[cfg(target_arch = "aarch64")]
+            assert!(got.is_some(), "{nr:?} at a tagged descriptor position");
+            #[cfg(not(target_arch = "aarch64"))]
+            assert_eq!(got, None, "{nr:?} has no x86 tag to strip");
+        }
+        for nr in [Sysno::pwrite64, Sysno::pwritev] {
+            let a = if nr == Sysno::pwrite64 {
+                [3, MEM, PAGE, high, 0, 0]
+            } else {
+                [3, MEM, 1, high, 0, 0]
+            };
+            assert_eq!(
+                private_page_touch(nr, &args(a), &pages(), &view),
+                None,
+                "explicit negative offset is EINVAL"
+            );
+        }
+        let sibling = with_memory(&[SCRATCH, PAGE]);
+        assert!(
+            private_page_touch(
+                Sysno::process_vm_writev,
+                &args([42, MEM, 1, MEM, 1, 0]),
+                &pages_with_scratch(false),
+                &sibling
+            )
+            .is_some(),
+            "equal pid numbers don't prove self"
+        );
+        assert!(
+            private_page_touch(
+                Sysno::remap_file_pages,
+                &args([TRAMP, 0, 0, 0, 0, 0]),
+                &pages(),
+                &View::default()
+            )
+            .is_some(),
+            "zero size means to the end of the mapping"
+        );
+    }
+}

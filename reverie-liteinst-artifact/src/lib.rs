@@ -2488,8 +2488,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie/src/private_pages.rs",
-        47240,
-        "8de962f75fba8df55fafc8e2281b474fd1e70f67639679132902a15c47396e20",
+        92647,
+        "e75f797ac9ba0359b2096f1df1eab3463b7e084f3ba033c5918030997b2cb460",
     ),
     (
         "reverie/src/reserved_input/mod.rs",
@@ -46619,6 +46619,11 @@ mod tests {
             "8de962f75fba8df55fafc8e2281b474fd1e70f67639679132902a15c47396e20",
         ),
         (
+            "reverie/src/private_pages.rs",
+            92647,
+            "e75f797ac9ba0359b2096f1df1eab3463b7e084f3ba033c5918030997b2cb460",
+        ),
+        (
             "reverie/src/reserved_input/mod.rs",
             17622,
             "bc5ccc57598ce3fb9ed9752433960f68c120f36c70c8e449659c2421a7849476",
@@ -48643,6 +48648,12 @@ mod tests {
             47240,
             "8de962f75fba8df55fafc8e2281b474fd1e70f67639679132902a15c47396e20",
             "e44fbb94b145519c9d6be31af68dab35ba85eb1639d44657ebc13d905c9e6d08",
+        ),
+        (
+            "reverie/src/private_pages.rs",
+            92647,
+            "e75f797ac9ba0359b2096f1df1eab3463b7e084f3ba033c5918030997b2cb460",
+            "df59f4fdf1d76f71d6bc753b6ffee4d9e9d4a1ee3538bb72010779fc0b4181c0",
         ),
         (
             "reverie/src/reserved_input/mod.rs",
@@ -50899,6 +50910,11 @@ mod tests {
             "reverie/src/private_pages.rs",
             47240,
             "8de962f75fba8df55fafc8e2281b474fd1e70f67639679132902a15c47396e20",
+        ),
+        (
+            "reverie/src/private_pages.rs",
+            92647,
+            "e75f797ac9ba0359b2096f1df1eab3463b7e084f3ba033c5918030997b2cb460",
         ),
         (
             "reverie/src/tool.rs",
@@ -54091,6 +54107,11 @@ mod tests {
                 "reverie/src/pmu_config.rs",
                 79136,
                 "58f6a6e0fdaa52173cbd4e252574e5868e8e2973712621f93b98e36eec1a7649",
+            ),
+            (
+                "reverie/src/private_pages.rs",
+                47240,
+                "8de962f75fba8df55fafc8e2281b474fd1e70f67639679132902a15c47396e20",
             ),
             (
                 "reverie/src/tool.rs",
