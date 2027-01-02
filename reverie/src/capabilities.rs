@@ -449,6 +449,11 @@ pub struct BackendCapabilities {
     /// Absent from an older serialized value, which reads as `None`.
     #[serde(default)]
     pub rcb_clock_contract: Option<RcbClockContract>,
+
+    /// Whether the backend's branch count is exact at every event, so a tool
+    /// may build virtual time from it whether or not slices are on.
+    #[serde(default)]
+    pub exact_branch_count: bool,
 }
 
 /// A qualified way of counting the RCB clock.
@@ -519,6 +524,7 @@ impl BackendCapabilities {
         places_orphans: false,
         publishable_parent_death_signals: 0,
         rcb_clock_contract: Some(RcbClockContract::PerfCounterOnTargetThreadUserOnly),
+        exact_branch_count: false,
     };
 
     /// `reverie-e9patch`: the guest is rewritten ahead of time and then run
@@ -647,6 +653,7 @@ impl BackendCapabilities {
         publishable_parent_death_signals: KVM_PUBLISHABLE_PARENT_DEATH_SIGNALS,
         // Not qualified for recorded RCB coordinates.
         rcb_clock_contract: None,
+        exact_branch_count: true,
         ..Self::PTRACE
     };
 }
@@ -697,6 +704,7 @@ mod tests {
             "places_orphans": false,
             "publishable_parent_death_signals": 0,
             "rcb_clock_contract": "PerfCounterOnTargetThreadUserOnly",
+            "exact_branch_count": false,
         })
     }
 
@@ -846,6 +854,7 @@ mod tests {
                 "publishable_parent_death_signals": 0x7fc2_ffff_u64,
                 "global_rpc_carries_live_tables": true,
                 "rcb_clock_contract": null,
+                "exact_branch_count": true,
             }))
         );
     }
