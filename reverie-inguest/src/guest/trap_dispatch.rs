@@ -75,7 +75,12 @@ pub enum SitePatch {
 ///
 /// An implementation whose [`intercept`](Self::intercept) returns `false` must
 /// not have run the event's syscall (or a copy of it): the dispatcher then
-/// treats the trap as not yet run.
+/// treats the trap as not yet run. Where the fallback continuation runs
+/// unpatched traps, [`patch_syscall_site`](Self::patch_syscall_site) must
+/// never install a patch for a fork-family number or at a site such a trap
+/// claimed, and may defer one only to a hook that was already installed
+/// before the trap. A mode with no continuation keeps its own handling,
+/// because refusing its patch would refuse calls it runs from a hook today.
 pub unsafe trait TrapSeam: Send + Sync {
     /// Records a dispatch path in the backend's statistics.
     fn record_path(&self, _path: TrapPath) {}
@@ -116,11 +121,30 @@ pub unsafe trait TrapSeam: Send + Sync {
     /// A backend with number-specific admission must check every trap, even
     /// when an earlier syscall at this address already created an adapter.
     ///
+    /// Where the fallback continuation runs unpatched traps, a fork-family
+    /// number (`arch::is_fork_family`) must not get a new patch, because a
+    /// child the runtime puts on a stack of its own can't return through a
+    /// hook's trampoline. Its site still needs the backend's reservation and
+    /// trap count: the reservation keeps another thread's patch from covering
+    /// a site whose continuation resumes just past the syscall, and the count
+    /// is what a fork child is given back as its first event. That site stays
+    /// unpatched, since the guest may still hold the address just past the
+    /// syscall in its own memory, in a signal frame for example. A site
+    /// another call already patched, such as libc's generic `syscall()`, may
+    /// defer to that hook; a state that admits neither a hook nor the
+    /// continuation refuses, as any other trap there would.
+    ///
     /// # Safety
     ///
     /// The address has the same genuine-trap provenance as [`Self::patch_site`].
     /// `number` is the number of that trap, before any guest syscall ran.
-    unsafe fn patch_syscall_site(&self, instruction_pointer: u64, _number: i64) -> SitePatch {
+    unsafe fn patch_syscall_site(&self, instruction_pointer: u64, number: i64) -> SitePatch {
+        // A seam that only knows sites, not numbers, can't tell a fork from
+        // anything else, so the default keeps the rule for it. A backend
+        // with a site table overrides this and reserves the site instead.
+        if crate::arch::is_fork_family(number) {
+            return SitePatch::NotPatched;
+        }
         // SAFETY: this method preserves patch_site's address provenance.
         unsafe { self.patch_site(instruction_pointer) }
     }
@@ -266,6 +290,10 @@ impl<S: TrapSeam> InGuestDispatcher<S> {
             // trait's contract), with its arrival resume address; patch_site
             // gets what syscall_site returned for it.
             let instruction_pointer = unsafe { self.seam.syscall_site(resume_address) };
+            // The seam still sees a fork-family trap, so a backend with a
+            // site table can reserve and count its site even where it won't
+            // patch it. The trait says which modes may patch one.
+            // SAFETY: as above; the site is a genuine trap's.
             match unsafe {
                 self.seam
                     .patch_syscall_site(instruction_pointer, trapped_number)
@@ -533,6 +561,15 @@ mod tests {
         replace: bool,
     }
 
+    impl NumberAdmission {
+        fn new(replace: bool) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                replace,
+            }
+        }
+    }
+
     // SAFETY: these methods only observe and edit test events; no syscall or
     // memory access at a supplied instruction address is performed.
     unsafe impl TrapSeam for NumberAdmission {
@@ -547,6 +584,9 @@ mod tests {
             self.seen.lock().unwrap().push((address, number));
             if matches!(number, libc::SYS_read | libc::SYS_write) {
                 SitePatch::Defer(0x5000)
+            } else if crate::arch::is_fork_family(number) {
+                // The contract: reserve and count, install nothing.
+                SitePatch::NotPatched
             } else {
                 SitePatch::Refuse
             }
@@ -556,12 +596,7 @@ mod tests {
     #[test]
     fn number_admission_runs_for_every_trap_at_the_same_site() {
         // SAFETY: the test seam neither dereferences nor executes the address.
-        let dispatcher = unsafe {
-            InGuestDispatcher::new(NumberAdmission {
-                seen: Mutex::new(Vec::new()),
-                replace: false,
-            })
-        };
+        let dispatcher = unsafe { InGuestDispatcher::new(NumberAdmission::new(false)) };
         for number in [libc::SYS_read, libc::SYS_getpid, libc::SYS_write] {
             let mut event = TrapEvent::new(
                 number,
@@ -590,12 +625,7 @@ mod tests {
     #[test]
     fn number_admission_uses_the_arrival_number_and_address() {
         // SAFETY: the test seam neither dereferences nor executes the address.
-        let dispatcher = unsafe {
-            InGuestDispatcher::new(NumberAdmission {
-                seen: Mutex::new(Vec::new()),
-                replace: true,
-            })
-        };
+        let dispatcher = unsafe { InGuestDispatcher::new(NumberAdmission::new(true)) };
         let mut event = TrapEvent::new(
             libc::SYS_read,
             [0; 6],
@@ -607,6 +637,49 @@ mod tests {
             [(0x1000, libc::SYS_read)]
         );
         assert_eq!(event.resume_address(), Some(0x5000));
+    }
+
+    #[test]
+    fn a_fork_family_trap_reaches_the_seam_and_stays_unpatched() {
+        // SAFETY: the test seam neither dereferences nor executes the address.
+        let dispatcher = unsafe { InGuestDispatcher::new(NumberAdmission::new(false)) };
+        let numbers: Vec<i64> = [libc::SYS_clone, libc::SYS_clone3]
+            .into_iter()
+            .chain(crate::arch::SYS_FORK)
+            .chain(crate::arch::SYS_VFORK)
+            .collect();
+        for &number in &numbers {
+            let mut event = TrapEvent::new(
+                number,
+                [0; 6],
+                0x1000 + crate::guest::isa::NativeIsa::SYSCALL_LEN,
+            );
+            dispatcher.dispatch(&mut event);
+            // No frame, so the continuation can't run it here; what
+            // matters is that no hook took it either.
+            assert_eq!(event.resume_address(), None, "{number}");
+        }
+        // Skipping the seam here would lose the site entirely, with no
+        // reservation against a neighbour's patch and no trap count for the
+        // child. It sees every fork-family trap once.
+        assert_eq!(
+            *dispatcher.seam.seen.lock().unwrap(),
+            numbers
+                .iter()
+                .map(|&number| (0x1000, number))
+                .collect::<Vec<_>>()
+        );
+        // The default keeps the same rule for a seam that only knows sites:
+        // its patcher isn't asked at all for a fork-family number.
+        let dispatcher = recording(false, || SitePatch::Defer(0x5000));
+        let mut event = TrapEvent::new(libc::SYS_clone, [0; 6], 0x1002);
+        dispatcher.dispatch(&mut event);
+        assert_eq!(event.resume_address(), None);
+        assert!(
+            !calls(&dispatcher).iter().any(|call| call.starts_with("patch ")),
+            "{:?}",
+            calls(&dispatcher)
+        );
     }
 
     #[test]

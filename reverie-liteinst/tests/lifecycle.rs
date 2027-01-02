@@ -2881,10 +2881,14 @@ async fn hooked_fork_counts_the_inherited_hook_entry_once() {
     .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"hooked fork stats: child=finished\n");
-    assert_eq!(global.fork.load(Ordering::Relaxed), 1);
+    // The fork, and the spawn-shaped clone the hook refuses after it.
+    assert_eq!(global.fork.load(Ordering::Relaxed), 2);
     assert_eq!(stats.snapshot().process_reports(), 2, "{stats}");
-    // The fork entered through the hook its first call installed; the child
-    // reports that entry again as its own first event.
+    // The fork entered through the hook a getpid at the same site installed,
+    // because a Tool-mode fork-family trap never patches its site; the child
+    // reports that
+    // entry again as its own first event, and the getpid isn't its.
+    assert_eq!(global.getpid.load(Ordering::Relaxed), 1);
     assert_eq!(
         stats.snapshot().fork_child_entries(),
         reverie_liteinst::InheritedEntries {
@@ -2904,6 +2908,54 @@ async fn hooked_fork_counts_the_inherited_hook_entry_once() {
         Some(paths.count(&LiteinstDispatchPath::DirectHook) - 1),
         "{record}\n{stats}"
     );
+    assert_physical_signals_agree(&stats, &record);
+    assert_tool_callbacks_were_delivered(&global, &stats);
+}
+
+/// A fork that reaches a patchable site first leaves it unpatched for good:
+/// what it returned to, just past the syscall, is an address the guest may
+/// still hold. Every later call there, a fork included, traps and runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_site_a_fork_reached_first_is_never_patched() {
+    let (_preload_directory, preload) = compile_noop_preload();
+    let (output, global, stats) = tokio::time::timeout(
+        Duration::from_secs(10),
+        LiteinstBackend::run_with_output_and_preload_and_stats::<CoordinatorOnlyTool>(
+            guest_command("fork-first-stats"),
+            (),
+            preload,
+        ),
+    )
+    .await
+    .expect("fork-first statistics run hung")
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"fork first stats: children=finished\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(global.fork.load(Ordering::Relaxed), 2);
+    assert_eq!(global.getpid.load(Ordering::Relaxed), 4);
+    assert_eq!(stats.snapshot().process_reports(), 3, "{stats}");
+    // Each child reports the trap it returns from.
+    assert_eq!(
+        stats.snapshot().fork_child_entries(),
+        reverie_liteinst::InheritedEntries {
+            sigsys: 2,
+            hooks: 0
+        },
+        "{stats}"
+    );
+    // The parent's six calls, and those two.
+    let paths = stats.dispatch_path_counts();
+    assert_eq!(
+        paths.count(&LiteinstDispatchPath::UnpatchableOrOtherFallback),
+        8,
+        "{stats}"
+    );
+    let record = stats
+        .snapshot()
+        .dispatch_stats()
+        .expect("in-guest LiteInst reports a dispatch record");
+    assert_eq!(record.inconsistencies(), Vec::<String>::new(), "{record}");
     assert_physical_signals_agree(&stats, &record);
     assert_tool_callbacks_were_delivered(&global, &stats);
 }

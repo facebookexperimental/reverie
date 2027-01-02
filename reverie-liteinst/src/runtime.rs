@@ -1969,7 +1969,16 @@ fn mark_site_range_stale(start: u64, len: u64, replacement_end: u64) {
             // existing in-flight activations still return to original code.
             // An unpublished adapter separately loses admission when any of
             // its object's retained census inputs was replaced.
-            if matches!(state, SITE_ACTIVE | SITE_FALLBACK) {
+            //
+            // In Tool mode a SITE_FALLBACK keeps it too. Its calls resumed
+            // just past the syscall, and a guest can map the same code there
+            // again and go back to that address. A site that was ACTIVE never
+            // gave the address out, so its new code may be patched on its own
+            // first call.
+            let resumes_are_out = TOOL_MODE.load(Ordering::Relaxed) == TOOL_REVERIE;
+            if state == SITE_ACTIVE
+                || !resumes_are_out && state == SITE_FALLBACK
+            {
                 site.state.store(SITE_STALE, Ordering::Release);
             }
         }
@@ -3660,9 +3669,11 @@ struct LiteinstPatcher;
 // - Instruction path: Emulate follows only a refusal that proved the code
 //   untouched (SITE_UNPATCHABLE) or a full site table (nothing claimed or
 //   written); every other installation failure is Failed.
-// - Syscall path: NotPatched follows patching off, an unclaimable site, a site
-//   another thread is installing or has declined, or a failed installation
-//   that cannot have written the jump; a failure that may have
+// - Syscall path: NotPatched follows patching off, an unclaimable site, a
+//   Tool-mode fork-family or exit trap (which claims the site and installs
+//   nothing), a site another thread is installing or has declined, or a
+//   failed installation that cannot have written the jump; a failure that
+//   may have
 //   (InstallFailure::possibly_written) ends the guest instead.
 unsafe impl Patcher for LiteinstPatcher {
     #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
@@ -3679,7 +3690,32 @@ unsafe impl Patcher for LiteinstPatcher {
             && let Some((site, claimed)) = claim_site(instruction_pointer)
         {
             site.trap_count.fetch_add(1, Ordering::Relaxed);
-            if claimed {
+            let tool_mode = TOOL_MODE.load(Ordering::Relaxed) == TOOL_REVERIE;
+            if claimed
+                && tool_mode
+                && (reverie_inguest::arch::is_fork_family(number) || number == libc::SYS_exit)
+            {
+                // This call stays on the fallback path and nothing is
+                // installed for it. The reservation is what keeps a
+                // neighbour's patch from covering a site whose continuation
+                // resumes just past the syscall, and the trap count above is
+                // what a fork's child is given back as its first event.
+                //
+                // The site then stays as it is for good. What a fork's caller
+                // resumes at is the address just past the syscall, and whoever
+                // holds it can use it much later: a signal that arrives as the
+                // fork returns saves it in a frame in the guest's memory, where
+                // nothing here can count it. An `exit` resumes nowhere, but
+                // through a hook it would end its thread on a stack the hooks
+                // share.
+                //
+                // Strace and compatibility don't come here. They have no
+                // continuation and run these calls from a hook or from the
+                // handler's frames, exactly as they did before, so their site
+                // is installed below. A site another call already patched
+                // defers to its hook there too.
+                site.state.store(SITE_FALLBACK, Ordering::Release);
+            } else if claimed {
                 // SAFETY: not a memory-safety matter. Faulting is turned back on
                 // just below; if that fails, the site is marked fallback and the
                 // trap refused, and this thread's CPUID/RDTSC may then run

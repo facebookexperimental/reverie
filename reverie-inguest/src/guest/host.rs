@@ -14539,6 +14539,11 @@ mod process_owner_tests {
                     done(&mut stats);
                     return ScanResult::Incomplete("boundary-scan-incomplete", stats);
                 };
+                let Ok(pgrp) = u32::try_from(pgrp) else {
+                    // Gone: the next read of this file fails with ESRCH.
+                    stats.absent_esrch += 1;
+                    continue;
+                };
                 if pgrp != 0 && pgrp == pgid {
                     stats.matches += 1;
                 }
@@ -14553,7 +14558,10 @@ mod process_owner_tests {
                 ScanResult::Found(stats)
             }
         }
-        fn parse_pgrp(bytes: &[u8]) -> Option<u32> {
+        /// The process group in a `/proc/PID/stat` line. Linux writes -1
+        /// for a process that is being reaped as the file is read, when it
+        /// no longer belongs to a group (`do_task_stat`, fs/proc/array.c).
+        fn parse_pgrp(bytes: &[u8]) -> Option<i64> {
             let close = bytes.iter().rposition(|byte| *byte == b')')?;
             let mut at = close + 1;
             // Fields after comm: state, ppid, pgrp. Track byte
@@ -14578,7 +14586,8 @@ mod process_owner_tests {
             if field.is_empty() || bytes.get(field_end) != Some(&b' ') {
                 return None;
             }
-            std::str::from_utf8(field).ok()?.parse().ok()
+            let pgrp = std::str::from_utf8(field).ok()?.parse().ok()?;
+            (-1..=i64::from(u32::MAX)).contains(&pgrp).then_some(pgrp)
         }
         pub fn quiescence(
             pidfd: &OwnedFd,
@@ -14982,6 +14991,10 @@ mod process_owner_tests {
                 assert_eq!(parse_pgrp(b"5 (a b)c) R 1 5 100"), Some(5));
                 assert_eq!(parse_pgrp(b"5 (x) R 1 5"), None);
                 assert_eq!(parse_pgrp(b"5 (x) R 1 0 100"), Some(0));
+                // A process caught while it's reaped, as Linux writes it.
+                assert_eq!(parse_pgrp(b"5 (x) X 0 -1 -1 0 -1"), Some(-1));
+                assert_eq!(parse_pgrp(b"5 (x) X 0 -2 -1 0 -1"), None);
+                assert_eq!(parse_pgrp(b"5 (x) X 0 4294967296 -1"), None);
             }
 
             #[test]

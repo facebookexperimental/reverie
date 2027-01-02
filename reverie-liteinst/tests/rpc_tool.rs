@@ -491,7 +491,7 @@ fn fork_child_accounts_for_fallback_and_installed_dispatch() {
     let _ = coordinator.kill_and_wait();
     let [installed, fallback] = outputs.expect("coordinator socket was not created");
     assert!(installed.status.success(), "{installed:?}");
-    assert_eq!(installed.stdout, b"installed fork child: hooks=1 traps=0 fallback=0 syscall=0\ninstalled fork parent: hooks=2 traps=1 fallback=0 syscall=0\n");
+    assert_eq!(installed.stdout, b"installed fork child: hooks=1 traps=0 fallback=0 syscall=0\ninstalled fork parent: hooks=4 traps=1 fallback=0 syscall=0\n");
     assert!(installed.stderr.is_empty(), "{installed:?}");
     assert!(fallback.status.success(), "{fallback:?}");
     assert_eq!(fallback.stdout, b"fallback fork child: hooks=0 traps=1 fallback=1 syscall=1\nfallback fork parent: hooks=0 traps=1 fallback=1 syscall=1\n");

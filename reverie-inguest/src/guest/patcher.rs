@@ -47,6 +47,13 @@ use crate::stats::LiteinstDispatchPath;
 /// [`PatchOutcome::Emulate`]) must have left the site's code unchanged: the
 /// runtime then resumes the guest just past the trapping instruction, which
 /// is only correct while the code after it is the original.
+/// Where the fallback continuation runs unpatched traps,
+/// [`patch_syscall_site`](Self::patch_syscall_site) must never install a
+/// patch for a fork-family number or at a site such a trap claimed, since a
+/// jump written there would cover the address its caller resumed at. A thread
+/// is one holder of that address, and the guest's own memory can be another.
+/// A mode with no continuation isn't under that rule, because it runs these
+/// calls from a hook and refusing the patch would refuse the call.
 pub unsafe trait Patcher: Send + Sync + 'static {
     /// The address of the trapped `syscall` instruction, given the address the
     /// trap resumes at (just past it).
@@ -60,7 +67,10 @@ pub unsafe trait Patcher: Send + Sync + 'static {
     }
 
     /// Selects or installs a hook for this trap's site; [`SitePatch::NotPatched`]
-    /// declines and the trap runs through the fallback continuation.
+    /// declines and the trap runs through the fallback continuation. Where
+    /// that continuation runs, a fork-family trap gets the reservation and
+    /// trap count without the installation, and its site stays unpatched. A
+    /// hook another call already installed may still take a fork.
     ///
     /// # Safety
     ///

@@ -201,7 +201,13 @@ reverie_liteinst_lifecycle_getppid_site:
     .type reverie_liteinst_lifecycle_fork,@function
 reverie_liteinst_lifecycle_fork:
     .cfi_startproc
-    mov eax, 57
+    mov eax, edi
+    mov rdi, rsi
+    mov rsi, rdx
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
     .global reverie_liteinst_lifecycle_fork_site
     .hidden reverie_liteinst_lifecycle_fork_site
 reverie_liteinst_lifecycle_fork_site:
@@ -219,7 +225,7 @@ unsafe extern "C" {
     fn reverie_liteinst_lifecycle_getpid() -> i64;
     fn reverie_liteinst_lifecycle_read() -> i64;
     fn reverie_liteinst_lifecycle_getppid() -> i64;
-    fn reverie_liteinst_lifecycle_fork() -> i64;
+    fn reverie_liteinst_lifecycle_fork(number: i64, arg0: u64, arg1: u64) -> i64;
     static reverie_liteinst_lifecycle_getpid_site: u8;
     static reverie_liteinst_lifecycle_getppid_site: u8;
     static reverie_liteinst_lifecycle_fork_site: u8;
@@ -1934,6 +1940,27 @@ fn restart_read() {
     assert_eq!(calls, 3, "read callback did not restart repeatedly");
 }
 
+/// Reaps one child through the trusted gate and checks it finished cleanly.
+/// The wait4 callback deliberately returns a fixture value in other modes, so
+/// this is how a mode observes an actual child's completion.
+fn wait_finished(child: i64) {
+    let mut status = -1i32;
+    loop {
+        let waited = unsafe {
+            reverie_inguest::trap::raw_syscall6(
+                libc::SYS_wait4,
+                [child as u64, (&mut status as *mut i32) as u64, 0, 0, 0, 0],
+            )
+        };
+        if waited == -i64::from(libc::EINTR) {
+            continue;
+        }
+        assert_eq!(waited, child);
+        break;
+    }
+    assert_eq!(status, 0);
+}
+
 fn fallback_fork_stats() {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let mapping = unsafe {
@@ -1970,23 +1997,7 @@ fn fallback_fork_stats() {
     if child == 0 {
         reverie_liteinst::r#unsafe::exit(0);
     }
-    // The wait4 callback deliberately returns a fixture value in other modes.
-    // Use the trusted gate here to observe this actual child's completion.
-    let mut status = -1i32;
-    loop {
-        let waited = unsafe {
-            reverie_inguest::trap::raw_syscall6(
-                libc::SYS_wait4,
-                [child as u64, (&mut status as *mut i32) as u64, 0, 0, 0, 0],
-            )
-        };
-        if waited == -i64::from(libc::EINTR) {
-            continue;
-        }
-        assert_eq!(waited, child);
-        break;
-    }
-    assert_eq!(status, 0);
+    wait_finished(child);
     println!("fallback fork stats: child=finished");
 }
 
@@ -2039,33 +2050,75 @@ fn refused_fork_stats() {
 
 fn hooked_fork_stats() {
     let site = core::ptr::addr_of!(reverie_liteinst_lifecycle_fork_site);
-    // The first call traps, installs the hook and forks inside it.
-    let child = unsafe { reverie_liteinst_lifecycle_fork() };
+    // A Tool-mode fork-family trap never patches its site, so a hooked fork is
+    // a fork
+    // at a site another call patched, the way libc's generic `syscall()`
+    // presents one. The stub takes its number for that reason: the getpid
+    // traps and installs the hook, and the fork then enters through it. The
+    // bar is the one this mode always had, one inherited hook entry counted
+    // once; the getpid is a second hook entry in the parent, so the parent's
+    // hook count is two where it used to be one, and the test says so rather
+    // than dropping the count.
+    let call = |number: i64, arg0: u64, arg1: u64| unsafe {
+        reverie_liteinst_lifecycle_fork(number, arg0, arg1)
+    };
+    assert!(call(libc::SYS_getpid, 0, 0) > 0);
+    assert_eq!(site_counts(site), (1, 1));
+    let child = call(libc::SYS_fork, 0, 0);
     assert!(child >= 0, "fork failed: {child}");
     let (traps, hooks) = site_counts(site);
     if child == 0 {
         // The child's counts were reset, then given back the one hook entry
-        // it returns from.
+        // it returns from. The getpid happened before it existed, so it
+        // isn't the child's.
         assert_eq!((traps, hooks), (0, 1));
         reverie_liteinst::r#unsafe::exit(0);
     }
-    assert_eq!((traps, hooks), (1, 1));
-    let mut status = -1i32;
-    loop {
-        let waited = unsafe {
-            reverie_inguest::trap::raw_syscall6(
-                libc::SYS_wait4,
-                [child as u64, (&mut status as *mut i32) as u64, 0, 0, 0, 0],
-            )
-        };
-        if waited == -i64::from(libc::EINTR) {
-            continue;
-        }
-        assert_eq!(waited, child);
-        break;
-    }
-    assert_eq!(status, 0);
+    assert_eq!((traps, hooks), (1, 2));
+    wait_finished(child);
+
+    // A child stack can't return through the hook's trampoline, so the host
+    // refuses a posix_spawn-shaped clone there by name and creates nothing.
+    // The stack is this frame's, which is only safe because no child runs on
+    // it; a child that did run would return into this code with a zero result
+    // and fail the assert, or corrupt the frame on its way through.
+    let stack = [0_u64; 1024];
+    let stack_top = stack.as_ptr() as u64 + std::mem::size_of_val(&stack) as u64;
+    let flags = (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD) as u64;
+    assert_eq!(
+        call(libc::SYS_clone, flags, stack_top),
+        -i64::from(libc::EOPNOTSUPP),
+        "a child stack through the hook wasn't refused"
+    );
+    assert_eq!(site_counts(site), (1, 3));
     println!("hooked fork stats: child=finished");
+}
+
+/// The other ordering from `hooked_fork_stats`: a fork reaches a patchable
+/// site first. Its caller then goes on just past the syscall, where a jump
+/// would be, and whoever holds that address can use it much later. So the site
+/// is never patched: each later call there traps and runs, a fork included.
+fn fork_first_stats() {
+    let site = core::ptr::addr_of!(reverie_liteinst_lifecycle_fork_site);
+    let call = |number: i64| unsafe { reverie_liteinst_lifecycle_fork(number, 0, 0) };
+    assert_eq!(site_counts(site), (0, 0), "the site already ran");
+    for earlier in [0, 3] {
+        let child = call(libc::SYS_fork);
+        assert!(child >= 0, "fork failed: {child}");
+        if child == 0 {
+            // The child's counts were reset, then given back the one trap it
+            // returns from.
+            assert_eq!(site_counts(site), (1, 0));
+            reverie_liteinst::r#unsafe::exit(0);
+        }
+        assert_eq!(site_counts(site), (earlier + 1, 0), "the fork's own call");
+        wait_finished(child);
+        for calls in [2, 3] {
+            assert!(call(libc::SYS_getpid) > 0);
+            assert_eq!(site_counts(site), (earlier + calls, 0), "a later getpid");
+        }
+    }
+    println!("fork first stats: children=finished");
 }
 
 /// The fixture Tool's reserved output descriptor, in mode `tool-output-fd`.
@@ -3559,6 +3612,7 @@ pub fn main() {
         Some("restart-read") => restart_read(),
         Some("nested-hook") => nested_hook(),
         Some("hooked-fork-stats") => hooked_fork_stats(),
+        Some("fork-first-stats") => fork_first_stats(),
         Some("refused-fork-stats") => refused_fork_stats(),
         Some("refused-fork-drain-stats") => {
             DRAIN_REFUSED_ON_EXIT.store(true, Ordering::Relaxed);

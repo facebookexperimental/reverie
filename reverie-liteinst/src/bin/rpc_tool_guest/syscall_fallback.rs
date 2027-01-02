@@ -302,18 +302,41 @@ pub(super) fn run_fork(path: &Path, installed: bool) {
         prepare_site()
     };
     unsafe { reverie_liteinst::install_tool::<FallbackTool>(path) }.unwrap();
-    let child = unsafe { fallback_test_call(site as usize, libc::SYS_fork) };
+    // A Tool-mode fork-family trap never patches its site, so an
+    // installed-hook fork
+    // is a fork at a site another call patched first, as libc's generic
+    // `syscall()` presents one. The getpid traps, installs the hook and
+    // enters it, with the callback's nested native getpid beside it, so the
+    // parent's hook entries double; the child's don't, because its counters
+    // reset and it is given back only the entry it returns from. That
+    // asymmetry is the point of the test, so the counts stay exact rather
+    // than becoming bounds.
+    let child = unsafe {
+        if installed {
+            assert_eq!(fallback_test_call(site as usize, libc::SYS_getpid), 424_242);
+            assert_eq!(
+                reverie_liteinst::reverie_liteinst_site_trap_count(site as u64),
+                1
+            );
+            assert_eq!(
+                reverie_liteinst::reverie_liteinst_site_hook_count(site as u64),
+                2
+            );
+        }
+        fallback_test_call(site as usize, libc::SYS_fork)
+    };
     assert!(child >= 0, "fork failed: {child}");
     let hooks = reverie_liteinst::reverie_liteinst_site_hook_count(site as u64);
     let traps = reverie_liteinst::reverie_liteinst_site_trap_count(site as u64);
     let fallback = reverie_liteinst::reverie_liteinst_fallback_dispatch_count();
     let syscall = reverie_liteinst::reverie_liteinst_fallback_syscall_count(libc::SYS_fork);
-    // The parent also enters the installed site once for the nested native
-    // getpid control. Child counters are reset after that parent-only work.
+    // The parent also enters the installed site once per callback for the
+    // nested native getpid control, so two callbacks are four hook entries.
+    // Child counters are reset after that parent-only work.
     assert_eq!(
         hooks,
         if installed {
-            if child == 0 { 1 } else { 2 }
+            if child == 0 { 1 } else { 4 }
         } else {
             0
         }
