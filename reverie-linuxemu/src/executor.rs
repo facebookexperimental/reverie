@@ -53,7 +53,6 @@ use crate::elf::STACK_LIMIT;
 use crate::elf::TASK_COMM_LEN;
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
 use crate::elf::initialize_regular_create_directory_policy;
-use crate::elf::load_static_elf_image_of;
 use crate::error::ErrorExt;
 #[cfg(test)]
 use crate::memory::AllocationCursors;

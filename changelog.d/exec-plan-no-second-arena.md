@@ -1,0 +1,1 @@
+- LinuxEmu plans an exec image without writing guest memory and installs it once, so a refused exec changes nothing and no second guest memory is reserved.

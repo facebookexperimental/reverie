@@ -996,8 +996,6 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn defer_notifications(&self) -> Self::Deferred<'_>;
     /// Rebinds this handle to another owner's space.
     fn rebind_from(&mut self, other: &Self);
-    /// Makes an empty space with this one's geometry.
-    fn empty_like(&self) -> Result<Self, Self::Error>;
     /// Whether a vfork borrow is open.
     fn is_borrowed(&self) -> bool;
     /// Drops a vfork copy's changes because its parent exited.

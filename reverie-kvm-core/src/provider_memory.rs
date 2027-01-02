@@ -94,9 +94,6 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn rebind_from(&mut self, other: &Self) {
         GuestMemory::rebind_from(self, other);
     }
-    fn empty_like(&self) -> Result<Self> {
-        GuestMemory::empty_like(self)
-    }
     fn is_borrowed(&self) -> bool {
         self.has_vfork_parent()
     }

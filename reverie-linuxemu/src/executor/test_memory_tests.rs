@@ -2214,12 +2214,6 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         *self = other.clone();
     }
     fn defer_notifications(&self) -> TestDeferred { self.lock().deferred += 1; TestDeferred(self.clone()) }
-    fn empty_like(&self) -> Result<Self, TestMemoryError> {
-        let mut m = Self::new();
-        m.base = self.base;
-        m.geometry = self.geometry;
-        Ok(m)
-    }
     fn capture_failure(&self, error: TestMemoryError) -> TestMemoryError {
         if let Some(failure) = error.memory_failure().filter(|f| !f.is_guest_fault()) {
             self.lock().pending.get_or_insert(failure);
@@ -2298,14 +2292,11 @@ fn binding_the_second_memory_records_its_observer() {
 }
 
 #[test]
-fn forking_and_validation_memory_work_over_the_second_memory() {
+fn forking_works_over_the_second_memory() {
     let executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
     let child = executor.fork_child(2, false, false).unwrap();
     assert_eq!(child.state.pid, 2);
     assert!(child.address_space.is_none());
-    let memory = TestMemory::new();
-    let empty = memory.empty_like().unwrap();
-    assert_ne!(memory.space_id(), empty.space_id());
 }
 
 #[test]

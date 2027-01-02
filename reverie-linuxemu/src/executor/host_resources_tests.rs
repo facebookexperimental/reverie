@@ -43,8 +43,7 @@ fn host_resources_padded_test_image() -> Vec<u8> {
 /// The size of [`host_resources_padded_test_image`]: 64 MiB.
 const HOST_RESOURCES_PADDED_IMAGE: usize = 64 * 1024 * 1024;
 
-/// The guest memory the exec tests run in, so each exec's validation memory:
-/// 32 MiB.
+/// The guest memory the exec tests run in: 32 MiB.
 const HOST_RESOURCES_MEMORY: usize = 32 * 1024 * 1024;
 
 /// The environment variable that names the test an isolated child runs.
@@ -373,18 +372,13 @@ fn host_resources_assert_refused_then_admitted(
     refusal.diagnostic
 }
 
-/// An exec validates its new image in a second guest memory as large as the
-/// live one before it replaces the old image. Here an isolated child lowers
-/// its own soft `RLIMIT_AS` to leave that reservation half the room it
-/// needs, as a supervisor whose guests outgrew its limit would be. The exec
-/// is the typed `HostResources` refusal, answered ENOMEM, naming the
-/// reservation and the limit; no exec is published and the old image, its
-/// memory and its identity are untouched. With the limit raised again, the
-/// same request publishes the exec, so the request was valid all along.
+/// An exec plans its new image without a second guest memory, so a
+/// supervisor whose address-space limit leaves less room than the live
+/// guest memory still execs. The validation arena this replaced was as
+/// large as the live memory, and this same limit refused the exec.
 #[test]
-fn an_exec_whose_validation_memory_the_host_refuses_is_refused_as_host_resources() {
-    const TEST: &str =
-        "an_exec_whose_validation_memory_the_host_refuses_is_refused_as_host_resources";
+fn an_exec_needs_no_second_guest_memory() {
+    const TEST: &str = "an_exec_needs_no_second_guest_memory";
     if !host_resources_is_child(TEST) {
         return host_resources_run_isolated(TEST);
     }
@@ -394,16 +388,18 @@ fn an_exec_whose_validation_memory_the_host_refuses_is_refused_as_host_resources
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
     let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
-    host_resources_assert_refused_then_admitted(
-        &mut leader,
-        &mut memory,
-        &request,
-        HOST_RESOURCES_MEMORY as u64 / 2,
-        &[
-            "host address space ran out".to_owned(),
-            format!("reserving {HOST_RESOURCES_MEMORY} bytes of host address space"),
-        ],
-    );
+    let ((result, refusal, action), _) =
+        host_resources_with_address_space_headroom(HOST_RESOURCES_MEMORY as u64 / 2, || {
+            let result = leader.execute_process_action(&request, &memory);
+            (
+                result,
+                leader.take_unsupported_refusal(),
+                leader.take_process_action(),
+            )
+        });
+    assert_eq!(result, Some(0), "{refusal:?}");
+    assert_eq!(refusal, None);
+    assert!(matches!(action, Some(ProcessAction::Exec { .. })));
 }
 
 /// The case an adversarial review found aborting the supervisor: an exec of
@@ -472,12 +468,10 @@ fn an_exec_whose_image_the_host_cannot_buffer_is_refused_as_host_resources() {
 }
 
 /// The loader keeps a copy of every image it loads, the one a later exec of
-/// `/proc/self/exe` reads, and loads each image twice for an exec: into the
-/// validation memory, then, past the point of no return, into the live
-/// memory. Here the limit leaves room for the image's read and the
-/// validation memory, but not for the loader's copy: the copy's allocation
-/// is fallible, so the validation load reports the host error and the exec
-/// is refused by name. The live load allocates the same copy the same way.
+/// `/proc/self/exe` reads, and planning allocates that copy before anything
+/// is installed. Here the limit leaves room for the image's read, but not
+/// for the loader's copy: the allocation is fallible, so planning reports
+/// the host error and the exec is refused by name.
 #[test]
 fn an_exec_whose_image_the_loader_cannot_copy_is_refused_as_host_resources() {
     const TEST: &str = "an_exec_whose_image_the_loader_cannot_copy_is_refused_as_host_resources";
@@ -490,17 +484,16 @@ fn an_exec_whose_image_the_loader_cannot_copy_is_refused_as_host_resources() {
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
     let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
-    // The image's read buffer and the validation memory fit, with 16 MiB to
-    // spare; the loader's 64 MiB copy does not.
-    let headroom = (HOST_RESOURCES_PADDED_IMAGE + HOST_RESOURCES_MEMORY + 16 * 1024 * 1024) as u64;
+    // The image's read buffer fits, with 16 MiB to spare; the loader's
+    // 64 MiB copy does not.
+    let headroom = (HOST_RESOURCES_PADDED_IMAGE + 16 * 1024 * 1024) as u64;
     host_resources_assert_refused_then_admitted(
         &mut leader,
         &mut memory,
         &request,
         headroom,
         &[
-            "host memory ran out: loading the new image into the validation memory failed"
-                .to_owned(),
+            "host memory ran out: planning the new image failed".to_owned(),
             format!(
                 "allocating {HOST_RESOURCES_PADDED_IMAGE} bytes of host memory for a copy of the \
                  new image"
@@ -515,7 +508,7 @@ fn an_exec_whose_image_the_loader_cannot_copy_is_refused_as_host_resources() {
 /// allocate the section table (about a million entries) and an index of the
 /// string table it names, sized by the file and infallibly, and a host short of
 /// memory would abort the process. Here the limit leaves room for the image's
-/// read buffer, the validation memory and the loader's copy of the image, 16 MiB
+/// read buffer and the loader's copy of the image, 16 MiB
 /// to spare, and not for that metadata: the exec is published.
 #[test]
 fn an_exec_of_an_image_with_vast_section_metadata_reads_only_its_program_headers() {
@@ -536,8 +529,7 @@ fn an_exec_of_an_image_with_vast_section_metadata_reads_only_its_program_headers
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
     let mut leader = ElfExecutor::<GuestMemory>::new(test_state(&root.0), false);
-    let headroom =
-        (2 * HOST_RESOURCES_PADDED_IMAGE + HOST_RESOURCES_MEMORY + 16 * 1024 * 1024) as u64;
+    let headroom = (2 * HOST_RESOURCES_PADDED_IMAGE + 16 * 1024 * 1024) as u64;
     let ((result, refusal, action), _) =
         host_resources_with_address_space_headroom(headroom, || {
             let result = leader.execute_process_action(&request, &memory);
@@ -642,73 +634,6 @@ fn an_exec_whose_interpreter_has_more_than_a_page_of_program_headers_runs() {
             Some(ProcessAction::Exec { .. })
         ));
     }
-}
-
-/// The refusal of a validation memory names the host's error and what ran
-/// out, with the limit it ran out under: address space and `RLIMIT_AS` for
-/// ENOMEM or an allocation's OutOfMemory, descriptors and `RLIMIT_NOFILE`
-/// for EMFILE (the memfd behind the memory needs one).
-#[test]
-fn a_refused_validation_memory_names_the_request_the_error_and_the_limit() {
-    let out_of_memory = exec_validation_memory_refusal(
-        4096,
-        &crate::Error::MemoryMapping(std::io::Error::from_raw_os_error(libc::ENOMEM)),
-    );
-    let allocation = exec_validation_memory_refusal(
-        4096,
-        &crate::Error::MemoryMapping(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
-    );
-    let descriptors = exec_validation_memory_refusal(
-        8192,
-        &crate::Error::HostIo(std::io::Error::from_raw_os_error(libc::EMFILE)),
-    );
-    for refusal in [out_of_memory, allocation, descriptors] {
-        assert_eq!(
-            refusal.operation,
-            reverie::UnsupportedOperation::HostResources
-        );
-        assert_eq!(refusal.errno, reverie::Errno::ENOMEM);
-    }
-    for refusal in [out_of_memory, allocation] {
-        assert!(
-            refusal
-                .diagnostic
-                .contains("host address space ran out: reserving 4096 bytes"),
-            "{}",
-            refusal.diagnostic
-        );
-        assert!(
-            refusal
-                .diagnostic
-                .contains("under this process's RLIMIT_AS (soft "),
-            "{}",
-            refusal.diagnostic
-        );
-    }
-    assert!(
-        out_of_memory
-            .diagnostic
-            .contains(&std::io::Error::from_raw_os_error(libc::ENOMEM).to_string())
-    );
-    assert!(
-        descriptors
-            .diagnostic
-            .contains("host file descriptors ran out: reserving 8192 bytes"),
-        "{}",
-        descriptors.diagnostic
-    );
-    assert!(
-        descriptors
-            .diagnostic
-            .contains("under this process's RLIMIT_NOFILE (soft "),
-        "{}",
-        descriptors.diagnostic
-    );
-    assert!(
-        descriptors
-            .diagnostic
-            .contains(&std::io::Error::from_raw_os_error(libc::EMFILE).to_string())
-    );
 }
 
 /// A host call an exec makes (opening the image, reading it) that fails for

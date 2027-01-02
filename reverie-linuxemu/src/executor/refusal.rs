@@ -129,43 +129,6 @@ fn exec_host_resources_refusal(diagnostic: String) -> reverie::UnsupportedRefusa
     )
 }
 
-/// The typed refusal of an exec whose preparation could not reserve the
-/// `request` bytes of guest memory it validates the new image in before it
-/// replaces the old one: the host refused them with `error`. Every such
-/// failure is this backend's own (the layout is the caller's live one, so it
-/// is valid), and no guest request decides it. The answer is ENOMEM, and the
-/// diagnostic names the request, the error and the limit it ran out under:
-/// this process's `RLIMIT_AS` when memory ran out (the reservation is host
-/// address space), its `RLIMIT_NOFILE` when the memfd behind it found no
-/// descriptor.
-pub(super) fn exec_validation_memory_refusal(
-    request: usize,
-    error: &crate::Error,
-) -> reverie::UnsupportedRefusal {
-    let detail = match error {
-        crate::Error::MemoryMapping(host) | crate::Error::HostIo(host) => host.to_string(),
-        other => other.to_string(),
-    };
-    let (resource, limit) = match error.host_resource_exhaustion() {
-        Some(exhaustion) if exhaustion.resource == HostResource::Memory => {
-            ("host address space ran out", exhaustion.limit)
-        }
-        Some(exhaustion) => (exhaustion.resource.ran_out(), exhaustion.limit),
-        None => (
-            "a host resource ran out",
-            format!(
-                "this process's RLIMIT_AS ({})",
-                reverie_kvm_core::host_limits::address_space_limit_text()
-            ),
-        ),
-    };
-    exec_host_resources_refusal(format!(
-        "KVM exec: {resource}: reserving {request} bytes of host address space for the guest \
-         memory that validates the new image failed ({detail}) under {limit}; this backend \
-         reserves its guest memory size for every guest process and once more during each exec"
-    ))
-}
-
 /// The typed refusal of an exec whose preparation could not allocate the
 /// `request` bytes it needs for `what`: an image, or a copy of one, whose
 /// size the file decides. The answer is ENOMEM, and the diagnostic names the

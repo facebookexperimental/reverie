@@ -624,17 +624,15 @@ The backend reserves `memory_size`:
 
 - for each live guest process, since a fork copies the parent's memory into
   a new mapping of the same size;
-- once more while an exec validates its new image in a scratch memory before
-  it replaces the old image;
 - for an exited child until its host thread releases the mapping, which it
   does after the exit is published, so the parent can already be forking or
   execing again.
 
 The peak therefore grows with the guest's process tree, and the order in
 which host threads run moves it: a shell running a two-command pipeline
-reserves four guest memories at its peak (the shell, both commands and one
-exec's validation memory), and an exited earlier command can briefly add a
-fifth.
+reserves three guest memories at its peak (the shell and both commands),
+and an exited earlier command can briefly add a fourth. An exec plans its
+new image without writing memory, so it reserves nothing more.
 
 Every guest process of the backend lives in its one host process, so these
 reservations are that process's own, and so are the memory it allocates for
@@ -653,7 +651,7 @@ Under a finite `RLIMIT_AS`, or one lowered while the run goes on, a run fails
 at the first reservation or allocation that does not fit, at a point the
 process tree and host thread scheduling decide:
 
-- an exec whose validation memory the host refuses, whose image (or its copy
+- an exec whose image (or its copy
   of `/proc/self/exe`, or the loader's copy) this process cannot allocate, or
   whose program interpreter it cannot open or read for want of a descriptor
   or memory, is answered `ENOMEM` with the typed refusal

@@ -48,7 +48,6 @@ use goblin::elf::program_header::PT_INTERP;
 #[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
-use reverie::provider::AddressSpaceOwner;
 use reverie::provider::MappingRecords;
 use reverie::provider::Arena;
 use reverie::provider::exec::ExecImageError;
@@ -2780,7 +2779,9 @@ pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner<Error: crate::Run
 /// script keeps it: for a script Linux still records the script's filename
 /// there, not the interpreter's. Given explicitly, it is also the script's
 /// own argument after the interpreter (bprm->interp), whatever `argv[0]` is.
-pub fn load_static_elf_with_execfn<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+pub fn load_static_elf_with_execfn<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
@@ -2869,6 +2870,49 @@ pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
         .map_err(image_error)
 }
 
+/// Check an exec image's whole plan without writing guest memory.
+///
+/// This runs the loader's own planning path and stops before
+/// `begin_image`. Installation has refusals of its own in its
+/// writes, so a generated-image test keeps the two in agreement.
+/// The clone is another handle to the same space, not a second arena,
+/// and planning writes nothing through it. It also skips the load
+/// wrapper on purpose: that wrapper clears user access on error,
+/// which would itself change the memory a refused exec must leave
+/// alone.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_static_elf_image_of<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
+    memory: &S,
+    image: &[u8],
+    executable_file: Option<Arc<File>>,
+    interpreter: Option<&ExecInterpreter>,
+    execfn: Option<&[u8]>,
+    argv: &[&str],
+    envp: &[&str],
+    fs_context: &FsContext,
+    table: std::sync::Arc<crate::extension::ExtensionTable>,
+) -> Result<()> {
+    let mut memory = memory.clone();
+    let script_name = execfn.map(|name| String::from_utf8_lossy(name).into_owned());
+    load_executable(
+        &mut memory,
+        image,
+        execfn,
+        script_name.as_deref(),
+        argv,
+        envp,
+        CwdSource::Task(fs_context),
+        0,
+        executable_file,
+        InterpreterSource::Resolved(interpreter),
+        table,
+        false,
+    )?;
+    Ok(())
+}
+
 /// [`load_static_elf_with_execfn`] for `image` read from `executable_file`,
 /// the file an `execve` opened: its segments are mappings of that file, as
 /// the process's memory map lists them (`executor::mapping_list`). Its
@@ -2879,7 +2923,9 @@ pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
 /// execing task's: the loader takes a duplicate of its working-directory
 /// handle and never reopens the directory by its recorded path.
 #[allow(clippy::too_many_arguments)]
-pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+pub fn load_static_elf_image_of<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     image: &[u8],
     executable_file: Option<Arc<File>>,
@@ -2944,7 +2990,9 @@ fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemory
         executable_file,
         interpreter_source,
         table,
-    );
+        true,
+    )
+    .map(|loaded| loaded.expect("installation returns state"));
     if result.is_err() {
         memory.view().clear_access();
     }
@@ -2953,7 +3001,9 @@ fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemory
 
 /// Loads the image read from `file` as exec'd by the filename `argv[0]`; see
 /// [`load_static_elf_file_with_execfn`].
-pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+pub fn load_static_elf_file<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     file: File,
     argv: &[&str],
@@ -2975,7 +3025,9 @@ pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error: crate
 /// names it, by `execfn` as given, not by the path `file` resolves to; with
 /// no `execfn`, the path of `file` is the filename it is named by, as a
 /// native exec of that file under any `argv[0]` names it.
-pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+pub fn load_static_elf_file_with_execfn<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     file: File,
     execfn: Option<&[u8]>,
@@ -2998,7 +3050,9 @@ pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<
 /// its identity into the stack before that stack exists. There's no
 /// version taking bytes, because a standalone run always has an open
 /// file and later checks need one.
-pub fn load_static_elf_file_composed<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+pub fn load_static_elf_file_composed<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     file: File,
     execfn: Option<&[u8]>,
@@ -3036,7 +3090,9 @@ pub fn load_static_elf_file_composed<S: reverie::provider::AddressSpaceOwner<Err
         Some(Arc::new(file)),
         InterpreterSource::HostPath,
         table,
-    );
+        true,
+    )
+    .map(|loaded| loaded.expect("installation returns state"));
     let mut loaded = match result {
         Ok(loaded) => {
             // Once the image has loaded, so a malformed one still gives
@@ -3133,17 +3189,21 @@ pub(crate) fn begin_image(
     memory.clear_layout();
     let end = memory.backing_end().min(boot.reserved_end);
     if end > memory.backing_base() {
-        memory.reserve_backing(
-            memory.backing_base(),
-            end - memory.backing_base(),
-            reverie::provider::Reserved::Bootstrap,
-        ).map_err(Into::into)?;
+        memory
+            .reserve_backing(
+                memory.backing_base(),
+                end - memory.backing_base(),
+                reverie::provider::Reserved::Bootstrap,
+            )
+            .map_err(Into::into)?;
     }
     for (start, end) in boot.scratch {
         let start = start.max(memory.backing_base());
         let end = end.min(memory.backing_end());
         if start < end {
-            memory.reserve_backing(start, end - start, reverie::provider::Reserved::ToolScratch).map_err(Into::into)?;
+            memory
+                .reserve_backing(start, end - start, reverie::provider::Reserved::ToolScratch)
+                .map_err(Into::into)?;
         }
     }
     Ok(())
@@ -3184,7 +3244,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
-) -> Result<LoadedStaticElf<S>> {
+    install: bool,
+) -> Result<Option<LoadedStaticElf<S>>> {
     // A vfork child that shares its parent's stack-window record
     // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
     // before anything can fail. Planning refuses an image before the loader
@@ -3193,7 +3254,9 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     // than in `begin_image` after planning, is what keeps a refused exec out
     // of the parent's list, as Linux leaves the parent's mappings alone when
     // its child's exec fails.
-    memory.view().detach_stack_window_watch();
+    if install {
+        memory.view().detach_stack_window_watch();
+    }
     let argv0 = *argv
         .first()
         .ok_or_else(|| Error::UnsupportedElf("argv must contain at least argv[0]".to_string()))?;
@@ -3261,6 +3324,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             interpreter_file,
             interpreter_source,
             table,
+            install,
         );
     }
 
@@ -3508,6 +3572,27 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         resolved.thread_name,
     );
 
+    let argv0 = argv0.as_bytes().to_vec();
+
+    // The guest starts with what a child of this process has after exec. An
+    // in-guest exec replaces these with its caller's, put through the same
+    // rule, in `inherit_process_state_locked`.
+    let launcher = crate::credentials::LauncherCredentials::get()?;
+    if launcher.personality & crate::credentials::UNIMPLEMENTED_LAUNCHER_PERSONALITY != 0 {
+        return Err(Error::UnsupportedElf(format!(
+            "launcher personality {:#x} has bits LinuxEmu does not implement",
+            launcher.personality
+        )));
+    }
+    let capabilities = launcher.guest_capabilities();
+
+    // Last, once every check of the image has passed: a host that cannot
+    // allocate the copy refuses only an image Linux would load.
+    let executable_image = copy_image(image)?;
+    let regular_create_directory_policy = initialize_regular_create_directory_policy()?;
+    if !install {
+        return Ok(None);
+    }
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
     // it; identity addresses are already physical.
@@ -3549,12 +3634,16 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         PROGRAM_HEADERS_ADDRESS,
         PAGE_SIZE,
         reverie::provider::Reserved::ProgramHeaders,
-    ).map_err(Into::into)?;
-    view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers]).map_err(Into::into)?;
+    )
+    .map_err(Into::into)?;
+    view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers])
+        .map_err(Into::into)?;
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
-        view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true).map_err(Into::into)?;
+        view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)
+            .map_err(Into::into)?;
     }
-    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack).map_err(Into::into)?;
+    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack)
+        .map_err(Into::into)?;
     let stack_window = view.map_stack_window(STACK_LIMIT).map_err(Into::into)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
@@ -3571,7 +3660,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         view.backing_end() - STACK_LIMIT,
         STACK_LIMIT,
         stack_prot as u8,
-    ).map_err(Into::into)?;
+    )
+    .map_err(Into::into)?;
     // The window as this image starts with it: from here on, every change to
     // it is counted (`GuestMemory::user_stack_window_pages`).
     reverie::provider::Arena::watch_stack_window(&view);
@@ -3581,33 +3671,16 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     let (mmap_next, mmap_limit) = (layout.mmap().start, layout.mmap().end);
     let brk_limit = layout.brk_limit();
 
-    let argv0 = argv0.as_bytes().to_vec();
-
-    // The guest starts with what a child of this process has after exec. An
-    // in-guest exec replaces these with its caller's, put through the same
-    // rule, in `inherit_process_state_locked`.
-    let launcher = crate::credentials::LauncherCredentials::get()?;
-    if launcher.personality & crate::credentials::UNIMPLEMENTED_LAUNCHER_PERSONALITY != 0 {
-        return Err(Error::UnsupportedElf(format!(
-            "launcher personality {:#x} has bits LinuxEmu does not implement",
-            launcher.personality
-        )));
-    }
-    let capabilities = launcher.guest_capabilities();
-
     view.install_cursors(reverie::provider::Cursors {
         program_break: reverie::provider::UserAddress::new(program_break),
         mmap_base: reverie::provider::UserAddress::new(mmap_next),
         mmap_next: reverie::provider::UserAddress::new(mmap_next),
         mmap_limit: reverie::provider::UserAddress::new(mmap_limit),
     });
-    // Last, once every check of the image has passed: a host that cannot
-    // allocate the copy refuses only an image Linux would load.
-    let executable_image = copy_image(image)?;
     let private_copy_gate = crate::executor::PrivateCopyGate::default();
     // Before the guest has a descriptor, whatever it opens later.
     crate::executor::mapping_list::comparison_probe();
-    Ok(LoadedStaticElf {
+    Ok(Some(LoadedStaticElf {
         entry_point,
         stack_pointer,
         stack_executable,
@@ -3693,7 +3766,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),
         consumed_child_wait: None,
-        regular_create_directory_policy: initialize_regular_create_directory_policy()?,
+        regular_create_directory_policy,
         host_vm_facts: crate::executor::vm_flags::HostVmFacts::UNCAPTURED,
         system_identity: SystemIdentity::default(),
         file_identity_table: std::sync::Arc::new(std::sync::Mutex::new(GuestFileIdentityTable {
@@ -3709,7 +3782,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             socket_peers: std::collections::BTreeMap::new(),
             route_reliances: std::collections::BTreeMap::new(),
         })),
-    })
+    }))
 }
 
 /// The name (`comm`) Linux gives a task that execs the filename `execfn`,
@@ -3903,26 +3976,34 @@ pub(crate) fn install_segments(
         let contents = &image[segment.file_range()];
         let reserved_start = segment_start & !(PAGE_SIZE - 1);
         let reserved_end = align_up(segment_end, PAGE_SIZE)?;
-        memory.reserve_backing(
-            reserved_start,
-            reserved_end - reserved_start,
-            reverie::provider::Reserved::Image,
-        ).map_err(Into::into)?;
-        memory.write_storage(segment_start, contents).map_err(Into::into)?;
+        memory
+            .reserve_backing(
+                reserved_start,
+                reserved_end - reserved_start,
+                reverie::provider::Reserved::Image,
+            )
+            .map_err(Into::into)?;
+        memory
+            .write_storage(segment_start, contents)
+            .map_err(Into::into)?;
         let zero_start = segment_start + header.p_filesz;
-        memory.zero_storage(zero_start, segment.zero_len()).map_err(Into::into)?;
+        memory
+            .zero_storage(zero_start, segment.zero_len())
+            .map_err(Into::into)?;
         let mapped_start = segment_start & !(PAGE_SIZE - 1);
         let mapped_end = align_up(segment_end, PAGE_SIZE)?;
         let file_end = align_up(zero_start, PAGE_SIZE)?;
         if header.p_filesz != 0 {
-            memory.map_storage(
-                mapped_start,
-                file_end - mapped_start,
-                reverie::provider::Permissions {
-                    readable: true,
-                    writable: header.p_flags & PF_W != 0,
-                },
-            ).map_err(Into::into)?;
+            memory
+                .map_storage(
+                    mapped_start,
+                    file_end - mapped_start,
+                    reverie::provider::Permissions {
+                        readable: true,
+                        writable: header.p_flags & PF_W != 0,
+                    },
+                )
+                .map_err(Into::into)?;
             // The file-backed pages map the image file from the segment's
             // page-aligned offset, as Linux maps them.
             memory.record_storage_file(
@@ -3950,14 +4031,16 @@ pub(crate) fn install_segments(
             } else {
                 file_end
             };
-            memory.map_storage(
-                anonymous_start,
-                mapped_end - anonymous_start,
-                reverie::provider::Permissions {
-                    readable: true,
-                    writable: true,
-                },
-            ).map_err(Into::into)?;
+            memory
+                .map_storage(
+                    anonymous_start,
+                    mapped_end - anonymous_start,
+                    reverie::provider::Permissions {
+                        readable: true,
+                        writable: true,
+                    },
+                )
+                .map_err(Into::into)?;
             let exec = if header.p_flags & PF_X != 0 {
                 libc::PROT_EXEC
             } else {
@@ -4194,12 +4277,14 @@ fn install_arena(
     plan: &ArenaPlan,
 ) -> Result<()> {
     for window in &plan.windows {
-        memory.establish_window(
-            window.physical_start,
-            window.physical_end,
-            reverie::provider::UserAddress::new(window.user_start),
-            reverie::provider::UserAddress::new(window.user_end),
-        ).map_err(Into::into)?;
+        memory
+            .establish_window(
+                window.physical_start,
+                window.physical_end,
+                reverie::provider::UserAddress::new(window.user_start),
+                reverie::provider::UserAddress::new(window.user_end),
+            )
+            .map_err(Into::into)?;
     }
     if let Some(end) = plan.identity_end {
         memory.set_identity_end(end);
@@ -4286,15 +4371,19 @@ pub(crate) fn reserve_vdso_gap(
     let start = below
         .checked_sub(VDSO_GAP)
         .ok_or(Error::LongModeMemoryTooSmall)?;
-    memory.reserve_backing(start, VDSO_GAP, reverie::provider::Reserved::Gap).map_err(Into::into)?;
-    memory.map_storage(
-        start,
-        VDSO_GAP,
-        reverie::provider::Permissions {
-            readable: false,
-            writable: false,
-        },
-    ).map_err(Into::into)?;
+    memory
+        .reserve_backing(start, VDSO_GAP, reverie::provider::Reserved::Gap)
+        .map_err(Into::into)?;
+    memory
+        .map_storage(
+            start,
+            VDSO_GAP,
+            reverie::provider::Permissions {
+                readable: false,
+                writable: false,
+            },
+        )
+        .map_err(Into::into)?;
     // Not the guest's mapping: the list of mappings leaves it out.
     memory.record_storage_file(start, VDSO_GAP, None);
     memory.describe_storage(
@@ -4549,6 +4638,261 @@ mod tests {
             .filter(|(key, _)| *key == 17)
             .map(|&(key, value)| (key, value))
             .collect()
+    }
+
+    fn generated_random(state: &mut u64, below: u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state % below
+    }
+
+    /// An ELF with random loads around the interesting addresses.
+    fn generated_image(r: &mut u64, end: u64, interpreter: bool, pie: bool) -> Vec<u8> {
+        let loads = 1 + generated_random(r, 4) as usize;
+        let count = loads + usize::from(interpreter) + usize::from(generated_random(r, 3) == 0);
+        let mut image = vec![0_u8; 0x6000];
+        image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        image[16..18].copy_from_slice(&(if pie { ET_DYN } else { ET_EXEC }).to_le_bytes());
+        image[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        image[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        image[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        image[56..58].copy_from_slice(&(count as u16).to_le_bytes());
+        image[0x800..0x80a].copy_from_slice(b"/x5/interp");
+        let boot = BOOT_RESERVED_END;
+        let bases: &[u64] = if pie {
+            &[0, 0x1000, 0x20_0000, 0x7000, boot]
+        } else {
+            &[boot, 0x20_0000, 0x40_0000, boot - 0x1000, 0x1000, 0x80_0000]
+        };
+        let mut at = bases[generated_random(r, bases.len() as u64) as usize];
+        let mut entry = 0;
+        for index in 0..count {
+            let h = 64 + index * 56;
+            let mut put = |o: usize, v: &[u8]| image[h + o..h + o + v.len()].copy_from_slice(v);
+            if interpreter && index == 0 {
+                put(0, &PT_INTERP.to_le_bytes());
+                for (o, v) in [(8, 0x800_u64), (32, 11), (40, 11)] {
+                    put(o, &v.to_le_bytes());
+                }
+                continue;
+            }
+            if index >= loads + usize::from(interpreter) {
+                put(0, &0x6474_e551_u32.to_le_bytes());
+                put(4, &(6 + generated_random(r, 2) as u32).to_le_bytes());
+                continue;
+            }
+            let low = if generated_random(r, 2) == 0 {
+                0
+            } else {
+                generated_random(r, 4096)
+            };
+            let vaddr = at + low;
+            let offset = 0x1000 * (1 + generated_random(r, 3)) + low;
+            let filesz = [0, 1, 0x10, 0x1000, 0x1800][generated_random(r, 5) as usize];
+            let extra = match generated_random(r, 8) {
+                0 => generated_random(r, end),
+                1 => generated_random(r, 64) * 0x1000,
+                2 => end.saturating_sub(STACK_LIMIT + vaddr + generated_random(r, 0x50_0000)),
+                _ => generated_random(r, 0x3000),
+            };
+            let memsz = filesz + extra;
+            put(0, &PT_LOAD.to_le_bytes());
+            let flags = [5_u32, 6, 7, 4][generated_random(r, 4) as usize];
+            put(4, &flags.to_le_bytes());
+            for (o, v) in [
+                (8, offset),
+                (16, vaddr),
+                (24, vaddr),
+                (32, filesz),
+                (40, memsz),
+                (48, 0x1000),
+            ] {
+                put(o, &v.to_le_bytes());
+            }
+            if flags & 1 != 0 && filesz != 0 && entry == 0 {
+                entry = vaddr;
+            }
+            at = vaddr + memsz;
+            if generated_random(r, 3) != 0 {
+                at = (at + 0xfff) & !0xfff;
+            }
+            at += [0, 0, 0x1000, 0x10_0000, 0x40_0000][generated_random(r, 5) as usize];
+            at &= if generated_random(r, 2) == 0 {
+                !0xfff
+            } else {
+                !0
+            };
+        }
+        if entry == 0 {
+            entry = at;
+        }
+        image[24..32].copy_from_slice(&entry.to_le_bytes());
+        image
+    }
+
+    #[test]
+    fn a_plan_accepts_what_installation_accepts() {
+        let mut first = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let fs = load_static_elf(
+            &mut first,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["old"],
+            &[],
+            &cwd,
+        )
+        .unwrap()
+        .fs_context;
+        let file = Arc::new(File::open("/proc/self/exe").unwrap());
+        let counts = std::sync::Mutex::new(std::collections::BTreeMap::<String, u64>::new());
+        let long = "a".repeat(120_000);
+        {
+            for seed in 1..=8_u64 {
+                let (counts, fs, file, long) = (&counts, &fs, &file, &long);
+                {
+                    let mut r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    for _ in 0..250 {
+                        let size = ((10 + generated_random(&mut r, 40)) << 20)
+                            + 0x1000 * generated_random(&mut r, 3) * generated_random(&mut r, 500);
+                        let interpreter = generated_random(&mut r, 2) == 0;
+                        let pie = generated_random(&mut r, 2) == 0;
+                        let image = generated_image(&mut r, size, interpreter, pie);
+                        let dynamic = generated_random(&mut r, 8) != 0;
+                        let resolved = interpreter.then(|| {
+                            let image = generated_image(&mut r, size, false, dynamic);
+                            ExecInterpreter::new("/x5/interp".to_owned(), image, file.clone())
+                        });
+                        let text = [0, 1, 20, 69, 70, 80][generated_random(&mut r, 6) as usize];
+                        let argv: Vec<&str> = std::iter::once("plan")
+                            .chain((0..text).map(|_| long.as_str()))
+                            .collect();
+                        let memory = GuestMemory::new(0, size as usize).unwrap();
+                        let plan = plan_static_elf_image_of(
+                            &memory,
+                            &image,
+                            Some(file.clone()),
+                            resolved.as_ref(),
+                            Some(b"plan"),
+                            &argv,
+                            &["A=b"],
+                            fs,
+                            std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+                        );
+                        let mut target = GuestMemory::new(0, size as usize).unwrap();
+                        let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            load_static_elf_image_of(
+                                &mut target,
+                                &image,
+                                Some(file.clone()),
+                                resolved.as_ref(),
+                                Some(b"plan"),
+                                &argv,
+                                &["A=b"],
+                                fs,
+                                std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+                            )
+                            .map(|_| ())
+                        }));
+                        let plan = plan.map_err(|e| e.to_string());
+                        let load = match load {
+                            Ok(load) => load.map_err(|e| e.to_string()),
+                            Err(_) => Err("PANIC".to_owned()),
+                        };
+                        let kind = format!("interp={interpreter} pie={pie}");
+                        let text = match (&plan, &load) {
+                            (Ok(()), Ok(())) => format!("both load, {kind}"),
+                            (Err(a), Err(b)) if a == b => {
+                                let a: String = a.chars().filter(|c| !c.is_ascii_digit()).collect();
+                                format!("both refuse: {}", &a[..a.len().min(90)])
+                            }
+                            _ => {
+                                let heads: Vec<String> = image
+                                    [64..64 + 56 * usize::from(image[56])]
+                                    .chunks(56)
+                                    .map(|h| {
+                                        let w = |o: usize| {
+                                            u64::from_le_bytes(h[o..o + 8].try_into().unwrap())
+                                        };
+                                        format!(
+                                            "t{:x} v{:x} f{:x} m{:x}",
+                                            w(0),
+                                            w(16),
+                                            w(32),
+                                            w(40)
+                                        )
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "PLAN DIFF size={size:#x} {kind} plan={plan:?} load={load:?} {heads:?}"
+                                );
+                                format!("DIFFER plan={plan:?} load={load:?}")
+                            }
+                        };
+                        *counts.lock().unwrap().entry(text).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let counts = counts.into_inner().unwrap();
+        eprintln!("PLAN COUNTS {counts:#?}");
+        assert!(counts.keys().all(|text| !text.starts_with("DIFFER")));
+        assert!(
+            counts.keys().any(|text| text.starts_with("both load")),
+            "every generated image was refused, so the test compared nothing"
+        );
+    }
+
+    #[test]
+    fn planning_a_refused_exec_changes_no_guest_memory() {
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let loaded = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["old"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        let snapshot = |memory: &GuestMemory| {
+            let mut bytes = vec![0_u8; 0x2000];
+            memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
+            bytes
+        };
+        let before = snapshot(&memory);
+        let cursors = memory.allocation_cursors();
+        let mut bad = test_static_elf(&[0x90]);
+        bad[24..32].copy_from_slice(&0_u64.to_le_bytes());
+        assert!(
+            plan_static_elf_image_of(
+                &memory,
+                &bad,
+                None,
+                None,
+                Some(b"bad"),
+                &["bad"],
+                &[],
+                &loaded.fs_context,
+                std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot(&memory), before);
+        assert_eq!(memory.allocation_cursors(), cursors);
+        // A good plan writes nothing either.
+        plan_static_elf_image_of(
+            &memory,
+            &test_static_elf(&[0xcc]),
+            None,
+            None,
+            Some(b"new"),
+            &["new"],
+            &[],
+            &loaded.fs_context,
+            std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
+        )
+        .unwrap();
+        assert_eq!(snapshot(&memory), before);
     }
 
     #[test]

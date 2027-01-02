@@ -1839,33 +1839,12 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                 None => None,
             }
         };
-        // TODO-HUMAN-REVIEW(PR-156): Review preflight validation before exec image replacement.
-        // Loading the live image clears guest memory, so validate against an
-        // isolated mapping before reporting exec success to the Reverie tool.
-        // The validation memory is this backend's own host reservation, as
-        // large as the live guest memory. A host that refuses it (address
-        // space under RLIMIT_AS, for one) refused nothing the guest asked
-        // for, so the guest's exec is refused by name rather than answered
-        // with an errno Linux would give for the guest's own reasons.
-        let mut validation_memory = match reverie::provider::AddressSpaceOwner::empty_like(memory) {
-            Ok(memory) => memory,
-            Err(error) => {
-                self.unsupported_refusal = Some(exec_validation_memory_refusal(
-                    (reverie::provider::Arena::backing_end(&memory.view())
-                        - reverie::provider::Arena::backing_base(&memory.view()))
-                        as usize,
-                    &error.into(),
-                ));
-                return negative_errno(libc::ENOMEM);
-            }
-        };
-        // The validation load is given what the reload is given: the file the
-        // exec opened and this task's working-directory handle, so it opens
-        // no path of its own.
+        // The plan checks the whole image without writing memory, so a
+        // refused exec changes nothing and needs no second arena.
         let argv_refs = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let envp_refs = envp.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(error) = load_static_elf_image_of(
-            &mut validation_memory,
+        if let Err(error) = crate::elf::plan_static_elf_image_of(
+            memory,
             &image,
             executable_file.clone(),
             interpreter.as_ref(),
@@ -1876,7 +1855,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             self.state.extension_table().clone(),
         ) {
             return exec_image_load_error(
-                "loading the new image into the validation memory",
+                "planning the new image",
                 &error,
                 &mut self.unsupported_refusal,
             );
