@@ -2185,8 +2185,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-        42582,
-        "4435603f28136d34e44904e73684fd82d660cb39200aa6bf51206857ee5e69d9",
+        42998,
+        "fd07ce98e3d87ea9c07c2aaa42273853233729775660423341da737a16b9ac8b",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -45647,6 +45647,11 @@ mod tests {
             "4435603f28136d34e44904e73684fd82d660cb39200aa6bf51206857ee5e69d9",
         ),
         (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42998,
+            "fd07ce98e3d87ea9c07c2aaa42273853233729775660423341da737a16b9ac8b",
+        ),
+        (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
             53114,
             "7a7ed42c8051003e24f342c8e47ccc328cafb91f43e833c20b7edc8d4949ea23",
@@ -47151,6 +47156,12 @@ mod tests {
             42582,
             "4435603f28136d34e44904e73684fd82d660cb39200aa6bf51206857ee5e69d9",
             "2852a02480743d4bd09c584d42dd40abc6a5fae859db5b2c7a8922d9b46b0854",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42998,
+            "fd07ce98e3d87ea9c07c2aaa42273853233729775660423341da737a16b9ac8b",
+            "8fa0c0374494877f969645b1ed9034e2d3f53f5ad85237c485e3be23df97ab7e",
         ),
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -49569,6 +49580,11 @@ mod tests {
             "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
             42582,
             "4435603f28136d34e44904e73684fd82d660cb39200aa6bf51206857ee5e69d9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42998,
+            "fd07ce98e3d87ea9c07c2aaa42273853233729775660423341da737a16b9ac8b",
         ),
         (
             "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
@@ -52030,6 +52046,11 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
                 42534,
                 "fd1de116aeae79d6496637fdfe5ab6c74c7f704cabe409bf271772842fc394b6",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                42582,
+                "4435603f28136d34e44904e73684fd82d660cb39200aa6bf51206857ee5e69d9",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",

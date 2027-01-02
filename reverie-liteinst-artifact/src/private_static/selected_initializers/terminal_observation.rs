@@ -63,6 +63,12 @@ const FD_ISOLATION_PRIVATE_SOURCE: &str =
 // required.
 const ALTSTACK_PRIVATE_SOURCE: &str =
     "e0f94346e670f502ac4d7f3df6be328b8f5908afd1ddfaf5e9b146e5e74c1f56";
+// Over the e0f94346 source, one test wraps its refused allocation in
+// black_box so an optimized build can't drop it. Its terminal bodies
+// and all global_asm! blocks are unchanged; every emitted role/control
+// check below remains required.
+const MALLOC_BLACK_BOX_PRIVATE_SOURCE: &str =
+    "f9d27d98386250daceb8360e34fbe40b7f5acf99af199e751ec7299f534804a3";
 
 pub(super) fn accepted_private_source(digest: &str) -> bool {
     digest == PRIVATE_SOURCE
@@ -71,6 +77,7 @@ pub(super) fn accepted_private_source(digest: &str) -> bool {
         || digest == THREAD_PREP_PRIVATE_SOURCE
         || digest == FD_ISOLATION_PRIVATE_SOURCE
         || digest == ALTSTACK_PRIVATE_SOURCE
+        || digest == MALLOC_BLACK_BOX_PRIVATE_SOURCE
 }
 
 /// Callback-scoped static observations only. No execution/Ready conversion.
