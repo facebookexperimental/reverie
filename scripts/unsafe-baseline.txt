@@ -19,622 +19,1241 @@
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
 experimental/nostd-print/src/unsafe.rs 1
+
 experimental/reverie-rpc-macros/src/expand.rs 2
+
 liteinst/crates/liteinst-aarch64-patch/src/cache.rs 24
+
 liteinst/crates/liteinst-aarch64-patch/src/gate.rs 17
+
 liteinst/crates/liteinst-aarch64-patch/src/island.rs 13
+
 liteinst/crates/liteinst-aarch64-patch/src/lib.rs 6
+
 liteinst/crates/liteinst-aarch64-patch/src/mapping.rs 6
+
 liteinst/crates/liteinst-aarch64-patch/src/site.rs 4
+
 liteinst/crates/liteinst-aarch64-patch/src/store.rs 5
+
 liteinst/crates/liteinst-inprocess/src/fault.rs 4
+
 liteinst/crates/liteinst-inprocess/src/gate.rs 3
+
 liteinst/crates/liteinst-inprocess/src/plan.rs 2
+
 liteinst/crates/liteinst-inprocess/src/raw.rs 14
+
 liteinst/crates/liteinst-inprocess/src/selected.rs 5
+
 liteinst/crates/liteinst-inprocess/src/selected/callbacks.rs 21
+
 liteinst/crates/liteinst-inprocess/src/signal.rs 21
+
 liteinst/crates/liteinst-inprocess/src/syscall/sud.rs 78
+
 liteinst/crates/liteinst-inprocess/src/syscall/zpoline.rs 59
+
 liteinst/crates/liteinst-launch/src/core_remote.rs 3
+
 liteinst/crates/liteinst-launch/src/gate.rs 4
+
 liteinst/crates/liteinst-launch/src/gate/concurrent.rs 7
+
 liteinst/crates/liteinst-launch/src/gate/selected.rs 4
+
 liteinst/crates/liteinst-launch/src/linux.rs 16
+
 liteinst/crates/liteinst-launch/src/linux/remote.rs 10
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/admission.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/admission/runtime_session.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/admission/signal_session.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/admission/source_session.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/broker.rs 29
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/broker/raw.rs 12
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch.rs 18
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/certificate.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/protocol.rs 11
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/raw.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/reset.rs 37
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/reset/discovery.rs 12
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/reset/machine.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/start.rs 7
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/launch/anchor/storage.rs 13
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner.rs 13
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/completion.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/drive.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/exact_storage.rs 10
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/exec/oracle/backing.rs 11
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/exec/transaction.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/mapping.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/mapping/profile.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/mapping/transaction.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/routes.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/dispatch.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/kernel/namespace.rs 13
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/kernel/storage.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/ordinary.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/selected/native.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/artifact.rs 15
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/call_sink.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/observe.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/observe/control.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/observe/io.rs 8
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/owner.rs 10
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/protocol.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/raw.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/consumer_oracle/raw/namespace.rs 6
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime/stack/execute.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_capture.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_capture/coalesced.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_kernel_native.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_kernel_native/io.rs 21
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_kernel_native/runner.rs 6
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_native.rs 6
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_native/runner.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_stack_native.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_stack_native/io.rs 10
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/runtime_stack_native/runner.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/signals/delivery.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/signals/returns.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/source_identity.rs 4
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/source_identity/backing.rs 12
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/source_identity/initial.rs 12
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/source_identity/read.rs 8
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/admission/transitions.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap/initial.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap/initial/coalescence/storage.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap/initial/io.rs 16
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap/initial/storage.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/bootstrap/replaced.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/exec_journal/capture.rs 13
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/exec_journal/storage.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/kernel_journal/capture.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/kernel_journal/runtime/storage.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/admission.rs 11
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/admission/runtime_kernel.rs 6
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/exec.rs 1
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/thread.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/thread/cet.rs 6
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/lifecycle/thread/cet/bounded.rs 16
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/publication.rs 2
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/selected.rs 7
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/selected/exec.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/signal_journal.rs 8
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/signal_return.rs 5
+
 liteinst/crates/liteinst-launch/src/linux/remote/dynamic/owner/trusted.rs 3
+
 liteinst/crates/liteinst-launch/src/linux/remote/group.rs 14
+
 liteinst/crates/liteinst-launch/src/linux/remote/int80.rs 2
+
 liteinst/crates/liteinst-launch/src/publication.rs 3
+
 liteinst/crates/liteinst-launch/tests/support/b3_exec/compare.rs 2
+
 liteinst/crates/liteinst-launch/tests/support/b3_exec/mod.rs 11
+
 liteinst/crates/liteinst-launch/tests/support/b3_exec/raw.rs 17
+
 liteinst/crates/liteinst-launch/tests/support/b3_exec_cleanup.rs 24
+
 liteinst/crates/liteinst-launch/tests/support/b3_signal/bootstrap.rs 12
+
 liteinst/jit/src/bin/custody_child.rs 12
+
 liteinst/jit/src/bin/elf_run.rs 3
+
 liteinst/jit/src/bin/o1_child.rs 1
+
 liteinst/jit/src/bin/remote_child.rs 6
+
 liteinst/jit/src/bin/signal_native_child.rs 4
+
 liteinst/jit/src/exec.rs 53
+
 liteinst/jit/src/handler.rs 1
+
 liteinst/jit/src/harness.rs 16
+
 liteinst/jit/src/inject.rs 1
+
 liteinst/jit/src/o1.rs 16
+
 liteinst/jit/src/owned.rs 8
+
 liteinst/jit/src/remote/seams.rs 2
+
 liteinst/jit/src/state.rs 2
+
 liteinst/jit/src/tracee.rs 8
+
 liteinst/jit/src/unsafe.rs 10
+
 liteinst/src/backedge_clock.rs 12
+
 liteinst/src/backedge_clock/batch.rs 1
+
 liteinst/src/bundle.rs 15
+
 liteinst/src/contracts.rs 4
+
 liteinst/src/controls.rs 6
+
 liteinst/src/controls/entry_admission.rs 1
+
 liteinst/src/entry_router.rs 32
+
 liteinst/src/generated_unwind/artifact.rs 2
+
 liteinst/src/generated_unwind/mod.rs 16
+
 liteinst/src/grouping.rs 13
+
 liteinst/src/offline_router.rs 2
+
 liteinst/src/offline_router/host.rs 8
+
 liteinst/src/patcher.rs 42
+
 liteinst/src/patcher/synchronized.rs 20
+
 liteinst/src/quiescent.rs 32
+
 liteinst/src/quiescent/clock_region.rs 3
+
 liteinst/src/quiescent/entry_admission.rs 2
+
 liteinst/src/quiescent/whole_function.rs 4
+
 liteinst/src/rapid.rs 3
+
 liteinst/src/sync_core.rs 4
+
 liteinst/src/trampoline.rs 61
+
 liteinst/src/trampoline/saved_pkru.rs 13
+
 liteinst/src/trampoline/saved_pkru/fixtures.rs 13
+
 liteinst/src/trampoline/saved_pkru/probe.rs 79
+
 liteinst/src/trap.rs 52
+
 liteinst/tests/boundary_signal_oracle.rs 9
+
 liteinst/tests/eviction_chain_extensions.rs 12
+
 liteinst/tests/eviction_chain_oracle.rs 26
+
 liteinst/tests/successor_eviction_oracle.rs 22
+
 liteinst/tests/support/adjacent_b2_native.rs 4
+
 liteinst/tests/support/arena_fork_fixture.rs 53
+
 liteinst/tests/support/boundary_signal_isolation.rs 1
+
 liteinst/tests/support/e9_common_app.rs 5
+
 liteinst/tests/support/e9_common_core.rs 2
+
 liteinst/tests/support/e9_common_e9.rs 2
+
 liteinst/tests/support/e9_common_image.rs 4
+
 liteinst/tests/support/e9_common_router_controls.rs 1
+
 liteinst/tests/support/e9_common_router_native.rs 23
+
 liteinst/tests/support/elf_exec_oracle.rs 4
+
 liteinst/tests/support/elf_exec_tactics.rs 4
+
 liteinst/tests/support/entry_signal.rs 14
+
 liteinst/tests/support/eviction_chain_extension_isolation.rs 1
+
 liteinst/tests/support/eviction_chain_grouping_oracle.rs 9
+
 liteinst/tests/support/eviction_chain_isolation.rs 1
+
 liteinst/tests/support/parked_signal.rs 21
+
 liteinst/tests/support/process_text.rs 3
+
 liteinst/tests/support/quiescent_oracle.rs 28
+
 liteinst/tests/support/successor_eviction_isolation.rs 6
+
 liteinst/tests/support/sync_core_isolation.rs 1
+
 liteinst/tests/support/sync_core_witness.rs 8
+
 liteinst/tests/support/word_sync.rs 37
+
 liteinst/tools/software-preemption/counter.rs 13
+
 liteinst/tools/software-preemption/inline_clock.rs 25
+
 liteinst/tools/software-preemption/inline_clock/rendezvous.rs 5
+
 liteinst/tools/software-preemption/inline_gate.rs 25
+
 liteinst/tools/software-preemption/inline_gate/region.rs 9
+
 liteinst/tools/software-preemption/main.rs 16
+
 liteinst/tools/software-preemption/region_benchmark.rs 56
+
 liteinst/tools/software-preemption/region_clock.rs 43
+
 reverie-examples/backend.rs 2
+
 reverie-examples/liteinst_env_guest.rs 18
+
 reverie-examples/src/lib.rs 19
+
 reverie-examples/src/shared_host.rs 5
+
 reverie-inguest/src/arch.rs 2
+
 reverie-inguest/src/bin/native_syscall_result.rs 32
+
 reverie-inguest/src/bin/pkey_buffers.rs 16
+
 reverie-inguest/src/bin/preload_probe.rs 1
+
 reverie-inguest/src/bin/stage1a_probe/mapped_preparation.rs 2
+
 reverie-inguest/src/bootstrap.rs 10
+
 reverie-inguest/src/dispatch.rs 1
+
 reverie-inguest/src/guest/alloc.rs 56
+
 reverie-inguest/src/guest/clock.rs 11
+
 reverie-inguest/src/guest/continuation.rs 52
+
 reverie-inguest/src/guest/event.rs 2
+
 reverie-inguest/src/guest/exec_private.rs 250
+
 reverie-inguest/src/guest/exec_private/mapped_initial.rs 54
+
 reverie-inguest/src/guest/exec_private/mapped_initial/libc_relay.rs 117
+
 reverie-inguest/src/guest/exec_private/mapped_initial/libc_relay/frontend.rs 33
+
 reverie-inguest/src/guest/exec_private/mapped_initial/libc_relay/tool_init.rs 49
+
 reverie-inguest/src/guest/exec_private/native_io.rs 23
+
 reverie-inguest/src/guest/exec_private/tool_tls_slots.rs 11
+
 reverie-inguest/src/guest/generic_native_exec_driver.rs 4
+
 reverie-inguest/src/guest/host.rs 123
+
 reverie-inguest/src/guest/host_linux.rs 4
+
 reverie-inguest/src/guest/installed_stack.rs 17
+
 reverie-inguest/src/guest/installed_tool.rs 52
+
 reverie-inguest/src/guest/instruction.rs 60
+
 reverie-inguest/src/guest/isa.rs 3
+
 reverie-inguest/src/guest/isa/aarch64.rs 5
+
 reverie-inguest/src/guest/isa/x86_64.rs 28
+
 reverie-inguest/src/guest/mapped_successor_image_guest.rs 1
+
 reverie-inguest/src/guest/native_capture.rs 9
+
 reverie-inguest/src/guest/native_copied.rs 6
+
 reverie-inguest/src/guest/native_entry.rs 18
+
 reverie-inguest/src/guest/native_exec.rs 6
+
 reverie-inguest/src/guest/native_exec_arguments.rs 2
+
 reverie-inguest/src/guest/native_exec_fds.rs 9
+
 reverie-inguest/src/guest/native_exec_mappings.rs 5
+
 reverie-inguest/src/guest/native_exit.rs 9
+
 reverie-inguest/src/guest/native_initialize.rs 3
+
 reverie-inguest/src/guest/native_linux.rs 2
+
 reverie-inguest/src/guest/native_rpc.rs 18
+
 reverie-inguest/src/guest/native_services.rs 20
+
 reverie-inguest/src/guest/native_state.rs 6
+
 reverie-inguest/src/guest/patcher.rs 6
+
 reverie-inguest/src/guest/pidfd_self.rs 4
+
 reverie-inguest/src/guest/protect.rs 51
+
 reverie-inguest/src/guest/restorer.rs 22
+
 reverie-inguest/src/guest/rpc.rs 9
+
 reverie-inguest/src/guest/rpc/native.rs 6
+
 reverie-inguest/src/guest/rpc/stream.rs 11
+
 reverie-inguest/src/guest/runtime_mask.rs 8
+
 reverie-inguest/src/guest/runtime_seam.rs 18
+
 reverie-inguest/src/guest/sigalrm.rs 48
+
 reverie-inguest/src/guest/signal.rs 24
+
 reverie-inguest/src/guest/successor_image_guest.rs 1
+
 reverie-inguest/src/guest/support.rs 35
+
 reverie-inguest/src/guest/thread_lease.rs 2
+
 reverie-inguest/src/guest/tool_install.rs 26
+
 reverie-inguest/src/guest/tool_region.rs 59
+
 reverie-inguest/src/guest/tool_region_arena.rs 15
+
 reverie-inguest/src/guest/tool_region_constructor.rs 45
+
 reverie-inguest/src/guest/tool_region_keyed.rs 39
+
 reverie-inguest/src/guest/tool_region_mapping_fixture.rs 22
+
 reverie-inguest/src/guest/trap_dispatch.rs 16
+
 reverie-inguest/src/initial_image_stats.rs 1
+
 reverie-inguest/src/launcher/exec_stop/arch.rs 3
+
 reverie-inguest/src/launcher/exec_stop/child.rs 12
+
 reverie-inguest/src/launcher/exec_stop/mapped_launch.rs 4
+
 reverie-inguest/src/launcher/exec_stop/physical.rs 9
+
 reverie-inguest/src/launcher/exec_stop/physical/borrowed_entry.rs 5
+
 reverie-inguest/src/launcher/exec_stop/physical/borrowed_entry/handover.rs 6
+
 reverie-inguest/src/launcher/exec_stop/physical/borrowed_entry/observed_rcb.rs 1
+
 reverie-inguest/src/launcher/exec_stop/producer.rs 5
+
 reverie-inguest/src/launcher/exec_stop/supervisor.rs 5
+
 reverie-inguest/src/launcher/mod.rs 2
+
 reverie-inguest/src/launcher/native.rs 27
+
 reverie-inguest/src/launcher/native_frontend.rs 29
+
 reverie-inguest/src/lib.rs 12
+
 reverie-inguest/src/lifecycle.rs 10
+
 reverie-inguest/src/private_runtime/c_allocator.rs 43
+
 reverie-inguest/src/private_runtime/mod.rs 9
+
 reverie-inguest/src/private_runtime/tls/abi.rs 33
+
 reverie-inguest/src/private_runtime/tls/mod.rs 5
+
 reverie-inguest/src/rpc.rs 2
+
 reverie-inguest/src/seccomp.rs 3
+
 reverie-inguest/src/signal.rs 22
+
 reverie-inguest/src/stats.rs 2
+
 reverie-inguest/src/stats/native_exec.rs 5
+
 reverie-inguest/src/sync.rs 5
+
 reverie-inguest/src/trap.rs 78
+
 reverie-inguest/src/trap/fixed_gates.rs 38
+
 reverie-inguest/src/trap/frame.rs 41
+
 reverie-inguest/src/trap/frame_aarch64.rs 25
+
 reverie-inguest/src/trap/panic_report.rs 9
+
 reverie-inguest/src/trap/pkru.rs 6
+
 reverie-inguest/src/unsafe.rs 99
+
 reverie-kvm-core/src/entry.rs 2
+
 reverie-kvm-core/src/entry/signal.rs 12
+
 reverie-kvm-core/src/entry/vcpu_run.rs 14
+
 reverie-kvm-core/src/host_limits.rs 2
+
 reverie-kvm-core/src/memory.rs 28
+
 reverie-kvm-core/src/memory/shared_file.rs 12
+
 reverie-kvm-core/src/memory/vfork.rs 2
+
 reverie-kvm-core/src/syscall.rs 1
+
 reverie-kvm-core/src/unsafe.rs 7
+
 reverie-kvm-core/tests/support/alias_failure.rs 13
+
 reverie-kvm/src/clock.rs 35
+
 reverie-kvm/src/guest_probe.rs 21
+
 reverie-kvm/src/preemption_timer.rs 14
+
 reverie-kvm/src/runtime.rs 5
+
 reverie-kvm/src/teardown.rs 5
+
 reverie-kvm/src/vm.rs 17
+
 reverie-linuxemu/src/capture_identity.rs 7
+
 reverie-linuxemu/src/core_dump.rs 3
+
 reverie-linuxemu/src/credentials.rs 5
+
 reverie-linuxemu/src/elf.rs 13
+
 reverie-linuxemu/src/executor/abi.rs 2
+
 reverie-linuxemu/src/executor/event_fds.rs 13
+
 reverie-linuxemu/src/executor/fd_table.rs 19
+
 reverie-linuxemu/src/executor/file.rs 51
+
 reverie-linuxemu/src/executor/futex.rs 1
+
 reverie-linuxemu/src/executor/host_mount.rs 4
+
 reverie-linuxemu/src/executor/host_probe.rs 9
+
 reverie-linuxemu/src/executor/identity.rs 2
+
 reverie-linuxemu/src/executor/inotify.rs 7
+
 reverie-linuxemu/src/executor/ioctl.rs 1
+
 reverie-linuxemu/src/executor/mapping_list.rs 9
+
 reverie-linuxemu/src/executor/mm.rs 5
+
 reverie-linuxemu/src/executor/pidfd.rs 16
+
 reverie-linuxemu/src/executor/pipe_owner.rs 2
+
 reverie-linuxemu/src/executor/poll.rs 15
+
 reverie-linuxemu/src/executor/proc.rs 11
+
 reverie-linuxemu/src/executor/random.rs 1
+
 reverie-linuxemu/src/executor/read_write.rs 45
+
 reverie-linuxemu/src/executor/shared_file.rs 3
+
 reverie-linuxemu/src/executor/socket.rs 46
+
 reverie-linuxemu/src/executor/stat.rs 14
+
 reverie-linuxemu/src/executor/syncfs.rs 1
+
 reverie-linuxemu/src/executor/sys_signal.rs 3
+
 reverie-linuxemu/src/executor/task.rs 3
+
 reverie-linuxemu/src/executor/time.rs 5
+
 reverie-linuxemu/src/executor/uaccess.rs 36
+
 reverie-linuxemu/src/executor/vfs_file.rs 2
+
 reverie-linuxemu/src/executor/vm_flags.rs 15
+
 reverie-linuxemu/src/executor/xattr.rs 8
+
 reverie-linuxemu/src/native_exit_broker.rs 16
+
 reverie-linuxemu/src/native_exit_broker/bootstrap.rs 23
+
 reverie-linuxemu/src/native_exit_broker/daemon.rs 88
+
 reverie-linuxemu/src/native_exit_broker/exec_client.rs 9
+
 reverie-linuxemu/src/native_exit_broker/raw.rs 95
+
 reverie-linuxemu/src/pidfd_shadow.rs 6
+
 reverie-linuxemu/src/proc_mechanics.rs 2
+
 reverie-linuxemu/src/signal.rs 4
+
 reverie-linuxemu/src/terminal_cleanup.rs 1
+
 reverie-linuxemu/src/terminal_read.rs 15
+
 reverie-linuxemu/src/unsafe.rs 39
+
 reverie-linuxemu/tests/support/broker_bootstrap_cases.rs 13
+
 reverie-linuxemu/tests/support/broker_client_death_cases.rs 53
+
 reverie-linuxemu/tests/support/broker_fatal_abort_cases.rs 18
+
 reverie-linuxemu/tests/support/broker_native_cases.rs 27
+
 reverie-linuxemu/tests/support/broker_test_launcher.rs 20
+
 reverie-liteinst-artifact/src/lib.rs 13
+
 reverie-liteinst-preload/src/bin/glibc_compat_guest.rs 19
+
 reverie-liteinst-preload/src/constructor.rs 9
+
 reverie-liteinst-preload/src/glibc_compat.rs 12
+
 reverie-liteinst/extract-harness/src/main.rs 44
+
 reverie-liteinst/src/allocator_backing.rs 4
+
 reverie-liteinst/src/allocator_fixture.rs 34
+
 reverie-liteinst/src/bin/aarch64_trap_serve_guest.rs 6
+
 reverie-liteinst/src/bin/allocator_host_control.rs 9
+
 reverie-liteinst/src/bin/allocator_install_control.rs 3
+
 reverie-liteinst/src/bin/allocator_private_control.rs 8
+
 reverie-liteinst/src/bin/exec_guest.rs 1
+
 reverie-liteinst/src/bin/grouped_admission_spike.rs 8
+
 reverie-liteinst/src/bin/lifecycle_guest/mapping_routes.rs 8
+
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler.rs 4
+
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler/memory_io.rs 7
+
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler/rpc_io.rs 3
+
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler/tool_syscall.rs 6
+
 reverie-liteinst/src/bin/real_bodies/fork_guest.rs 22
+
 reverie-liteinst/src/bin/real_bodies/lifecycle_guest.rs 189
+
 reverie-liteinst/src/bin/real_bodies/rpc_tool_guest.rs 266
+
 reverie-liteinst/src/bin/real_bodies/trap_count_guest.rs 16
+
 reverie-liteinst/src/bin/rpc_tool_guest/facility_admission.rs 5
+
 reverie-liteinst/src/bin/rpc_tool_guest/fixed_gates.rs 36
+
 reverie-liteinst/src/bin/rpc_tool_guest/late_code.rs 58
+
 reverie-liteinst/src/bin/rpc_tool_guest/memory_access.rs 37
+
 reverie-liteinst/src/bin/rpc_tool_guest/owned_frame.rs 38
+
 reverie-liteinst/src/bin/rpc_tool_guest/same_tool.rs 11
+
 reverie-liteinst/src/bin/rpc_tool_guest/signal_gate.rs 31
+
 reverie-liteinst/src/bin/rpc_tool_guest/syscall_fallback.rs 41
+
 reverie-liteinst/src/bin/rpc_tool_guest/syscall_fallback/scm_pkey.rs 39
+
 reverie-liteinst/src/bin/rpc_tool_guest/syscall_fallback/xstate.rs 45
+
 reverie-liteinst/src/bin/rpc_tool_guest/vdso_fail_closed.rs 6
+
 reverie-liteinst/src/bin/rpc_tool_guest/vdso_getrandom.rs 8
+
 reverie-liteinst/src/bin/spoof_guest.rs 1
+
 reverie-liteinst/src/fixed_arena_fixture.rs 11
+
 reverie-liteinst/src/generic_fixture.rs 13
+
 reverie-liteinst/src/installed_entries.rs 3
+
 reverie-liteinst/src/interior_entry.rs 2
+
 reverie-liteinst/src/lazy_promote.rs 17
+
 reverie-liteinst/src/lib.rs 21
+
 reverie-liteinst/src/mapping_integrity_fixture.rs 12
+
 reverie-liteinst/src/native_exec_state.rs 7
+
 reverie-liteinst/src/patch_alloc.rs 38
+
 reverie-liteinst/src/runtime.rs 164
+
 reverie-liteinst/src/stack_fixture.rs 10
+
 reverie-liteinst/src/standalone_fixture.rs 10
+
 reverie-liteinst/src/syscall_fallback.rs 7
+
 reverie-liteinst/src/tool_host.rs 71
+
 reverie-liteinst/src/unsafe.rs 35
+
 reverie-memory/src/addr.rs 19
+
 reverie-memory/src/lib.rs 17
+
 reverie-memory/src/local.rs 6
+
 reverie-memory/src/unsafe.rs 4
+
 reverie-process/src/builder.rs 2
+
 reverie-process/src/child.rs 3
+
 reverie-process/src/clone.rs 16
+
 reverie-process/src/container.rs 35
+
 reverie-process/src/container/resource_startup.rs 14
+
 reverie-process/src/exit_status.rs 4
+
 reverie-process/src/fd.rs 23
+
 reverie-process/src/host_signal.rs 4
+
 reverie-process/src/launch_window.rs 3
+
 reverie-process/src/launcher_signals.rs 10
+
 reverie-process/src/lib.rs 2
+
 reverie-process/src/mount.rs 14
+
 reverie-process/src/net.rs 4
+
 reverie-process/src/pinned_mount.rs 5
+
 reverie-process/src/pty.rs 12
+
 reverie-process/src/seccomp/bpf.rs 1
+
 reverie-process/src/seccomp/notif.rs 5
+
 reverie-process/src/spawn.rs 15
+
 reverie-process/src/stdio.rs 10
+
 reverie-process/src/stdio/prepared.rs 5
+
 reverie-process/src/util.rs 9
+
 reverie-ptrace/src/gdbstub/regs/aarch64.rs 2
+
 reverie-ptrace/src/gdbstub/regs/x86_64.rs 1
+
 reverie-ptrace/src/gdbstub/session.rs 5
+
 reverie-ptrace/src/injected_syscall.rs 1
+
 reverie-ptrace/src/link_path.rs 1
+
 reverie-ptrace/src/memory_map.rs 2
+
 reverie-ptrace/src/pidfd_self.rs 1
+
 reverie-ptrace/src/signal_sets.rs 2
+
 reverie-ptrace/src/stack.rs 5
+
 reverie-ptrace/src/task.rs 33
+
 reverie-ptrace/src/task/gdb_stop.rs 1
+
 reverie-ptrace/src/task/reserved_input.rs 18
+
 reverie-ptrace/src/testing.rs 1
+
 reverie-ptrace/src/timer.rs 8
+
 reverie-ptrace/src/tracer.rs 33
+
 reverie-ptrace/src/validation.rs 8
+
 reverie-ptrace/src/vdso.rs 1
+
 reverie-rpc-transport/src/guest_log.rs 4
+
 reverie-rpc-transport/src/guest_log/buffer.rs 38
+
 reverie-rpc-transport/src/guest_log/buffer/ordered.rs 11
+
 reverie-rpc-transport/src/guest_log/capture.rs 5
+
 reverie-rpc-transport/src/guest_log/capture/plan.rs 5
+
 reverie-rpc-transport/src/guest_log/capture/split.rs 4
+
 reverie-rpc-transport/src/guest_log/capture/split/lifecycle.rs 6
+
 reverie-rpc-transport/src/guest_log/capture/split/task_exit.rs 1
+
 reverie-rpc-transport/src/guest_log/fixture.rs 17
+
 reverie-rpc-transport/src/mapped.rs 24
+
 reverie-rpc-transport/src/mapped/inherited.rs 4
+
 reverie-rpc-transport/src/peer_identity.rs 3
+
 reverie-rpc-transport/src/server.rs 7
+
 reverie-rpc-transport/tests/fixtures/guest_log_lifecycle_fixture.rs 57
+
 reverie-rpc-transport/tests/fixtures/mapped_rpc_fork_fixture.rs 34
+
 reverie-rpc-transport/tests/fixtures/owned_lifecycle.rs 6
+
 reverie-signal/src/unsafe.rs 1
+
 reverie-syscalls/src/unsafe.rs 15
+
 reverie-window-core/src/unsafe/addresses.rs 3
+
 reverie-window-core/src/unsafe/breakpoint.rs 1
+
 reverie-window-core/src/unsafe/clock.rs 1
+
 reverie-window-core/src/unsafe/push.rs 3
+
 reverie-window-core/src/unsafe/trap.rs 32
+
 reverie/src/backtrace/symbols.rs 3
+
 reverie/src/glibc_symbol.rs 11
+
 reverie/src/guest.rs 6
+
 reverie/src/in_guest_rcb.rs 21
+
 reverie/src/inherited_input.rs 6
+
 reverie/src/perf.rs 86
+
 reverie/src/probes.rs 39
+
 reverie/src/rdtsc.rs 3
+
 reverie/src/user_address.rs 8
+
 reverie/src/vdso/process.rs 13
+
 safeptrace/src/lib.rs 23
+
 safeptrace/src/memory.rs 6
+
 safeptrace/src/notifier.rs 41
+
 safeptrace/src/regs/xstate_pkru.rs 2
+
 safeptrace/src/syscall_info.rs 1
+
 safeptrace/src/waitid.rs 10
+
 tests/fixtures/basics-rust-command.rs 2
+
 tests/fixtures/exit-rust-command.rs 3
+
 tests/fixtures/vdso-rust-command.rs 10
+
 tests/standalone/parallel_tasks.rs 4
+
 tests/support/at_random_rust_guest.rs 2
+
 tests/support/basics_rust_guest.rs 1
+
 tests/support/exit_rust_guest.rs 1
+
 tests/support/inject_then_tail_rust_guest.rs 1
+
 tests/support/stack_rust_guest.rs 1
+
 tests/support/stat_rust_guest.rs 13
+
 tests/support/suppression_rust_guest.rs 3
+
 tests/support/vdso_rust_guest.rs 6
+
 tests/tool_fixtures/at_random.rs 1
+
 allow experimental/nostd-print/src/lib.rs 1
+
 allow reverie-inguest/src/bin/stage1a_probe/mapped_preparation.rs 1
+
 allow reverie-inguest/src/launcher/exec_stop/arch.rs 1
+
 allow reverie-inguest/src/launcher/exec_stop/mapped_launch.rs 3
+
 allow reverie-inguest/src/launcher/exec_stop/mod.rs 3
+
 allow reverie-inguest/src/launcher/exec_stop/supervisor.rs 5
+
 allow reverie-signal/src/lib.rs 1
+
 allow reverie-syscalls/src/lib.rs 1
+
 allow reverie-window-core/src/lib.rs 1
+
 unreached experimental/scrape-syscalls/main.rs 1
+
 unreached experimental/scrape-syscalls/syscall_info.rs 0
+
 unreached liteinst/tools/unwind-oracle/calibrations.rs 0
+
 unreached liteinst/tools/unwind-oracle/consumer.rs 8
+
 unreached liteinst/tools/unwind-oracle/elf.rs 4
+
 unreached liteinst/tools/unwind-oracle/isolation.rs 11
+
 unreached liteinst/tools/unwind-oracle/native.rs 50
+
 unreached liteinst/tools/word-sync-oracle/baseline.rs 58
+
 unreached liteinst/tools/word-sync-oracle/neighbors.rs 11
+
 unreached liteinst/tools/word-sync-oracle/strict.rs 8
+
 unreached reverie-inguest/tests/fixtures/counter_runtime.rs 27
+
 unreached reverie-inguest/tests/fixtures/guest_clone3.rs 2
+
 unreached reverie-inguest/tests/fixtures/guest_collision.rs 0
+
 unreached reverie-inguest/tests/fixtures/guest_ctor_witness.rs 3
+
 unreached reverie-inguest/tests/fixtures/guest_static_marker.rs 0
+
 unreached reverie-inguest/tests/fixtures/guest_threads.rs 0
+
 unreached reverie-inguest/tests/fixtures/probe_loader.rs 0
+
 unreached reverie-inguest/tests/fixtures/probe_runtime.rs 32
+
 unreached reverie-loader/tests/fixtures/guest_cpuid.rs 0
+
 unreached reverie-loader/tests/fixtures/guest_first_store.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/base/_c.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/base/_k.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/base/_p.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/base/_p_upper.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/base/_s.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_QEnvironmentHexEncoded.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_QEnvironmentReset.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_QEnvironmentUnset.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_QSetWorkingDir.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_QStartupWithShell.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_r_upper.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_vAttach.rs 0
+
 unreached reverie-ptrace/src/gdbstub/commands/extended_mode/_vRun.rs 0
+
 unreached scripts/allocator_declaration_fixture.rs 0
+
 unreached scripts/build-liteinst-test-runtime.rs 0
+
 unreached scripts/changelog.rs 0
+
 unreached scripts/check-catalog-bindings-append-only.rs 0
+
 unreached scripts/check-e2e-compare.rs 0
+
 unreached scripts/check-host-capabilities.rs 24
+
 unreached scripts/check-skill-discovery.rs 0
+
 unreached scripts/dag-gates.rs 0
+
 unreached scripts/fixed_arena_fixture.rs 0
+
 unreached scripts/fixtures/allocator-declarations/anchor.rs 2
+
 unreached scripts/fixtures/allocator-declarations/cdylib.rs 0
+
 unreached scripts/fixtures/allocator-declarations/duplicate.rs 0
+
 unreached scripts/fixtures/allocator-declarations/executable.rs 0
+
 unreached scripts/fixtures/allocator-declarations/owner_a.rs 2
+
 unreached scripts/fixtures/allocator-declarations/owner_b.rs 2
+
 unreached scripts/libtest-counts.rs 0
+
 unreached scripts/unsafe-census.rs 0
+
 unreached tests/backtrace.rs 1
+
 unreached tests/busywait.rs 1
+
 unreached tests/cpuid.rs 0
+
 unreached tests/delay_signal.rs 61
+
 unreached tests/fixtures/ptrace-first-cpuid/exec_with_cpuid_filter.rs 0
+
 unreached tests/forked_guest_setup.rs 4
+
 unreached tests/gdbserver-integration/gdbserver-helper/src/client.rs 0
+
 unreached tests/gdbserver-integration/gdbserver-helper/src/main.rs 0
+
 unreached tests/gdbserver-integration/gdbserver-helper/src/server.rs 0
+
 unreached tests/rdtsc.rs 7
+
 unreached tests/restart_result.rs 16
+
 unreached tests/signal.rs 5
+
 unreached tests/signalfd.rs 10
+
 unreached tests/sigreturn_report.rs 2
+
 unreached tests/spinlock.rs 0
+
 unreached tests/standalone/at_random.rs 2
+
 unreached tests/standalone/inject_then_tail_inject.rs 0
+
 unreached tests/state.rs 1
+
 unreached tests/stepped_injection.rs 9
+
 unreached tests/syscall_stop_injection.rs 7
+
 unreached tests/timer_semantics.rs 15
+
 unreached tests/timer_step_self_sigtrap.rs 3
+
 outside . 48
+
 outside experimental/reverie-rpc-macros 2
+
 outside liteinst 933
+
 outside liteinst/crates/liteinst-aarch64-patch 75
+
 outside liteinst/crates/liteinst-inprocess 207
+
 outside liteinst/crates/liteinst-launch 651
+
 outside liteinst/jit 133
+
 outside reverie 196
+
 outside reverie-examples 44
+
 outside reverie-inguest 2056
+
 outside reverie-kvm 97
+
 outside reverie-kvm-core 86
+
 outside reverie-linuxemu 767
+
 outside reverie-liteinst 1336
+
 outside reverie-liteinst-artifact 13
+
 outside reverie-liteinst-preload 40
+
 outside reverie-liteinst/extract-harness 44
+
 outside reverie-memory 42
+
 outside reverie-process 196
+
 outside reverie-ptrace 123
+
 outside reverie-rpc-transport 226
+
 outside safeptrace 83
+
 justify experimental/nostd-print/src/unsafe.rs 1 P2 moves nostd-print's one unsafe operation, the raw write(2) system call to a standard stream, from src/lib.rs into src/unsafe.rs behind the safe sys_write; the crate's outside count falls from 1 to 0
+
 justify liteinst/jit/src/unsafe.rs 10 moves liteinst-jit plain-data byte views (JitData, libc::siginfo_t) from src/remote.rs and new x86-64 architectural reads (xgetbv(0) gated by xsave detection, rdtsc, rdtscp) for DynamicElfExecutable into src/unsafe.rs behind safe crate-internal wrappers; package outside count falls from 134 to 133
+
 justify reverie-inguest/src/unsafe.rs 99 exec attach adds credentials and file seals, raw calls through the gate, and the two calls at fixed addresses, each behind a safe API in this module; the check before an exec reads the program it names through two safe wrappers: one opens it close-on-exec after fstat and faccessat2 on the file found, the other is one pread into the caller's slice, and the kernel validates the one address that isn't a live local's; composed with the other pieces of the exec set, whose own reasons name the calls; composed with the other pieces of the exec set, whose own reasons name the calls; one more read-only call through the gate, prlimit64, asks for the stack limit that bounds an exec's strings; the vfork completion socketpair and descriptor_identity, which fstats one descriptor into a live local so a completion end can be told from a sibling's new descriptor at the same number; neither needs unsafe outside the module, and the package's outside count doesn't rise; clear_guest_signal_handlers queries and installs each signal action in a CLONE_CLEAR_SIGHAND child through the gate and reads it back, replacing a direct guest resume that's gone; it needs no unsafe outside the module, and the package's outside count doesn't rise
+
 justify reverie-kvm-core/src/unsafe.rs 7 the type of a handler of a host signal that takes a thread back from its guest and the vCPU made from KVM's descriptor, whose makers vouch for what the calls below rely on, the two sigaction calls, KVM_SET_XSAVE, and the two copies in the boot area for a processor that stands in for the guest's ring 0
+
 justify reverie-linuxemu/src/unsafe.rs 39 host_pipe_size and host_set_pipe_size sit behind safe wrappers, and the package outside count does not rise
+
 justify reverie-liteinst/src/unsafe.rs 35 the alternate-stack delivery case's guest helpers sit in the package's unsafe module behind safe APIs: sigaltstack over owned 24-byte buffers, an all-zero sigaction, and a marker getppid with no memory operands; the lifecycle guest's counted loops and raw calls joined them behind safe APIs, and the package's outside count doesn't rise; the fixed-gate guest's filter loading, core limit and raw calls joined them behind safe APIs, and the package's outside count falls; the key-0 signal-gate rows' rseq unregister sits in the package's unsafe module behind a safe API beside the alternate-stack and lifecycle-clock helpers: two glibc symbol reads, ARCH_GET_FS into an owned buffer, and one rseq unregister of this thread's own area; the package's outside count doesn't rise; gate_write sends one write through the runtime's trusted gate, which no filter of the runtime's traps, over a live slice whose length it gives
+
 justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three raw syscalls into a stack buffer it owns because libc can run guest code in-guest, and madvise_populate_write fixes the syscall number and advice so the kernel decides every address a caller can name; no other syscall is reachable, and the package's outside count doesn't rise
+
 justify reverie-signal/src/unsafe.rs 1 P1 moves reverie-signal's one unsafe operation, the _fxsave64 that saves the legacy FPU image, from src/frame.rs into src/unsafe.rs behind the safe save(); the crate's outside count falls from 1 to 0
+
 justify reverie-syscalls/src/unsafe.rs 15 R2 moves the crate's remaining production unsafe operations into the module, each with the justification it had before the move, including the unchecked guest reads that zerocopy's bounds left without a checked path; the crate's outside count falls to 0, and converting statx field by field then removed two more
+
 justify reverie-window-core/src/unsafe/addresses.rs 3 the mmap and mprotect calls in the range of addresses kept free for guests, and the copy of the vDSO into it; every range is checked to lie there, where nothing of this program's does
+
 justify reverie-window-core/src/unsafe/breakpoint.rs 1 opens the calling thread's own hardware breakpoint as a perf event, which no safe wrapper in the workspace offers
+
 justify reverie-window-core/src/unsafe/clock.rs 1 the perf_event_open and ioctls of the paused branch counter read at the guest border, behind functions that are safe to call
+
 justify reverie-window-core/src/unsafe/push.rs 3 the host signal that pushes one guest task, behind functions that are safe to call
+
 justify reverie-window-core/src/unsafe/trap.rs 32 the way into a guest and back: the two naked functions, the signal actions and seccomp filter that stop a guest, the actions of the signals that take its thread back from it, the traps of CPUID and the timestamp counter that are on only while it runs, the block of addresses each guest's thread has its signal stack in, that stack and the thread's signal mask until the thread gives both back, and reading the frame the kernel built on the stack, behind functions that are safe for guests that stay in their own addresses
+
 justify-allow experimental/nostd-print/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, while the rest of nostd-print is under deny(unsafe_code)
+
 justify-allow reverie-signal/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, the one attribute admitting the module's unsafe, while the rest of the crate is under deny(unsafe_code)
+
 justify-allow reverie-syscalls/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, which admits only the crate's unsafe module
+
 justify-allow reverie-window-core/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, which admits only the crate's unsafe module, while the rest of the crate is under deny(unsafe_code)
+
 justify-unreached scripts/changelog.rs 0 a rust-script (one file per unreleased changelog entry) that a Buck contract check builds by path; no Cargo target reaches it, and it holds no unsafe (D140741474 landed it after this diff's original base)

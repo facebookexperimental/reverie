@@ -2392,17 +2392,22 @@ fn render_baseline(census: &Census, counts: &Counts, baseline: &Baseline) -> Str
                 .filter(|((k, _), _)| *k == kind)
                 .map(|(_, n)| n)
                 .sum();
-            let _ = writeln!(out, "{} {sum}", kind.total_key());
+            let _ = writeln!(out, "{} {sum}\n", kind.total_key());
         }
     }
+    // A blank line separates entries, so diffs that change neighbouring
+    // counts don't share merge context.
     for ((kind, path), count) in counts {
-        let _ = writeln!(out, "{}{path} {count}", kind.prefixes().0);
+        let _ = writeln!(out, "{}{path} {count}\n", kind.prefixes().0);
     }
     for (from, to, n) in &baseline.moved {
-        let _ = writeln!(out, "moved {from} {to} {n}");
+        let _ = writeln!(out, "moved {from} {to} {n}\n");
     }
     for ((kind, path), (count, reason)) in &baseline.justifies {
-        let _ = writeln!(out, "{}{path} {count} {reason}", kind.prefixes().1);
+        let _ = writeln!(out, "{}{path} {count} {reason}\n", kind.prefixes().1);
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
     }
     out
 }
@@ -3110,7 +3115,7 @@ fn run_check(args: &Args) -> Result<Outcome, String> {
     }
     if refusals.is_empty() && render_baseline(&census, &counts, &baseline) != text {
         refusals.push(
-            "REFUSE: the baseline's text differs from what write produces (its header, order or totals); run write"
+            "REFUSE: the baseline's text differs from what write produces (its header, order, spacing or totals); run write"
                 .to_string(),
         );
     }
@@ -4974,7 +4979,8 @@ mod tests {
         .unwrap();
         let hand = text
             .replace("p/src/unsafe.rs 3\n", "p/src/unsafe.rs 4\n")
-            .replace("justify p/src/unsafe.rs 3 needs a nested block\n", "");
+            .replace("\njustify p/src/unsafe.rs 3 needs a nested block\n", "");
+        assert!(!hand.contains("justify p/src"));
         std::fs::write(root.join("scripts/unsafe-baseline.txt"), hand).unwrap();
         assert_eq!(run_check(&args(&root, &["check"])).unwrap().code, PASS);
         let check = run_check(&args(&root, &["check", "--base-file", &base_arg])).unwrap();
