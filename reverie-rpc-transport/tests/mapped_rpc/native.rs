@@ -311,11 +311,40 @@ pub fn run() {
                 format!("    1: {}", paths[1].display())
             ]
         );
-        assert_eq!(
-            slots(&after),
-            vec![format!("    0: {}", paths[2].display())],
-            "native UPDATE slot replacement/removal changed"
+        // Linux 7.4 keeps slot 1 when the invalid tail stops the update;
+        // earlier kernels emptied it. The valid prefix is the contract
+        // this fixture needs, and Detcore refuses io_uring anyway.
+        assert!(
+            update_slots_are_known(&slots(&after), &paths),
+            "native UPDATE slot replacement changed: {:?}",
+            slots(&after)
         );
         println!("native UPDATE opcode={op} result={result}\nbefore:\n{before}after:\n{after}");
     }
+}
+
+/// Exactly the two kernel answers seen for the invalid tail.
+fn update_slots_are_known(after: &[String], paths: &[std::path::PathBuf; 3]) -> bool {
+    after == [format!("    0: {}", paths[2].display())]
+        || after
+            == [
+                format!("    0: {}", paths[2].display()),
+                format!("    1: {}", paths[1].display()),
+            ]
+}
+
+#[test]
+fn both_kernel_slot_answers_pass_and_a_wrong_one_fails() {
+    let paths = ["old0", "old1", "new0"].map(std::path::PathBuf::from);
+    assert!(update_slots_are_known(&["    0: new0".into()], &paths));
+    assert!(update_slots_are_known(
+        &["    0: new0".into(), "    1: old1".into()],
+        &paths
+    ));
+    assert!(!update_slots_are_known(
+        &["    0: new0".into(), "    1: old0".into()],
+        &paths
+    ));
+    assert!(!update_slots_are_known(&["    0: old0".into()], &paths));
+    assert!(!update_slots_are_known(&[], &paths));
 }
