@@ -6113,8 +6113,15 @@ mod tests {
         );
     }
 
+    /// The case runs alone in a child, because closing the pipe reader is
+    /// only a last close where no fork beside the case holds the host
+    /// descriptor, and the splice that should fail with `EPIPE` otherwise
+    /// goes through.
     #[test]
     fn splice_moves_bytes_between_pipes_files_and_dev_null() {
+        if pidfd_test_run_isolated("splice_moves_bytes_between_pipes_files_and_dev_null") {
+            return;
+        }
         let root = TestDir::new();
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -6778,8 +6785,16 @@ mod tests {
         }
     }
 
+    /// The case runs alone in a child, because reading a pipe or socket to its
+    /// end only finishes where no fork beside the case holds a copy of the
+    /// writer it closed.
     #[test]
     fn sendfile_rejects_unusable_output_before_input_routing() {
+        if pidfd_test_run_isolated(
+            "sendfile_rejects_unusable_output_before_input_routing",
+        ) {
+            return;
+        }
         const HIGH_WORD: u64 = 0x5a5a_5a5a_0000_0000;
         const SIGN_EXTENDED_HIGH_WORD: u64 = 0xffff_ffff_0000_0000;
         const INPUT_PIPE_FDS: u64 = 0x100;
@@ -6956,8 +6971,16 @@ mod tests {
         assert_eq!(close(&mut state, output_pipe[1] as u64), 0);
     }
 
+    /// The case runs alone in a child, because reading a pipe or socket to its
+    /// end only finishes where no fork beside the case holds a copy of the
+    /// writer it closed.
     #[test]
     fn sendfile_readonly_stdin_precedes_unsupported_input_routing() {
+        if pidfd_test_run_isolated(
+            "sendfile_readonly_stdin_precedes_unsupported_input_routing",
+        ) {
+            return;
+        }
         let root = TestDir::new();
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, 2 * PAGE_SIZE as usize).unwrap();
@@ -7142,8 +7165,16 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// The case runs alone in a child, because reading a pipe or socket to its
+    /// end only finishes where no fork beside the case holds a copy of the
+    /// writer it closed.
     #[test]
     fn sendfile_bad_outputs_preserve_regular_input_offset_errors() {
+        if pidfd_test_run_isolated(
+            "sendfile_bad_outputs_preserve_regular_input_offset_errors",
+        ) {
+            return;
+        }
         const OFFSET: u64 = 0x100;
         const PIPE_FDS: u64 = 0x180;
         const AVAILABLE: u64 = 0x200;
