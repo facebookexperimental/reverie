@@ -2029,9 +2029,10 @@ where
                 guest.event.result = -i64::from(error.into_raw());
                 return;
             }
-            if is_plain_fork(number, args) {
+            if let Some(kind) = process_creation(number, args) {
                 guest.prepare_fork_parent_state();
-                let result = forward_plain_fork(number, args, Some(&mut guest.event.guest_pkru));
+                let result =
+                    forward_process_creation(number, args, kind, Some(&mut guest.event.guest_pkru));
                 if result == 0 {
                     let parent_state = guest.take_fork_parent_state();
                     drop(guest);
@@ -2082,7 +2083,6 @@ where
                 };
                 return;
             } else if number == libc::SYS_clone3
-                && self.admit_threads
                 && creation_admission(number, args) == CreationAdmission::KernelDecides
             {
                 // Deferred to the kernel — but from a checked copy,
@@ -2092,6 +2092,16 @@ where
                 // fork-child step. The checked copy gets EINVAL.
                 guest.event.result =
                     forward_clone3_kernel_decides(args, Some(&mut guest.event.guest_pkru));
+                return;
+            } else if let Some(refusal) =
+                unsupported_creation_refusal(number, args, self.admit_threads)
+            {
+                // No Tool callback runs here, so the name rides on the event.
+                // A legacy clone Linux rejects has no refusal and falls
+                // through to the ordinary forward, which gets its EINVAL.
+                record_refused_creation(number, args);
+                guest.event.unsupported_refusal = Some(refusal);
+                guest.event.result = -i64::from(refusal.errno.into_raw());
                 return;
             } else if is_exit_syscall(number) {
                 drop(guest);
@@ -3744,25 +3754,60 @@ impl<T: Tool, R: HostRuntime> InGuest<'_, T, R> {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-326): Review the plain-fork injection boundary.
-fn is_plain_fork(number: i64, args: [u64; 6]) -> bool {
+/// The two clone3 flags above the 32 bits of `clone`'s, and the flags
+/// `libc` does not name on every target.
+const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+const CLONE_INTO_CGROUP: u64 = 1 << 33;
+const CLONE_NEWTIME: u64 = 0x80;
+const CLONE_IO_FLAG: u64 = 0x8000_0000;
+
+/// A process creation the runtime performs itself, as a copy-on-write fork
+/// whatever the guest named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessCreation {
+    /// `fork`, or a `clone`/`clone3` with only the tid-output flags, exit
+    /// signal SIGCHLD and no stack.
+    Fork,
+    /// `vfork` itself, which the runtime performs as a copy-on-write fork
+    /// whose parent waits on the completion socket until the child execs or
+    /// dies. `posix_spawn`'s `CLONE_VM | CLONE_VFORK` shape isn't admitted
+    /// here yet; it takes this same kind when it is.
+    CopyingVfork,
+}
+
+/// Which process creation `number`/`args` asks for, if the runtime performs
+/// it. A `clone3` is read from guest memory here, for classification only;
+/// the copy that runs is checked again where it is made.
+fn process_creation(number: i64, args: [u64; 6]) -> Option<ProcessCreation> {
     if Some(number) == crate::arch::SYS_FORK {
-        return true;
+        return Some(ProcessCreation::Fork);
     }
     if Some(number) == crate::arch::SYS_VFORK {
-        return true;
+        return Some(ProcessCreation::CopyingVfork);
     }
     if number == libc::SYS_clone3 {
-        return clone3_is_plain_fork(args[0], args[1]);
+        return read_clone3_fields(args[0], args[1])
+            .and_then(|fields| clone_args_process_creation(&fields));
     }
     if number != libc::SYS_clone {
-        return false;
+        return None;
     }
+    clone_process_creation(args[0], args[1])
+}
+
+/// The legacy `clone` half, which is the plain-fork subset it always was:
+/// only the tid-output flags, exit signal SIGCHLD and no stack. `flags`
+/// carries the exit signal in its low byte; Linux takes only the low 32
+/// bits, but a call with anything above them is refused by name rather
+/// than quietly truncated, as the subset always refused it.
+fn clone_process_creation(flags: u64, stack: u64) -> Option<ProcessCreation> {
     const SIGNAL_MASK: u64 = 0xff;
-    let allowed_flags =
+    let tid_outputs =
         (libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID | libc::CLONE_PARENT_SETTID) as u64;
-    args[1] == 0
-        && args[0] & SIGNAL_MASK == libc::SIGCHLD as u64
-        && args[0] & !(SIGNAL_MASK | allowed_flags) == 0
+    (stack == 0
+        && flags & SIGNAL_MASK == libc::SIGCHLD as u64
+        && flags & !(SIGNAL_MASK | tid_outputs) == 0)
+        .then_some(ProcessCreation::Fork)
 }
 
 /// Read up to the first 88 bytes (eleven words) of a guest
@@ -3804,10 +3849,6 @@ fn read_clone3_fields(address: u64, size: u64) -> Option<[u64; 11]> {
     (read == read_len as i64).then_some(fields)
 }
 
-fn clone3_is_plain_fork(address: u64, size: u64) -> bool {
-    read_clone3_fields(address, size).is_some_and(|fields| clone_args_are_plain_fork(&fields))
-}
-
 /// What a creation call asked for, from its flags alone. Every refusal
 /// site uses this, so a `clone3` thread can't be recorded as a fork in
 /// one place and a process clone as a thread in another. An unreadable
@@ -3842,26 +3883,38 @@ fn creation_call_kind(
     })
 }
 
-/// How one guest creation call is admitted when thread admission is on
-/// (see [`ToolHost::set_thread_admission`]). With admission off, every
-/// shape but [`CreationAdmission::PlainFork`] is refused exactly as
-/// before W7.
+/// Records a creation the runtime turned away by name, as what the
+/// call asked for. Every route that refuses one calls this exactly
+/// once: the guard records
+/// its own refusals, and a refusal in front of the guard would
+/// otherwise leave no call in the table at all.
+fn record_refused_creation(number: i64, args: [u64; 6]) {
+    if let Some(kind) = creation_call_kind(number, args) {
+        crate::fork::lifecycle_table::refused(kind);
+    }
+}
+
+/// How one guest creation call is admitted. Thread admission (see
+/// [`ToolHost::set_thread_admission`]) governs only
+/// [`CreationAdmission::ThreadBirth`]: a copying vfork needs no birth
+/// trampoline, and a shape Linux itself rejects gets Linux's answer
+/// whether or not the runtime admits threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CreationAdmission {
     /// The existing plain-fork subset.
     PlainFork,
+    /// `vfork`, performed as a copy-on-write fork whose parent waits on
+    /// the completion socket ([`ProcessCreation::CopyingVfork`]).
+    CopyingVfork,
     /// A `CLONE_THREAD` creation the runtime can track: performed
     /// through the thread-birth trampoline so the new thread's first
     /// runtime act is its admission checklist, never shared frames.
     ThreadBirth,
-    /// `CLONE_THREAD` is set but the shape cannot create a thread on
-    /// Linux — missing `CLONE_SIGHAND`, missing `CLONE_VM`, a clone3
-    /// stack/stack_size pair with exactly one zero, or a clone3 exit
-    /// signal on a thread: forward it and let the kernel produce its
-    /// own `EINVAL`; no child can result. Every other
-    /// kernel-accepted thread shape (no `CLONE_FS`/`CLONE_FILES`, or
-    /// a zero stack, which returns the child on the parent's stack)
-    /// is `ThreadBirth` or a named refusal, never this.
+    /// The shape cannot create anything on Linux, whatever the caller's
+    /// state: forward it and let the kernel produce its own errno, because
+    /// no child can result. `clone_flags_linux_rejects` and
+    /// `clone3_linux_rejects` hold the rules. Every shape Linux may accept
+    /// is an admission or a named refusal, never this.
     KernelDecides,
     /// Shapes the runtime cannot track (namespaces, set_tid, cgroup,
     /// pidfd outputs, shared-VM processes, unknown flag bits).
@@ -3901,63 +3954,316 @@ fn thread_flags_admission(flags: u64) -> CreationAdmission {
     CreationAdmission::ThreadBirth
 }
 
-/// `clone_args` half of thread admission: set_tid/cgroup outputs stay
-/// unsupported (no runtime path tracks chosen-TID or cgroup births);
-/// the thread shapes Linux itself rejects (exit signal, half-given
-/// stack) defer to its `EINVAL`; everything else defers to
-/// [`thread_flags_admission`]. Fields are the eleven ver2 words
-/// (flags, pidfd, child_tid, parent_tid, exit_signal, stack,
-/// stack_size, tls, set_tid, set_tid_size, cgroup).
-fn clone_args_thread_admission(fields: &[u64; 11]) -> CreationAdmission {
+/// Whether Linux refuses a clone with these `flags` with EINVAL, whatever
+/// the caller's state: the check `kernel_clone` makes for a pidfd written
+/// where the parent's tid goes (`pidfd_is_parent_tid`), and the checks
+/// `copy_process` makes first (kernel/fork.c, Linux v6.17). Rules that turn
+/// on the caller — `CLONE_PARENT` from a namespace's init, a thread after
+/// `unshare(CLONE_NEWPID)`, namespace privilege — aren't here, because a
+/// shape this doesn't prove dead must never be forwarded.
+fn clone_flags_linux_rejects(flags: u64, pidfd_is_parent_tid: bool) -> bool {
+    let has = |flag: u64| flags & flag == flag;
+    let thread = has(libc::CLONE_THREAD as u64);
+    (has((libc::CLONE_PIDFD | libc::CLONE_PARENT_SETTID) as u64) && pidfd_is_parent_tid)
+        || has((libc::CLONE_NEWNS | libc::CLONE_FS) as u64)
+        || has((libc::CLONE_NEWUSER | libc::CLONE_FS) as u64)
+        || (thread && !has(libc::CLONE_SIGHAND as u64))
+        || (has(libc::CLONE_SIGHAND as u64) && !has(libc::CLONE_VM as u64))
+        || (thread && flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWPID) as u64 != 0)
+        || has((libc::CLONE_PIDFD | libc::CLONE_DETACHED) as u64)
+}
+
+/// Every `clone3` flag this backend knows the meaning of, at Linux
+/// v6.17. The low byte holds only `CLONE_NEWTIME`, since `clone3` takes
+/// its exit signal in a field of its own, and bits 32 and 33 are the
+/// two above `clone`'s thirty-two.
+const KNOWN_CLONE3_FLAGS: u64 = (libc::CLONE_VM
+    | libc::CLONE_FS
+    | libc::CLONE_FILES
+    | libc::CLONE_SIGHAND
+    | libc::CLONE_PIDFD
+    | libc::CLONE_PTRACE
+    | libc::CLONE_VFORK
+    | libc::CLONE_PARENT
+    | libc::CLONE_THREAD
+    | libc::CLONE_NEWNS
+    | libc::CLONE_SYSVSEM
+    | libc::CLONE_SETTLS
+    | libc::CLONE_PARENT_SETTID
+    | libc::CLONE_CHILD_CLEARTID
+    | libc::CLONE_DETACHED
+    | libc::CLONE_UNTRACED
+    | libc::CLONE_CHILD_SETTID
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET) as u64
+    | CLONE_NEWTIME
+    | CLONE_IO_FLAG
+    | CLONE_CLEAR_SIGHAND
+    | CLONE_INTO_CGROUP;
+
+/// Whether Linux refuses a `clone3` with these fields, at the guest's stated
+/// `size`, before it creates anything: `copy_clone_args_from_user`'s shape
+/// checks, then `clone3_args_valid`, then [`clone_flags_linux_rejects`]
+/// (kernel/fork.c, Linux v6.17). The copy that runs carries the guest's own
+/// `set_tid` pointer, so the kernel gives its own EFAULT where its reading
+/// of the array faults before an EINVAL. Either way nothing is created,
+/// which is all a deferral needs.
+///
+/// An unknown flag isn't here, however dead the rest of the shape
+/// looks. This host's kernel, 7.1.3, creates a child for bit 34
+/// without an exit signal and for bit 35, where v6.17's
+/// `clone3_args_valid` refused every bit it didn't know, and a flag
+/// nobody here knows can change what the other rules mean.
+/// [`clone_args_admission`] refuses one by name before it consults
+/// this at all.
+///
+/// A stack whose end passes the five-level user limit is refused under either
+/// paging mode. One between the limits isn't decided here, because the
+/// paging mode isn't known; the named refusal covers it here, and a
+/// thread birth lets the kernel's own answer stand.
+fn clone3_linux_rejects(fields: &[u64; 11], size: u64) -> bool {
+    let (flags, exit_signal) = (fields[0], fields[4]);
+    let (stack, stack_size) = (fields[5], fields[6]);
+    let (set_tid, set_tid_size) = (fields[8], fields[9]);
+    let sighand = libc::CLONE_SIGHAND as u64 | CLONE_CLEAR_SIGHAND;
+    set_tid_size > 32
+        || (set_tid == 0) != (set_tid_size == 0)
+        || exit_signal > 64
+        || (flags & CLONE_INTO_CGROUP != 0 && (fields[10] > i32::MAX as u64 || size < 88))
+        || flags & libc::CLONE_DETACHED as u64 != 0
+        || flags & sighand == sighand
+        || (flags & (libc::CLONE_THREAD | libc::CLONE_PARENT) as u64 != 0 && exit_signal != 0)
+        || (stack == 0) != (stack_size == 0)
+        || stack.checked_add(stack_size).is_none()
+        || (stack != 0
+            && stack
+                .checked_add(stack_size)
+                .is_some_and(|end| end > FIVE_LEVEL_USER_LIMIT as u64))
+        || clone_flags_linux_rejects(flags, fields[1] == fields[3])
+}
+
+/// `clone_args` admission at the guest's stated `size`. A shape Linux
+/// rejects defers to it first, so a thread with a `set_tid` array whose
+/// shape is wrong still gets Linux's EINVAL rather than a refusal for a
+/// chosen tid it never asked for. Set_tid and cgroup stay unsupported (no
+/// runtime path tracks chosen-TID or cgroup births), and everything else
+/// defers to [`thread_flags_admission`]. Fields are the eleven ver2 words
+/// (flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size,
+/// tls, set_tid, set_tid_size, cgroup).
+fn clone_args_admission(fields: &[u64; 11], size: u64) -> CreationAdmission {
+    // Before any other rule: a newer kernel may give an unknown bit a
+    // meaning that creates a child, or that changes a rule below, so
+    // forwarding one on the promise that nothing can result isn't
+    // sound however the rest of the record reads.
+    if fields[0] & !KNOWN_CLONE3_FLAGS != 0 {
+        return CreationAdmission::Unsupported;
+    }
+    if clone3_linux_rejects(fields, size) {
+        return CreationAdmission::KernelDecides;
+    }
+    match clone_args_process_creation(fields) {
+        Some(ProcessCreation::Fork) => return CreationAdmission::PlainFork,
+        Some(ProcessCreation::CopyingVfork) => return CreationAdmission::CopyingVfork,
+        None => {}
+    }
     if fields[8] != 0 || fields[9] != 0 || fields[10] != 0 {
         return CreationAdmission::Unsupported;
     }
-    if fields[0] & libc::CLONE_THREAD as u64 != 0 {
-        // Kernel-rejected thread shapes keep Linux's own EINVAL:
-        // an exit signal on a thread, or exactly one of the stack
-        // pair zero.
-        if fields[4] != 0 || (fields[5] == 0) != (fields[6] == 0) {
-            return CreationAdmission::KernelDecides;
-        }
-    } else if fields[4] != 0 {
+    if fields[0] & libc::CLONE_THREAD as u64 == 0 {
         return CreationAdmission::Unsupported;
     }
     thread_flags_admission(fields[0])
 }
 
-/// Classify one creation call for admission. Plain fork keeps its exact
-/// existing meaning; thread shapes are recognized only for the caller to
-/// admit under the thread-admission capability.
+/// Classify one creation call for admission. A shape Linux itself rejects
+/// defers to Linux before the runtime's own subsets are consulted, and
+/// thread shapes are recognized only for the caller to admit under the
+/// thread-admission capability.
 fn creation_admission(number: i64, args: [u64; 6]) -> CreationAdmission {
-    if is_plain_fork(number, args) {
-        return CreationAdmission::PlainFork;
-    }
-    const SIGNAL_MASK: u64 = 0xff;
     if number == libc::SYS_clone {
-        return thread_flags_admission(args[0] & !SIGNAL_MASK);
+        // `clone` takes the low 32 bits, less the exit signal in the low
+        // byte, and writes a pidfd where it writes the parent's tid. An
+        // exit signal above 64 isn't deferred: newer kernels refuse it and
+        // older ones created the child, so it stays a named refusal.
+        if clone_flags_linux_rejects(u64::from(args[0] as u32) & !0xff, true) {
+            return CreationAdmission::KernelDecides;
+        }
+        return match clone_process_creation(args[0], args[1]) {
+            Some(ProcessCreation::Fork) => CreationAdmission::PlainFork,
+            Some(ProcessCreation::CopyingVfork) => CreationAdmission::CopyingVfork,
+            None => thread_flags_admission(args[0] & !0xff),
+        };
     }
     if number == libc::SYS_clone3 {
         return match read_clone3_fields(args[0], args[1]) {
-            Some(fields) => clone_args_thread_admission(&fields),
+            Some(fields) => clone_args_admission(&fields, args[1]),
             None => CreationAdmission::Unsupported,
         };
     }
-    CreationAdmission::Unsupported
+    match process_creation(number, args) {
+        Some(ProcessCreation::Fork) => CreationAdmission::PlainFork,
+        Some(ProcessCreation::CopyingVfork) => CreationAdmission::CopyingVfork,
+        None => CreationAdmission::Unsupported,
+    }
 }
 
-/// Whether `struct clone_args` fields (at least its first 88 bytes, as
-/// eleven words) describe the plain-fork subset the runtime accepts: only
-/// the TID-output flags, exit signal SIGCHLD, no stack, and nothing in the
-/// later fields (set_tid, set_tid_size, cgroup).
-fn clone_args_are_plain_fork(fields: &[u64]) -> bool {
-    let allowed_flags =
+/// Which process creation `struct clone_args` fields (at least its first 88
+/// bytes, as eleven words) describe, if the runtime performs it. That's the
+/// plain-fork subset it always was: only the tid-output flags, exit signal
+/// SIGCHLD, no stack, and nothing in the later fields (set_tid,
+/// set_tid_size, cgroup).
+fn clone_args_process_creation(fields: &[u64]) -> Option<ProcessCreation> {
+    let tid_outputs =
         (libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID | libc::CLONE_PARENT_SETTID) as u64;
-    let flags = fields[0];
-    flags & !allowed_flags == 0
+    (fields[0] & !tid_outputs == 0
         && fields[4] == libc::SIGCHLD as u64
         && fields[5] == 0
         && fields[6] == 0
-        && fields[8..11].iter().all(|field| *field == 0)
+        && fields[8..11].iter().all(|field| *field == 0))
+        .then_some(ProcessCreation::Fork)
+}
+
+/// The named refusal for a creation this dispatch won't perform, if
+/// `number`/`args` is one. A shape Linux rejects has none, because Linux
+/// answers it; an admitted thread has none where threads are admitted.
+///
+/// The name says what the runtime doesn't track, since a guest that only
+/// sees EOPNOTSUPP can't tell a chosen tid from a namespace. Flags come
+/// first in the order a reader would ask about them: the outputs a copy
+/// can't reproduce, then the state a child would share or choose, then the
+/// shape of the creation itself. A `clone3` whose record can't be read gets
+/// its own name, because nothing about its shape is known.
+fn unsupported_creation_refusal(
+    number: i64,
+    args: [u64; 6],
+    admit_threads: bool,
+) -> Option<reverie::UnsupportedRefusal> {
+    if !crate::arch::is_fork_family(number) {
+        return None;
+    }
+    match creation_admission(number, args) {
+        CreationAdmission::PlainFork
+        | CreationAdmission::CopyingVfork
+        | CreationAdmission::KernelDecides => return None,
+        CreationAdmission::ThreadBirth if admit_threads => return None,
+        CreationAdmission::ThreadBirth => {
+            return Some(creation_refusal(
+                reverie::UnsupportedOperation::ThreadCreation,
+                "this run does not admit guest threads, so the in-guest backend does not \
+                 create one",
+            ));
+        }
+        CreationAdmission::Unsupported => {}
+    }
+    let (flags, exit_signal, fields) = if number == libc::SYS_clone3 {
+        match read_clone3_fields(args[0], args[1]) {
+            Some(fields) => (fields[0], fields[4], Some(fields)),
+            None => {
+                return Some(creation_refusal(
+                    reverie::UnsupportedOperation::Clone,
+                    "the clone3 record is absent, shorter than the kernel's first version, or \
+                     unreadable, so the in-guest backend cannot tell what creation it names",
+                ));
+            }
+        }
+    } else if number == libc::SYS_clone {
+        (args[0] & !0xff, args[0] & 0xff, None)
+    } else {
+        // `fork` and `vfork` are always admitted, so nothing else reaches here.
+        return None;
+    };
+    let has = |flag: u64| flags & flag != 0;
+    let thread = has(libc::CLONE_THREAD as u64);
+    if thread && admit_threads {
+        // A thread shape past the birth allowlist, or one carrying a chosen
+        // tid or a cgroup. Those two are named below with every other
+        // creation that carries them.
+        if fields.is_none_or(|fields| fields[8..11].iter().all(|field| *field == 0)) {
+            return Some(creation_refusal(
+                reverie::UnsupportedOperation::ThreadCreation,
+                "the thread creation carries flags the in-guest birth trampoline does not \
+                 track, such as a namespace, a pidfd, or a sibling parent",
+            ));
+        }
+    }
+    let copying = has(libc::CLONE_VM as u64) && has(libc::CLONE_VFORK as u64);
+    let reason: &'static str = if fields.is_some() && flags & !KNOWN_CLONE3_FLAGS != 0 {
+        "the clone3 record carries a flag this backend doesn't know, and a newer kernel may \
+         give that bit a meaning that creates a child it wouldn't track, so the call isn't \
+         forwarded on the promise that Linux refuses it"
+    } else if fields.is_some_and(|fields| fields[8] != 0 || fields[9] != 0) {
+        "clone3's set_tid chooses the child's ids, and no in-guest creation path tracks a \
+         chosen tid"
+    } else if has(CLONE_INTO_CGROUP) || fields.is_some_and(|fields| fields[10] != 0) {
+        "the creation names a cgroup, and no in-guest creation path tracks a cgroup birth"
+    } else if has(libc::CLONE_PIDFD as u64) {
+        "the creation asks for a pidfd, and the in-guest backend does not track a guest's \
+         pidfd for the child it creates"
+    } else if has(libc::CLONE_SETTLS as u64) {
+        "the creation sets the child's TLS, and a copying child's birth runs the runtime on \
+         the thread pointer it inherited"
+    } else if copying && has((libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64) {
+        "a copying vfork child may not carry a child tid output, because the parent would \
+         read its own copy and never see the tid, or the zero the child's exit leaves"
+    } else if flags
+        & (libc::CLONE_NEWNS
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWCGROUP) as u64
+        != 0
+        || has(CLONE_NEWTIME)
+    {
+        "the creation makes a namespace, which the in-guest backend does not track for the \
+         child"
+    } else if flags
+        & (libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_PARENT
+            | libc::CLONE_PTRACE
+            | libc::CLONE_UNTRACED
+            | libc::CLONE_DETACHED) as u64
+        != 0
+        || has(CLONE_IO_FLAG)
+    {
+        "the child would share state with its parent, or take a parent and tracing state, \
+         that a copy-on-write fork does not reproduce"
+    } else if exit_signal != libc::SIGCHLD as u64 {
+        "the creation's exit signal is not SIGCHLD, so Linux treats the child as a clone \
+         child that the backend's own wait would not see"
+    } else if has(libc::CLONE_VM as u64) != has(libc::CLONE_VFORK as u64) {
+        "only CLONE_VM with CLONE_VFORK is a copying vfork: shared memory without the \
+         parent's suspension would let both processes run the runtime in one address space, \
+         and this backend does not track a suspended parent on its own"
+    } else if thread {
+        "the thread creation carries flags the in-guest birth trampoline does not track"
+    } else {
+        "the creation carries flags, or a child stack, that neither a plain fork nor a \
+         copying vfork in this backend reproduces"
+    };
+    Some(creation_refusal(
+        if thread {
+            reverie::UnsupportedOperation::ThreadCreation
+        } else {
+            reverie::UnsupportedOperation::Clone
+        },
+        reason,
+    ))
+}
+
+fn creation_refusal(
+    operation: reverie::UnsupportedOperation,
+    reason: &'static str,
+) -> reverie::UnsupportedRefusal {
+    reverie::UnsupportedRefusal::new(operation, Errno::EOPNOTSUPP, reason)
 }
 
 /// One process creation the guest asked for, as the runtime performed or
@@ -4025,7 +4331,8 @@ pub enum CreationRefusal {
     OutputAliased,
     /// The guest's clone_args changed between the runtime's classification of
     /// the call and its copy (another process sharing that memory), and the
-    /// copy is no longer a plain fork. Nothing was created.
+    /// copy is no longer the creation that was classified. Nothing was
+    /// created.
     ArgumentsChanged,
     /// The child exists, but its pidfd is not a pidfs inode or cannot be
     /// read, so it has no birth identity.
@@ -4360,13 +4667,15 @@ fn guest_keys_deny_runtime_memory(permissions: Option<u32>) -> bool {
     permissions.is_some_and(|pkru| pkru & 0b11 != 0)
 }
 
-/// Fills `record` with the `clone3` arguments that perform the plain-fork
-/// creation `number`/`args` with a `CLONE_PIDFD` output at `pidfd`, and
-/// returns their size. Callers have already accepted the call with
-/// [`is_plain_fork`].
+/// Fills `record` with the `clone3` arguments that perform the creation
+/// `number`/`args` with a `CLONE_PIDFD` output at `pidfd`, and returns their
+/// size. Callers have already classified the call as `kind` with
+/// [`process_creation`], and the copy of a `clone3` record is checked as
+/// that same kind before it runs.
 fn clone3_record_for(
     number: i64,
     args: [u64; 6],
+    kind: ProcessCreation,
     pidfd: u64,
     permissions: Option<u32>,
     record: &mut [u64; CLONE_ARGS_SIZE_LIMIT / 8],
@@ -4419,14 +4728,14 @@ fn clone3_record_for(
             // The copy is what runs, and the guest's memory may have changed
             // since the call was classified (a peer sharing it): check the
             // copy itself before adding the runtime's output.
-            if !clone_args_are_plain_fork(&record[..]) {
+            if clone_args_process_creation(&record[..]) != Some(kind) {
                 return Err(Unperformed::Refused(CreationRefusal::ArgumentsChanged));
             }
             record[0] |= PIDFD;
             record[1] = pidfd;
             return Ok(size);
         }
-        _ => unreachable!("is_plain_fork accepts only fork, vfork, clone and clone3"),
+        _ => unreachable!("process_creation accepts only fork, vfork, clone and clone3"),
     };
     record[..fields.len()].copy_from_slice(&fields);
     Ok(SIZE_VER0)
@@ -4613,12 +4922,13 @@ fn report_creation(hook: PhysicalCreationHook, creation: PhysicalCreation) {
     }
 }
 
-/// Performs a plain-fork creation as clone3 with the runtime's CLONE_PIDFD
-/// output, and reports it to `hook`. Never runs the guest's call another way.
+/// Performs one creation as clone3 with the runtime's CLONE_PIDFD output,
+/// and reports it to `hook`. Never runs the guest's call another way.
 fn reported_creation(
     hook: PhysicalCreationHook,
     number: i64,
     args: [u64; 6],
+    kind: ProcessCreation,
     guest_pkru: Option<&mut Option<u32>>,
 ) -> i64 {
     let permissions = guest_pkru.as_ref().and_then(|value| **value);
@@ -4640,13 +4950,20 @@ fn reported_creation(
     let pidfd_word = pidfd_output as *mut libc::c_int;
     unsafe { pidfd_word.write_volatile(-1) };
     let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
-    let size = match clone3_record_for(number, args, pidfd_output, permissions, &mut record) {
-        Ok(size) if parent_tid_aliases_pidfd(&record) => {
-            let _ = size;
+    let size = match clone3_record_for(
+        number,
+        args,
+        kind,
+        pidfd_output,
+        permissions,
+        &mut record,
+    ) {
+        Ok(built) if parent_tid_aliases_pidfd(&record) => {
+            let _ = built;
             refuse(CreationRefusal::OutputAliased, None);
             unreachable!();
         }
-        Ok(size) => size,
+        Ok(built) => built,
         Err(Unperformed::Failed(errno)) => {
             report_creation(hook, PhysicalCreation::Failed { errno });
             return -i64::from(errno);
@@ -5222,7 +5539,7 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
             Err(Unperformed::Refused(_)) => return -i64::from(libc::EOPNOTSUPP),
         };
         let fields: [u64; 11] = record[..11].try_into().expect("eleven copied words");
-        if clone_args_thread_admission(&fields) != CreationAdmission::ThreadBirth {
+        if clone_args_admission(&fields, size as u64) != CreationAdmission::ThreadBirth {
             return -i64::from(libc::EOPNOTSUPP);
         }
         // Stack 0 keeps the saved guest stack pointer: Linux returns
@@ -5569,7 +5886,7 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
 /// Copy a guest clone3 record into `record`, verify the *copy* is a
 /// [`CreationAdmission::KernelDecides`] shape, and return the
 /// forwarding arguments that name the copy. Every clone3 a ToolHost
-/// path actually forwards — plain fork, thread birth, and the
+/// path actually forwards — process creation, thread birth, and the
 /// deferred KernelDecides shapes on dispatch, inject and
 /// tail_inject — goes from a checked runtime-owned copy, and any
 /// clone3 that reaches the generic forward instead is refused by
@@ -5594,7 +5911,7 @@ fn checked_kernel_decides_clone3(
         Err(Unperformed::Refused(_)) => end_process(),
     };
     let fields: [u64; 11] = record[..11].try_into().expect("eleven copied words");
-    if clone_args_thread_admission(&fields) != CreationAdmission::KernelDecides {
+    if clone_args_admission(&fields, size as u64) != CreationAdmission::KernelDecides {
         end_process();
     }
     Ok([record.as_ptr() as u64, size as u64, 0, 0, 0, 0])
@@ -5605,7 +5922,7 @@ fn checked_kernel_decides_clone3(
 /// EINVAL, so no child can result and no heap quiesce is owed. The
 /// copy carries key 0 and the kernel reads it under the guest's
 /// protection keys, so key denial ends the process as in
-/// `forward_plain_fork`.
+/// `forward_process_creation`.
 fn forward_clone3_kernel_decides(args: [u64; 6], guest_pkru: Option<&mut Option<u32>>) -> i64 {
     let permissions = guest_pkru.as_ref().and_then(|value| **value);
     if guest_keys_deny_runtime_memory(permissions) {
@@ -5624,11 +5941,27 @@ fn forward_clone3_kernel_decides(args: [u64; 6], guest_pkru: Option<&mut Option<
     physical.result
 }
 
-fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Option<u32>>) -> i64 {
-    // The record and the child's slot come first, so the child can claim
-    // its slot from its copy of this memory.
+/// Perform one classified process creation, and return the guest's result.
+/// The kind decides the completion socket, the lifecycle record and the
+/// wait, so a route can't classify a creation one way and wait for it
+/// another.
+fn forward_process_creation(
+    number: i64,
+    args: [u64; 6],
+    kind: ProcessCreation,
+    guest_pkru: Option<&mut Option<u32>>,
+) -> i64 {
+    let hook = CREATION_HOOK.get().copied();
+    // A copying vfork's completion socket, made before the fork on either
+    // creation path (`protect::VforkCompletion`). `None` keeps the
+    // exit-only wait below, and the child then keeps its exec refusal.
+    let completion = (kind == ProcessCreation::CopyingVfork)
+        .then(|| super::protect::vfork_completion_pair(hook.is_some()))
+        .flatten();
+    // The record and the child's slot come before the creation, so the
+    // child can claim its slot from its copy of this memory.
     let recorded = crate::fork::lifecycle_table::begin(
-        if Some(number) == crate::arch::SYS_VFORK {
+        if kind == ProcessCreation::CopyingVfork {
             reverie::provider::lifecycle::CallKind::Vfork
         } else {
             reverie::provider::lifecycle::CallKind::Fork
@@ -5638,76 +5971,77 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
     if let (Some(table), Some((slot, _, _))) = (crate::fork::lifecycle_table::table(), recorded) {
         table.issue_call(slot);
     }
-    let hook = CREATION_HOOK.get().copied();
-    // A vfork's completion socket, made before the fork on either
-    // creation path (`protect::VforkCompletion`). `None` keeps the
-    // exit-only wait below, and the child then keeps its exec refusal.
-    let completion = (Some(number) == crate::arch::SYS_VFORK)
-        .then(|| super::protect::vfork_completion_pair(hook.is_some()))
-        .flatten();
     let result = if let Some(hook) = hook {
-        reported_creation(hook, number, args, guest_pkru)
+        reported_creation(hook, number, args, kind, guest_pkru)
     } else {
-        let permissions = guest_pkru.as_ref().and_then(|value| **value);
-        // A guest clone3 record lives in guest memory: copy it,
-        // re-check the copy, and forward the copy. Forwarding the
-        // guest's own pointer after checking it would let a sibling
-        // thread rewrite the flags (to CLONE_VM|CLONE_VFORK, say)
-        // between the check and the kernel's read, producing a child
-        // that shares the parent's memory — in which the fork-child
-        // reinit would then rewrite the parent's live locks and
-        // counters. The hook path already copies via
-        // `clone3_record_for`; this is the same copy without the
-        // pidfd output. A copy that is no longer a plain fork, or
-        // one the runtime cannot read as Linux would, ends the
-        // process exactly like a refused reported creation: the
-        // guest racing its own arguments gets no other answer.
-        let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
-        let (number, args) = if number == libc::SYS_clone3 {
-            // The runtime's copy carries key 0 and the kernel reads
-            // it under the guest's protection keys (see
-            // `reported_creation`'s ProtectionKeyDenied refusal).
-            if guest_keys_deny_runtime_memory(permissions) {
-                end_process();
-            }
-            match copy_guest_clone_args(args[0], args[1], permissions, &mut record) {
-                Ok(size) if clone_args_are_plain_fork(&record) => {
-                    (number, [record.as_ptr() as u64, size as u64, 0, 0, 0, 0])
+        'creation: {
+            let permissions = guest_pkru.as_ref().and_then(|value| **value);
+            // A guest clone3 record lives in guest memory: copy it,
+            // re-check the copy, and forward the copy. Forwarding the
+            // guest's own pointer after checking it would let a sibling
+            // thread rewrite the flags between the check and the
+            // kernel's read, producing a child that shares the parent's
+            // memory — in which the fork-child reinit would then rewrite the
+            // parent's live locks and counters. The hook path already copies
+            // via `clone3_record_for`; this is the same copy without the pidfd
+            // output. A copy that is no longer the creation
+            // that was classified, or one the runtime cannot read as Linux
+            // would, ends the
+            // process exactly like a refused reported creation: the
+            // guest racing its own arguments gets no other answer.
+            let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
+            let (number, args) = if number == libc::SYS_clone3 {
+                // The runtime's copy carries key 0 and the kernel reads
+                // it under the guest's protection keys (see
+                // `reported_creation`'s ProtectionKeyDenied refusal).
+                if guest_keys_deny_runtime_memory(permissions) {
+                    end_process();
                 }
-                Ok(_) => end_process(),
-                Err(Unperformed::Failed(errno)) => return -i64::from(errno),
-                Err(Unperformed::Refused(_)) => end_process(),
+                match copy_guest_clone_args(args[0], args[1], permissions, &mut record) {
+                    Ok(size) if clone_args_process_creation(&record) == Some(kind) => {
+                        (number, [record.as_ptr() as u64, size as u64, 0, 0, 0, 0])
+                    }
+                    Ok(_) => end_process(),
+                    // The common exit below closes the lifecycle record and
+                    // discards any completion pair, rather than leaving a
+                    // record with a nonzero tail, which earns E2BIG every
+                    // time, to leak what the creation reserved.
+                    Err(Unperformed::Failed(errno)) => {
+                        break 'creation -i64::from(errno);
+                    }
+                    Err(Unperformed::Refused(_)) => end_process(),
+                }
+            } else {
+                (number, args)
+            };
+            // Fork quiescence for the Tool heaps, as in
+            // `reported_creation`: hold their locks across the physical
+            // fork, with no allocation in the window, and release them
+            // immediately on return in both processes.
+            let physical = if Some(number) == crate::arch::SYS_VFORK {
+                // A real vfork child would run the instrumentation callback on the
+                // parent's shared stack. Use a COW fork, and below, preserve
+                // vfork's parent suspension until the child's exec or exit closes
+                // its completion end. Only reachable where the table has fork
+                // (vfork is a clone shape on aarch64 and never takes this branch).
+                let fork_nr = crate::arch::SYS_FORK.expect("vfork exists only beside fork");
+                let quiesce = super::alloc::quiesce_for_fork();
+                let physical =
+                    unsafe { crate::trap::raw_syscall6_with_result(fork_nr, [0; 6], permissions) };
+                drop(quiesce);
+                physical
+            } else {
+                let quiesce = super::alloc::quiesce_for_fork();
+                let physical =
+                    unsafe { crate::trap::raw_syscall6_with_result(number, args, permissions) };
+                drop(quiesce);
+                physical
+            };
+            if let Some(output) = guest_pkru {
+                *output = physical.pkru;
             }
-        } else {
-            (number, args)
-        };
-        // Fork quiescence for the Tool heaps, as in
-        // `reported_creation`: hold their locks across the physical
-        // fork, with no allocation in the window, and release them
-        // immediately on return in both processes.
-        let physical = if Some(number) == crate::arch::SYS_VFORK {
-            // A real vfork child would run the instrumentation callback on the
-            // parent's shared stack. Use a COW fork, and below, preserve
-            // vfork's parent suspension until the child's exec or exit closes
-            // its completion end. Only reachable where the table has fork
-            // (vfork is a clone shape on aarch64 and never takes this branch).
-            let fork_nr = crate::arch::SYS_FORK.expect("vfork exists only beside fork");
-            let quiesce = super::alloc::quiesce_for_fork();
-            let physical =
-                unsafe { crate::trap::raw_syscall6_with_result(fork_nr, [0; 6], permissions) };
-            drop(quiesce);
-            physical
-        } else {
-            let quiesce = super::alloc::quiesce_for_fork();
-            let physical =
-                unsafe { crate::trap::raw_syscall6_with_result(number, args, permissions) };
-            drop(quiesce);
-            physical
-        };
-        if let Some(output) = guest_pkru {
-            *output = physical.pkru;
+            physical.result
         }
-        physical.result
     };
     if result == 0 {
         // The child, a copy-on-write fork: its copy of the paused clock's
@@ -5722,7 +6056,7 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         // keeps only its own vfork's writing end, if it has one.
         super::protect::vfork_completion_in_fork_child(completion.as_ref());
         exec_route::set_copying_vfork_child(
-            Some(number) == crate::arch::SYS_VFORK && completion.is_none(),
+            kind == ProcessCreation::CopyingVfork && completion.is_none(),
         );
     }
     if result < 0
@@ -5730,7 +6064,7 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
     {
         super::protect::discard_vfork_completion(pair);
     }
-    if Some(number) == crate::arch::SYS_VFORK && result > 0 {
+    if kind == ProcessCreation::CopyingVfork && result > 0 {
         // The two waits belong to two different children, and the pair
         // decides which one this is before the fork. A child that had
         // a pair wasn't marked above, so it may exec; its wait returns
@@ -5998,13 +6332,15 @@ fn injected_syscall_guard(
         number == libc::SYS_clone3
         || ((number == libc::SYS_clone || Some(number) == crate::arch::SYS_VFORK)
             && match creation_admission(number, args) {
-                CreationAdmission::PlainFork => false,
+                CreationAdmission::PlainFork | CreationAdmission::CopyingVfork => false,
                 // Admitted thread shapes are performed by the caller's
                 // birth path, never by plain forwarding; with admission
-                // off they refuse here exactly as before W7.
-                CreationAdmission::ThreadBirth | CreationAdmission::KernelDecides => {
-                    !admit_threads
-                }
+                // off they refuse here exactly as before W7. A legacy clone
+                // Linux rejects forwards as it stands, because its register
+                // values can't change under the check and the kernel's
+                // EINVAL is the guest's answer.
+                CreationAdmission::ThreadBirth => !admit_threads,
+                CreationAdmission::KernelDecides => false,
                 CreationAdmission::Unsupported => true,
             })
         // With an armed exec watch the exec forwards to the kernel
@@ -6712,11 +7048,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         ];
 
         refuse_creation_outside_handler(number, self.in_syscall_handler);
-        if is_plain_fork(number, raw_args) {
+        if let Some(kind) = process_creation(number, raw_args) {
             let parent_tid = self.tid;
             let parent_pid = self.pid;
             self.prepare_fork_parent_state();
-            let result = forward_plain_fork(number, raw_args, None);
+            let result = forward_process_creation(number, raw_args, kind, None);
             if result == 0 {
                 let child_tid = raw_pid(libc::SYS_gettid);
                 let child_pid = raw_pid(libc::SYS_getpid);
@@ -6759,14 +7095,14 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             return Errno::from_ret(result as usize).map(|value| value as i64);
         }
 
-        // With admission on, a KernelDecides shape is one Linux itself
-        // rejects: it is forwarded so the guest sees the kernel's
-        // EINVAL, exactly as on dispatch and tail_inject — clone3
-        // from a checked copy below, legacy clone (register values
-        // only, nothing to race) by the ordinary forward. Every
-        // other creation here is the typed refusal.
-        let kernel_decides = self.admit_threads
-            && creation_admission(number, raw_args) == CreationAdmission::KernelDecides;
+        // A KernelDecides shape is one Linux itself rejects, whether or
+        // not this run admits threads: it is forwarded so the guest sees
+        // the kernel's own errno, exactly as on dispatch and tail_inject —
+        // clone3 from a checked copy below, legacy clone (register values
+        // only, nothing to race) by the ordinary forward. Every other
+        // creation here is a refusal by name.
+        let kernel_decides =
+            creation_admission(number, raw_args) == CreationAdmission::KernelDecides;
         if kernel_decides && number == libc::SYS_clone3 {
             let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
             let result =
@@ -6781,43 +7117,32 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             return Errno::from_ret(result as usize).map(|value| value as i64);
         }
         #[cfg(feature = "exec-native-injection")]
-        if (matches!(number, libc::SYS_clone | libc::SYS_clone3)
-            || Some(number) == crate::arch::SYS_VFORK)
+        if !kernel_decides
+            && (matches!(number, libc::SYS_clone | libc::SYS_clone3)
+                || Some(number) == crate::arch::SYS_VFORK)
             && self.native_exec_admitted
         {
             // Admitted route, final-step refusal: admission plumbing is
             // consulted, but no thread is armed yet, so creation still
             // refuses by typed name rather than running unmediated or
-            // crashing. Plain forks (including vfork and fork-shaped
-            // clone/clone3) never reach this arm: `is_plain_fork`
-            // forwards them above, in admitted and unadmitted mode alike.
+            // crashing. The creations the runtime performs never reach
+            // this arm, and neither does a shape Linux itself rejects:
+            // `process_creation` forwards the first above, and the kernel
+            // answers the second.
             self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
                 reverie::UnsupportedOperation::ThreadCreation,
                 Errno::EOPNOTSUPP,
                 "the admitted native exec route does not arm thread creation: \
-                 clone and clone3 that are not plain forks are refused at the \
-                 final step",
+                 clone and clone3 that are not plain forks are refused at the final step",
             ));
-            if let Some(kind) = creation_call_kind(number, raw_args) {
-                crate::fork::lifecycle_table::refused(kind);
-            }
+            record_refused_creation(number, raw_args);
             return Err(Errno::EOPNOTSUPP);
         }
-        // AUTONOMOUS-BOT-IMPLEMENTED
-        if !kernel_decides
-            && (number == libc::SYS_clone
-                || number == libc::SYS_clone3
-                || Some(number) == crate::arch::SYS_VFORK)
-        {
-            // A typed refusal, so the Tool can tell this from a clone that
-            // Linux failed: the in-guest runtime runs one thread of the guest
-            // and has no thread or vfork-child creation to forward.
-            self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
-                reverie::UnsupportedOperation::ThreadCreation,
-                Errno::EOPNOTSUPP,
-                "the in-guest backend cannot create a thread or a vfork child: \
-                 clone, clone3 and vfork other than a plain fork are not forwarded",
-            ));
+        if let Some(refusal) = unsupported_creation_refusal(number, raw_args, self.admit_threads) {
+            // A typed refusal by name, so the Tool can tell this from a
+            // clone that Linux failed, and can say which part of the
+            // creation the backend doesn't track.
+            self.unsupported_refusal = Some(refusal);
             const MESSAGE: &[u8] = b"reverie-liteinst: clone injection requires ptrace fallback\n";
             unsafe {
                 let _ = raw_syscall6(
@@ -6832,9 +7157,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                     ],
                 );
             }
-            if let Some(kind) = creation_call_kind(number, raw_args) {
-                crate::fork::lifecycle_table::refused(kind);
-            }
+            record_refused_creation(number, raw_args);
             return Err(Errno::EOPNOTSUPP);
         }
         if let Some(refusal) = copying_vfork_exec_refusal(number) {
@@ -7124,11 +7447,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         // callback's counted output cut. Result guards below are syscall errno
         // outcomes, not a second tail operation.
         reverie::observe_tail_start(self.tid, tail_number);
-        if is_plain_fork(number, args) {
+        if let Some(kind) = process_creation(number, args) {
             let parent_tid = self.tid;
             let parent_pid = self.pid;
             self.prepare_fork_parent_state();
-            let result = forward_plain_fork(number, args, None);
+            let result = forward_process_creation(number, args, kind, None);
             if result == 0 {
                 self.tail.set_fork_child(
                     parent_tid,
@@ -7188,7 +7511,6 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 None => self.tail.set_result(-i64::from(libc::EOPNOTSUPP)),
             }
         } else if number == libc::SYS_clone3
-            && self.admit_threads
             && creation_admission(number, args) == CreationAdmission::KernelDecides
         {
             // Deferred to the kernel from a checked copy, as on
@@ -7205,6 +7527,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                     Err(result) => result,
                 };
             self.tail.set_result(result);
+        } else if let Some(refusal) = unsupported_creation_refusal(number, args, self.admit_threads)
+        {
+            record_refused_creation(number, args);
+            self.event.unsupported_refusal = Some(refusal);
+            self.tail.set_result(-i64::from(refusal.errno.into_raw()));
         } else if let Some(refusal) = guest_perf_events_prctl_refusal(number, args) {
             // Named refusal rides on the event, as for exec above.
             self.event.unsupported_refusal = Some(refusal);
@@ -10965,39 +11292,47 @@ mod process_owner_tests {
         fields[5] = 0x1000;
         fields[6] = 0x8000;
         assert_eq!(
-            clone_args_thread_admission(&fields),
+            clone_args_admission(&fields, 88),
             CreationAdmission::ThreadBirth
         );
         fields[5] = 0;
         fields[6] = 0;
         assert_eq!(
-            clone_args_thread_admission(&fields),
+            clone_args_admission(&fields, 88),
             CreationAdmission::ThreadBirth,
             "stack-less clone3 thread returns on the parent's stack"
         );
         fields[6] = 0x8000;
         assert_eq!(
-            clone_args_thread_admission(&fields),
+            clone_args_admission(&fields, 88),
             CreationAdmission::KernelDecides,
             "stack_size without stack is the kernel's EINVAL"
         );
         fields[5] = 0x1000;
         fields[6] = 0;
         assert_eq!(
-            clone_args_thread_admission(&fields),
+            clone_args_admission(&fields, 88),
             CreationAdmission::KernelDecides,
             "stack without stack_size is the kernel's EINVAL"
         );
         fields[6] = 0x8000;
-        fields[8] = 1;
+        fields[8] = 0x4000;
+        fields[9] = 1;
         assert_eq!(
-            clone_args_thread_admission(&fields),
-            CreationAdmission::Unsupported
+            clone_args_admission(&fields, 88),
+            CreationAdmission::Unsupported,
+            "a chosen tid is a named refusal"
+        );
+        fields[9] = 0;
+        assert_eq!(
+            clone_args_admission(&fields, 88),
+            CreationAdmission::KernelDecides,
+            "a set_tid address with no count is the kernel's EINVAL, not a chosen tid"
         );
         fields[8] = 0;
         fields[4] = libc::SIGCHLD as u64;
         assert_eq!(
-            clone_args_thread_admission(&fields),
+            clone_args_admission(&fields, 88),
             CreationAdmission::KernelDecides,
             "a thread exit signal is the kernel's EINVAL"
         );
@@ -13377,7 +13712,7 @@ mod process_owner_tests {
     /// Real-wiring heap witness: a sibling thread holds the Tool
     /// heap lock directly (not through the quiesce under test)
     /// while the main thread performs a REAL plain fork through
-    /// `forward_plain_fork` and runs `finish_fork_child` in the
+    /// `forward_process_creation` and runs `finish_fork_child` in the
     /// child, which then allocates from the Tool heap. The sibling
     /// holds past the forker's entry and then keeps re-acquiring
     /// the lock, so a fork taken without the quiesce — or one
@@ -13526,7 +13861,8 @@ mod process_owner_tests {
             }
             let mut call = event(number, [0; 6]);
             entered.store(true, Ordering::Release);
-            let result = forward_plain_fork(number, [0; 6], None);
+            let kind = process_creation(number, [0; 6]).expect("fork or vfork");
+            let result = forward_process_creation(number, [0; 6], kind, None);
             if result == 0 {
                 // Fork child: the sibling and its held guard do not
                 // exist here. Run the real child finish, then prove
@@ -13573,7 +13909,7 @@ mod process_owner_tests {
                 // SAFETY: _exit avoids inherited atexit state.
                 unsafe { libc::_exit(if ok { 0 } else { 71 }) };
             }
-            assert!(result > 0, "forward_plain_fork failed with {result}");
+            assert!(result > 0, "forward_process_creation failed with {result}");
             // SAFETY: closing the parent's write end so the read
             // side sees EOF when the child exits.
             unsafe { libc::close(pipe_fds[1]) };
@@ -15745,7 +16081,7 @@ mod process_owner_tests {
         // clone syscall of the attempt in progress:
         // checked_kernel_decides_clone3 guest-key/checked-copy/
         // parity/refusal exits (host.rs 4718-4735);
-        // forward_plain_fork key/copy/shape/refusal exits
+        // forward_process_creation key/copy/shape/refusal exits
         // before raw_syscall6 (4759-4797, unhooked branch only);
         // forward_clone3_kernel_decides guest-key exit
         // (4741-4757); tail_inject classification/copy fatals
@@ -15757,7 +16093,7 @@ mod process_owner_tests {
         // Setup/lifecycle fatals with no creation in flight.
         // Complimentary claim over the current reachable call
         // graph: after a positive raw clone result, the leader
-        // runs forward_plain_fork's post-clone lines (4815-4823:
+        // runs forward_process_creation's post-clone lines (4815-4823:
         // drop quiesce guard, record guest pkru, return the
         // result; the vfork waitid branch at 4824+ is not taken
         // for a plain fork), tail_inject's plain-fork arm
@@ -17091,16 +17427,24 @@ mod tests {
         assert!(fields.len() == 5 || fields[5].starts_with('['), "{line}");
     }
 
-    /// The copied clone3 record is checked as a plain fork itself: a copy that
-    /// asks for CLONE_PIDFD, CLONE_FILES, a stack, another exit signal or a
-    /// set_tid is not, whatever the earlier classification saw.
+    /// The copied clone3 record is checked as the creation it was classified
+    /// as: a copy that asks for CLONE_PIDFD, CLONE_FILES, a stack, another
+    /// exit signal or a set_tid isn't a plain fork, whatever the earlier
+    /// classification saw, and neither is `posix_spawn`'s shape, which this
+    /// classifier doesn't admit yet.
     #[test]
     fn a_copied_clone3_record_must_still_be_a_plain_fork() {
         let mut plain = [0_u64; 11];
         plain[4] = libc::SIGCHLD as u64;
-        assert!(clone_args_are_plain_fork(&plain));
+        assert_eq!(
+            clone_args_process_creation(&plain),
+            Some(ProcessCreation::Fork)
+        );
         plain[0] = libc::CLONE_PARENT_SETTID as u64 | libc::CLONE_CHILD_SETTID as u64;
-        assert!(clone_args_are_plain_fork(&plain));
+        assert_eq!(
+            clone_args_process_creation(&plain),
+            Some(ProcessCreation::Fork)
+        );
         for (field, value) in [
             (0, libc::CLONE_PIDFD as u64),
             (0, libc::CLONE_FILES as u64),
@@ -17118,25 +17462,37 @@ mod tests {
             } else {
                 changed[field] = value;
             }
-            assert!(!clone_args_are_plain_fork(&changed), "{field} {value:#x}");
+            assert_eq!(
+                clone_args_process_creation(&changed),
+                None,
+                "{field} {value:#x}"
+            );
         }
+        let mut spawn = [0_u64; 11];
+        spawn[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+        spawn[4] = libc::SIGCHLD as u64;
+        spawn[5] = 0x10000;
+        spawn[6] = 0x9000;
+        assert_eq!(clone_args_process_creation(&spawn), None);
     }
 
-    /// The injected path classifies exactly the plain forks for forwarding:
-    /// fork and vfork always (by syscall number alone), a legacy clone only
-    /// with exit signal SIGCHLD, the TID-output flags and no stack, and a
-    /// clone3 only from a plain-fork record. Each accepted clone or clone3
-    /// shape has a one-flag twin that is not a plain fork. Only the
-    /// classification is checked here: forwarding a plain fork from a test
+    /// The injected path classifies exactly the creations it performs: fork
+    /// and vfork always (by syscall number alone), and a legacy clone or a
+    /// clone3 only in the plain-fork subset. `posix_spawn`'s shape is
+    /// classified for a named refusal here, not for forwarding. Only the
+    /// classification is checked here: forwarding a creation from a test
     /// would fork the test process.
     #[test]
-    fn injected_creation_classifies_only_plain_forks_for_forwarding() {
+    fn injected_creation_classifies_only_the_creations_it_performs() {
         let sigchld = libc::SIGCHLD as u64;
         if let Some(fork) = crate::arch::SYS_FORK {
-            assert!(is_plain_fork(fork, [0; 6]));
+            assert_eq!(process_creation(fork, [0; 6]), Some(ProcessCreation::Fork));
         }
         if let Some(vfork) = crate::arch::SYS_VFORK {
-            assert!(is_plain_fork(vfork, [0; 6]));
+            assert_eq!(
+                process_creation(vfork, [0; 6]),
+                Some(ProcessCreation::CopyingVfork)
+            );
         }
         let all_tid_outputs = (libc::CLONE_CHILD_CLEARTID
             | libc::CLONE_CHILD_SETTID
@@ -17149,8 +17505,9 @@ mod tests {
             all_tid_outputs,
         ];
         for flags in tid_outputs {
-            assert!(
-                is_plain_fork(libc::SYS_clone, [sigchld | flags, 0, 0, 0, 0, 0]),
+            assert_eq!(
+                process_creation(libc::SYS_clone, [sigchld | flags, 0, 0, 0, 0, 0]),
+                Some(ProcessCreation::Fork),
                 "{flags:#x}"
             );
             // The one-flag twins: shared memory, a TLS, a vfork, shared
@@ -17162,19 +17519,21 @@ mod tests {
                 (libc::CLONE_FILES as u64, 0),
                 (0, 0x1000),
             ] {
-                assert!(
-                    !is_plain_fork(
+                assert_eq!(
+                    process_creation(
                         libc::SYS_clone,
                         [sigchld | flags | extra, stack, 0, 0, 0, 0]
                     ),
+                    None,
                     "{flags:#x} {extra:#x} {stack:#x}"
                 );
             }
-            assert!(
-                !is_plain_fork(
+            assert_eq!(
+                process_creation(
                     libc::SYS_clone,
                     [libc::SIGUSR1 as u64 | flags, 0, 0, 0, 0, 0]
                 ),
+                None,
                 "{flags:#x}"
             );
         }
@@ -17184,43 +17543,60 @@ mod tests {
             | libc::CLONE_FILES
             | libc::CLONE_SIGHAND
             | libc::CLONE_THREAD) as u64;
-        assert!(!is_plain_fork(
-            libc::SYS_clone,
-            [thread, 0x1000, 0, 0, 0, 0]
-        ));
+        assert_eq!(
+            process_creation(libc::SYS_clone, [thread, 0x1000, 0, 0, 0, 0]),
+            None
+        );
         let spawn = (libc::CLONE_VFORK | libc::CLONE_VM) as u64 | sigchld;
-        assert!(!is_plain_fork(libc::SYS_clone, [spawn, 0x1000, 0, 0, 0, 0]));
+        assert_eq!(
+            process_creation(libc::SYS_clone, [spawn, 0x1000, 0, 0, 0, 0]),
+            None,
+            "posix_spawn's shape isn't admitted by the classifier"
+        );
+        assert_eq!(
+            process_creation(libc::SYS_clone, [spawn, 0, 0, 0, 0, 0]),
+            None
+        );
         // clone3 reads its record from this process's memory.
         let mut plain = [0_u64; 11];
         plain[4] = sigchld;
         let mut shared = plain;
         shared[0] = libc::CLONE_VM as u64;
-        assert!(is_plain_fork(
-            libc::SYS_clone3,
-            [plain.as_mut_ptr() as u64, 88, 0, 0, 0, 0]
-        ));
-        assert!(!is_plain_fork(
-            libc::SYS_clone3,
-            [shared.as_mut_ptr() as u64, 88, 0, 0, 0, 0]
-        ));
+        assert_eq!(
+            process_creation(
+                libc::SYS_clone3,
+                [plain.as_mut_ptr() as u64, 88, 0, 0, 0, 0]
+            ),
+            Some(ProcessCreation::Fork)
+        );
+        assert_eq!(
+            process_creation(
+                libc::SYS_clone3,
+                [shared.as_mut_ptr() as u64, 88, 0, 0, 0, 0]
+            ),
+            None
+        );
         // A record shorter than CLONE_ARGS_SIZE_VER0 is not read at all.
-        assert!(!is_plain_fork(
-            libc::SYS_clone3,
-            [plain.as_mut_ptr() as u64, 63, 0, 0, 0, 0]
-        ));
-        assert!(!is_plain_fork(libc::SYS_getpid, [0; 6]));
+        assert_eq!(
+            process_creation(
+                libc::SYS_clone3,
+                [plain.as_mut_ptr() as u64, 63, 0, 0, 0, 0]
+            ),
+            None
+        );
+        assert_eq!(process_creation(libc::SYS_getpid, [0; 6]), None);
     }
 
     /// With thread admission off and no admitted native exec route, the
-    /// injected path refuses every creation that is not a plain fork with the
-    /// typed ThreadCreation and EOPNOTSUPP: a thread, posix_spawn's
-    /// CLONE_VFORK | CLONE_VM shape, and a shared-memory clone3. No creation
-    /// reaches the kernel; the refusal writes its fixed stderr notice. Plain
-    /// forks are classified for forwarding instead
-    /// (`injected_creation_classifies_only_plain_forks_for_forwarding`), so this path alone
-    /// does not keep forks refused.
+    /// injected path refuses a creation it won't perform by name, with
+    /// EOPNOTSUPP: a thread this run doesn't admit, `posix_spawn`'s shape,
+    /// which the classifier doesn't admit yet, and a shared-memory clone3.
+    /// No creation reaches the kernel. The creations the runtime does
+    /// perform are classified for forwarding instead
+    /// (`injected_creation_classifies_only_the_creations_it_performs`), so
+    /// this path alone doesn't keep them refused.
     #[test]
-    fn injected_non_plain_creation_is_a_typed_thread_creation_refusal() {
+    fn injected_creation_it_wont_perform_is_a_typed_refusal_by_name() {
         use std::future::Future;
         use std::io::Write;
         use std::task::Context;
@@ -17252,23 +17628,36 @@ mod tests {
         shared[0] = libc::CLONE_VM as u64;
         shared[4] = libc::SIGCHLD as u64;
         let calls = [
-            (libc::SYS_clone, Sysno::clone, [thread, 0x1000, 0, 0, 0, 0]),
-            (libc::SYS_clone, Sysno::clone, [spawn, 0x1000, 0, 0, 0, 0]),
+            (
+                libc::SYS_clone,
+                Sysno::clone,
+                [thread, 0x1000, 0, 0, 0, 0],
+                reverie::UnsupportedOperation::ThreadCreation,
+                "does not admit guest threads",
+            ),
+            (
+                libc::SYS_clone,
+                Sysno::clone,
+                [spawn, 0x1000, 0, 0, 0, 0],
+                reverie::UnsupportedOperation::Clone,
+                "neither a plain fork nor a copying vfork",
+            ),
             (
                 libc::SYS_clone3,
                 Sysno::clone3,
                 [shared.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                reverie::UnsupportedOperation::Clone,
+                "only CLONE_VM with CLONE_VFORK",
             ),
         ];
         // The twin: the plain-fork shape of the same call is classified for
         // forwarding, not refused. It is not injected here, because that
         // would fork the test process.
-        assert!(is_plain_fork(
-            libc::SYS_clone,
-            [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
-        ));
-        for (number, sysno, args) in calls {
-            assert!(!is_plain_fork(number, args), "{number}");
+        assert_eq!(
+            process_creation(libc::SYS_clone, [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]),
+            Some(ProcessCreation::Fork)
+        );
+        for (number, sysno, args, operation, name) in calls {
             let mut event = SyscallEvent {
                 number,
                 args,
@@ -17328,16 +17717,10 @@ mod tests {
                 future.as_mut().poll(&mut context)
             };
             assert_eq!(result, Poll::Ready(Err(Errno::EOPNOTSUPP)), "{number}");
-            assert_eq!(
-                guest.unsupported_refusal.take(),
-                Some(reverie::UnsupportedRefusal::new(
-                    reverie::UnsupportedOperation::ThreadCreation,
-                    Errno::EOPNOTSUPP,
-                    "the in-guest backend cannot create a thread or a vfork child: \
-                     clone, clone3 and vfork other than a plain fork are not forwarded",
-                )),
-                "{number}"
-            );
+            let refusal = guest.unsupported_refusal.take().expect("a refusal by name");
+            assert_eq!(refusal.operation, operation, "{number}");
+            assert_eq!(refusal.errno, Errno::EOPNOTSUPP, "{number}");
+            assert!(refusal.diagnostic.contains(name), "{number}: {refusal:?}");
             assert_eq!(guest.injected_syscalls, 1, "{number}");
             assert!(!tail.ending(), "{number}");
         }
@@ -17739,6 +18122,10 @@ mod tests {
             plain[4] = libc::SIGCHLD as u64;
             let mut spawn = plain;
             spawn[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            // Glibc's child runs on a stack of its own, and that stack
+            // is what the injected case below turns on.
+            spawn[5] = 0x10000;
+            spawn[6] = 0x9000;
             (thread, plain, spawn)
         }
 
@@ -17825,7 +18212,9 @@ mod tests {
 
         #[test]
         fn injected_clone3_records_what_it_asked_for() {
+            use reverie::provider::lifecycle::CallClose;
             use reverie::provider::lifecycle::CallKind;
+            use reverie::provider::lifecycle::RefusalReason;
             with_lifecycle_table(
                 "guest::host::tests::tail_start_route_tests::injected_clone3_records_what_it_asked_for",
                 "REVERIE_INGUEST_CLONE3_INJECT",
@@ -17834,6 +18223,9 @@ mod tests {
                     // A plain clone3 forwards and would fork this child, so
                     // the process case shares memory instead. It still
                     // isn't a thread, which is what the old record claimed.
+                    // `posix_spawn`'s shape isn't admitted yet, and its
+                    // refusal still has to record exactly the call it asked
+                    // for: one vfork record, not a thread and not two.
                     let mut shared = plain;
                     shared[0] = libc::CLONE_VM as u64;
                     let rpc = perf_reporting_rpc();
@@ -17874,10 +18266,18 @@ mod tests {
                         };
                         assert_eq!(result, Poll::Ready(Err(Errno::EOPNOTSUPP)));
                     }
-                    assert_refusal_kinds(
-                        table,
-                        &[CallKind::Thread, CallKind::Fork, CallKind::Vfork],
-                    );
+                    assert_eq!(table.used().1, 3, "one record per call");
+                    for (slot, kind) in [CallKind::Thread, CallKind::Fork, CallKind::Vfork]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        assert_eq!(table.call(slot as u64).map(|call| call.1), Some(kind));
+                        assert_eq!(
+                            table.call_close(slot as u64),
+                            Some(CallClose::Refused(RefusalReason::NotSupported)),
+                            "call {slot}"
+                        );
+                    }
                 },
             );
         }

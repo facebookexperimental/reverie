@@ -465,3 +465,165 @@ fn a_full_descriptor_table_keeps_the_exit_wait_and_the_named_refusal() {
         },
     );
 }
+
+/// Every part of a creation the backend doesn't track is refused by its own
+/// name, and every shape Linux itself rejects keeps Linux's errno. The
+/// shapes are the ones this host's kernel was probed with, so a refusal here
+/// isn't covering a call Linux would have refused anyway.
+#[test]
+fn spawn_neighbours_are_refused_by_name_and_linuxs_own_shapes_keep_its_errno() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            spawn_neighbours_are_refused_by_name_and_linuxs_own_shapes_keep_its_errno
+        ),
+        || {
+            let (host, _peer) = host();
+            let vfork = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            let mut record = [0_u64; 11];
+            let mut clone3 = |host: &Host, fields: [u64; 11]| {
+                record = fields;
+                *LAST_REFUSAL.lock().unwrap() = None;
+                dispatch(
+                    host,
+                    libc::SYS_clone3,
+                    [record.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                )
+            };
+            let spawn_record = |flags: u64| {
+                let mut fields = [0_u64; 11];
+                fields[0] = flags;
+                fields[4] = 17;
+                fields[5] = 0x10000;
+                fields[6] = 0x9000;
+                fields
+            };
+            let mut named = |fields: [u64; 11], name: &str| {
+                assert_eq!(
+                    clone3(&host, fields),
+                    -i64::from(libc::EOPNOTSUPP),
+                    "{name}"
+                );
+                let diagnostic = LAST_REFUSAL.lock().unwrap().expect(name);
+                assert!(
+                    diagnostic.contains(name),
+                    "wanted {name:?}, got {diagnostic:?}"
+                );
+            };
+            named(spawn_record(vfork | libc::CLONE_SETTLS as u64), "TLS");
+            named(
+                spawn_record(vfork | libc::CLONE_CHILD_SETTID as u64),
+                "child tid output",
+            );
+            named(
+                spawn_record(vfork | libc::CLONE_CHILD_CLEARTID as u64),
+                "child tid output",
+            );
+            named(spawn_record(vfork | libc::CLONE_PIDFD as u64), "pidfd");
+            named(spawn_record(vfork | libc::CLONE_NEWNS as u64), "namespace");
+            named(
+                spawn_record(vfork | libc::CLONE_FILES as u64),
+                "share state",
+            );
+            named(spawn_record(vfork | CLONE_INTO_CGROUP), "cgroup");
+            named(spawn_record(libc::CLONE_VM as u64), "only CLONE_VM");
+            named(spawn_record(libc::CLONE_VFORK as u64), "only CLONE_VM");
+            let mut fields = spawn_record(vfork);
+            fields[8] = 0x4000;
+            fields[9] = 1;
+            named(fields, "set_tid");
+            let mut fields = spawn_record(vfork);
+            fields[10] = 3;
+            named(fields, "cgroup");
+            let mut fields = spawn_record(vfork);
+            fields[4] = 0;
+            named(fields, "exit signal is not SIGCHLD");
+            // The shape itself, which the classifier doesn't admit yet.
+            // Its neighbours keep their own names above, so admitting it
+            // later can't quietly take one of them with it.
+            named(spawn_record(vfork), "neither a plain fork nor a copying vfork");
+            named(spawn_record(0), "neither a plain fork nor a copying vfork");
+
+            // An unknown flag is refused by name before any other rule,
+            // because this host's kernel creates a child for bit 34
+            // without an exit signal and for bit 35. The shapes below
+            // include ones Linux would refuse for another reason and
+            // one carrying a set_tid, and the name is the flag's in
+            // every case.
+            let mut fields = spawn_record(1_u64 << 34);
+            fields[4] = 0;
+            fields[5] = 0;
+            fields[6] = 0;
+            named(fields, "flag this backend doesn't know");
+            named(spawn_record(1_u64 << 35), "flag this backend doesn't know");
+            named(spawn_record(0x40), "flag this backend doesn't know");
+            named(
+                spawn_record(vfork | libc::CLONE_THREAD as u64 | (1_u64 << 34)),
+                "flag this backend doesn't know",
+            );
+            let mut fields = spawn_record(vfork | (1_u64 << 40));
+            fields[8] = 0x4000;
+            fields[9] = 1;
+            named(fields, "flag this backend doesn't know");
+
+            // Linux's own, from the checked copy. Thread admission is off in
+            // this host, which used to turn every one of these into
+            // EOPNOTSUPP.
+            let mut linux = |fields: [u64; 11], what: &str| {
+                assert_eq!(clone3(&host, fields), -i64::from(libc::EINVAL), "{what}");
+                assert!(LAST_REFUSAL.lock().unwrap().is_none(), "{what}");
+            };
+            let mut fields = spawn_record(vfork);
+            fields[6] = 0;
+            linux(fields, "a stack with no size");
+            let mut fields = spawn_record(vfork);
+            fields[4] = 65;
+            linux(fields, "an exit signal above 64");
+            linux(
+                spawn_record(vfork | libc::CLONE_DETACHED as u64),
+                "CLONE_DETACHED in clone3",
+            );
+            linux(
+                spawn_record(vfork | (libc::CLONE_THREAD | libc::CLONE_SIGHAND) as u64),
+                "an exit signal on a thread",
+            );
+            let mut fields = spawn_record(vfork);
+            fields[8] = 0x4000;
+            linux(fields, "a set_tid address with no count");
+            let mut fields = spawn_record(vfork);
+            fields[5] = 1_u64 << 56;
+            linux(fields, "a stack past either paging mode");
+            linux(
+                spawn_record(
+                    (libc::CLONE_THREAD | libc::CLONE_SIGHAND | libc::CLONE_VM) as u64
+                        | CLONE_CLEAR_SIGHAND,
+                ),
+                "shared handlers cleared at once",
+            );
+
+            // Legacy clone carries registers only, so the same rules reach
+            // the kernel as the guest gave them.
+            for (flags, what) in [
+                (
+                    (libc::CLONE_NEWNS | libc::CLONE_FS) as u64 | 17,
+                    "a new mount namespace with shared fs",
+                ),
+                (
+                    (libc::CLONE_SIGHAND | libc::CLONE_VFORK) as u64 | 17,
+                    "shared signal handlers without shared memory",
+                ),
+                (
+                    (libc::CLONE_PIDFD | libc::CLONE_PARENT_SETTID) as u64 | 17,
+                    "a pidfd where the parent's tid goes",
+                ),
+            ] {
+                *LAST_REFUSAL.lock().unwrap() = None;
+                assert_eq!(
+                    dispatch(&host, libc::SYS_clone, [flags, 0, 0x4000, 0, 0, 0]),
+                    -i64::from(libc::EINVAL),
+                    "{what}"
+                );
+                assert!(LAST_REFUSAL.lock().unwrap().is_none(), "{what}");
+            }
+        },
+    );
+}
