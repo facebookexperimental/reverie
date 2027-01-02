@@ -67,6 +67,9 @@ directly.
   handled when the call has ended by itself. On Linux the handler runs at once,
   and the call fails with `EINTR` or starts again.
 - Signals from one process to another. LinuxEmu refuses to send them.
+- Sleeping on a CPU clock. `clock_nanosleep` fails with `EOPNOTSUPP` there. The
+  CPU time a guest reads is what its own system calls add up to, and that
+  stands still while it sleeps.
 - More than 1 GiB of memory for a process. A program can map about 800 MiB of
   it.
 - A stack of more than 64 MiB. A limit above that is refused.

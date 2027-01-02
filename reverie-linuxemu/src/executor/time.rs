@@ -279,6 +279,22 @@ fn logical_sleep<
     0
 }
 
+/// Whether `clock` is a CPU clock that a standalone run keeps for its guests.
+/// It reads the caller's own counter, never the run's clock: a sleep moves
+/// that one by seconds the guest didn't spend, and another process's calls
+/// move it too. The host's counter would be this process's, with every guest
+/// in it.
+fn is_guests_cpu_clock<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    clock: libc::clockid_t,
+) -> bool {
+    state.extension_table.identity().is_some()
+        && matches!(
+            clock,
+            libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID
+        )
+}
+
 pub(super) fn nanosleep<
     M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
@@ -305,11 +321,15 @@ pub(super) fn clock_nanosleep<
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
+    // Linux sleeps on the process CPU clock. Here that clock only moves with
+    // the guest's own calls, so nobody can wait for it. Such a sleep answers
+    // EOPNOTSUPP with no refusal recorded, which is a named gap rather than a
+    // claim that Linux refuses it too.
+    if is_guests_cpu_clock(state, clock_id) {
+        return negative_errno(libc::EOPNOTSUPP);
+    }
     if state.extension_table.has_logical_clock() {
-        // Linux also sleeps on the process CPU clock and TAI. This
-        // backend doesn't, so those sleeps answer EOPNOTSUPP with no
-        // refusal recorded, which is a named gap rather than a
-        // claim that Linux refuses them too.
+        // Sleeping on TAI is a gap of the same kind.
         if !matches!(
             clock_id,
             libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME
@@ -413,16 +433,7 @@ pub(super) fn clock_gettime<
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
-    // The CPU clocks read the caller's own counter, never the run's
-    // clock: a sleep moves that one by seconds the guest didn't spend,
-    // and another process's calls move it too. The host's counter would
-    // be this process's, with every guest in it.
-    if state.extension_table.identity().is_some()
-        && matches!(
-            clock_id,
-            libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID
-        )
-    {
+    if is_guests_cpu_clock(state, clock_id) {
         let (thread, process, _) = state
             .task_lifecycle
             .lock()

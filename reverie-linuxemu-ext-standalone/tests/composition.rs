@@ -1232,6 +1232,22 @@ fn a_run_with_the_hosts_clock_reads_it_and_sleeps() {
     };
     let first = cpu_time();
     assert_eq!(cpu_time() - first, 4_000_000);
+
+    // That account stands still while the guest sleeps, so nobody can sleep
+    // until it reaches a time. The host's CPU clock is another one. It would
+    // say at once that it's past zero.
+    memory.write_raw(0x900, &[0; 16]).unwrap();
+    for clock in [
+        libc::CLOCK_PROCESS_CPUTIME_ID,
+        libc::CLOCK_THREAD_CPUTIME_ID,
+    ] {
+        for flags in [libc::TIMER_ABSTIME, 0] {
+            let args = [clock as u64, flags as u64, 0x900, 0, 0, 0];
+            let (result, refusal) = call(&mut executor, &memory, libc::SYS_clock_nanosleep, args);
+            assert_eq!(result, -i64::from(libc::EOPNOTSUPP), "{clock} {flags}");
+            assert!(refusal.is_none(), "{clock} {flags}: {refusal:?}");
+        }
+    }
 }
 
 /// No reap, no children time, and a child this fixture forked,
