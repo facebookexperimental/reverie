@@ -694,6 +694,49 @@ mod tests {
             "twice is still once"
         );
     }
+    #[test]
+    fn a_peer_takes_the_exiting_threads_status() {
+        let t = LifecycleTable::new(4, 4);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        let thread = t.reserve_thread(key(0, 0), 0).unwrap();
+        t.claim_task(thread, 100);
+        t.mark_with(0, 1, Some(ExitStatus::Exited(42)));
+        super::finish_run(&t);
+        assert_eq!(
+            t.task_full(thread).unwrap().4,
+            Some(TaskClose::GroupExit(ExitStatus::Exited(42)))
+        );
+    }
+    #[test]
+    fn a_refused_call_closes_unissued_with_its_reason() {
+        let t = LifecycleTable::new(4, 4);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        for (n, kind) in [CallKind::Vfork, CallKind::Thread, CallKind::Exec]
+            .into_iter()
+            .enumerate()
+        {
+            let call = t.open_call(key(0, n as u64), kind, None).unwrap();
+            assert!(t.close_call(
+                call,
+                CallClose::Refused(reverie::provider::lifecycle::RefusalReason::NotSupported)
+            ));
+            assert_eq!(
+                t.call_key(call),
+                Some((key(0, n as u64), false)),
+                "a refused call never issued"
+            );
+            assert_eq!(
+                t.call_close(call),
+                Some(CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotSupported
+                ))
+            );
+            assert!(!t.close_call(call, CallClose::CallerGone));
+        }
+        assert!(t.gaps().is_empty());
+    }
 }
 
 #[cfg(test)]

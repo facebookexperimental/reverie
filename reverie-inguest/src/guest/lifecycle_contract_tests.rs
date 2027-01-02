@@ -751,9 +751,10 @@ fn mode_from_name(name: &str) -> Option<Mode> {
     Mode::ALL.into_iter().find(|mode| mode.name() == name)
 }
 
-/// What the table shows for a fork and an exit driven through the real
-/// dispatch, in a subprocess because the scenario ends it. The table
-/// lives in shared memory, so the child claims its own slot.
+/// What the table shows for a fork driven through the real dispatch, in a
+/// subprocess because the scenario ends it with a raw exit that never
+/// enters dispatch, so this proves no exits. The table lives in shared
+/// memory, so the child claims its own slot.
 #[test]
 fn the_table_records_a_fork() {
     use crate::fork::lifecycle_table::*;
