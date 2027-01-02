@@ -56,6 +56,15 @@ const PAGE: u64 = 4096;
 /// reports.
 pub(crate) const PMD_SIZE: u64 = 2 << 20;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once, in `map_in_reservation` on this thread, after the probe
+    /// gives its window back and before it maps the file there: the moment
+    /// another thread's mapping may take that window.
+    static WINDOW_GIVEN_BACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(u64, u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where a probe's mapping goes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Placement {
@@ -117,7 +126,8 @@ pub(crate) fn probe(
                 prot,
                 kind | libc::MAP_FIXED_NOREPLACE,
                 offset,
-            )?;
+            )
+            .ok()?;
             let held = Held::mapping(mapped, length);
             if mapped != address {
                 // A kernel before 4.17 takes MAP_FIXED_NOREPLACE as a hint.
@@ -145,7 +155,7 @@ pub(crate) fn probe(
 
 /// Maps `length` bytes of `file` from the page-aligned file offset `offset`
 /// at `address` with protection `prot` and `flags`, and answers the address
-/// the kernel returned.
+/// the kernel returned, or the errno it refused with.
 fn map_file(
     file: &std::fs::File,
     address: u64,
@@ -153,7 +163,7 @@ fn map_file(
     prot: u8,
     flags: libc::c_int,
     offset: u64,
-) -> Option<u64> {
+) -> Result<u64, libc::c_int> {
     // SAFETY: the caller passes MAP_FIXED_NOREPLACE, which never replaces a
     // mapping; the result is checked.
     let mapped = unsafe {
@@ -167,7 +177,13 @@ fn map_file(
             offset,
         )
     };
-    (mapped != -1).then_some(mapped as u64)
+    if mapped == -1 {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    } else {
+        Ok(mapped as u64)
+    }
 }
 
 /// Maps `length` bytes of `file` from the page-aligned file offset `offset`
@@ -176,7 +192,12 @@ fn map_file(
 /// second page, or at the first address in it whose offset within a
 /// PMD-sized block is `residue`, a multiple of the page size. Answers what
 /// the probe holds then, which holds the window only where the file was
-/// mapped there, or `None` where it holds nothing.
+/// mapped there, or `None` where it holds nothing. Another thread's
+/// mapping may take the window between the probe giving it back and
+/// mapping the file there, which `MAP_FIXED_NOREPLACE` refuses with
+/// `EEXIST`; that window is the other thread's, so the probe leaves it
+/// and takes a fresh reservation, up to a bounded number of times. Any
+/// other refusal is the probe's own answer and isn't retried.
 fn map_in_reservation(
     file: &std::fs::File,
     prot: u8,
@@ -185,6 +206,28 @@ fn map_in_reservation(
     length: u64,
     residue: Option<u64>,
 ) -> Option<Held> {
+    for _ in 0..16 {
+        let (held, taken) = map_in_one_reservation(file, prot, kind, offset, length, residue)?;
+        if !taken {
+            return Some(held);
+        }
+        // Dropping it removes the pages around the window, and leaves the
+        // window itself to the thread that mapped it.
+        drop(held);
+    }
+    None
+}
+
+/// One reservation's worth of [`map_in_reservation`]: what the probe holds,
+/// and whether another thread's mapping took its window.
+fn map_in_one_reservation(
+    file: &std::fs::File,
+    prot: u8,
+    kind: libc::c_int,
+    offset: u64,
+    length: u64,
+    residue: Option<u64>,
+) -> Option<(Held, bool)> {
     // Room for the mapping at any offset within a PMD-sized block, with a
     // page of the reservation before it and after it.
     let size = length.checked_add(PMD_SIZE + PAGE)?;
@@ -226,7 +269,13 @@ fn map_in_reservation(
         return None;
     }
     held.window_held = false;
-    if let Some(mapped) = map_file(
+    #[cfg(test)]
+    WINDOW_GIVEN_BACK_TEST_HOOK.with(|hook| {
+        if let Some(mut hook) = hook.borrow_mut().take() {
+            hook(window, length);
+        }
+    });
+    let taken = match map_file(
         file,
         window,
         length,
@@ -234,15 +283,19 @@ fn map_in_reservation(
         kind | libc::MAP_FIXED_NOREPLACE,
         offset,
     ) {
-        if mapped == window {
+        Ok(mapped) if mapped == window => {
             held.window_held = true;
-        } else {
+            false
+        }
+        Ok(mapped) => {
             // A kernel before 4.17 takes MAP_FIXED_NOREPLACE as a hint.
             // SAFETY: the mapping is this probe's.
             unsafe { unmap(mapped, length) };
+            false
         }
-    }
-    Some(held)
+        Err(error) => error == libc::EEXIST,
+    };
+    Some((held, taken))
 }
 
 /// Removes the pages from `address` for `length` bytes, and answers whether
@@ -916,6 +969,73 @@ mod tests {
         assert!(unmapped(start, window), "the pages before the window");
         assert!(unmapped(window_end, end), "the pages after the window");
         assert!(unmapped(window + PAGE, window_end));
+        // SAFETY: the page is this test's.
+        unsafe { libc::syscall(libc::SYS_munmap, window, PAGE) };
+    }
+
+    /// A window another thread maps between the probe giving it back and
+    /// mapping the file there doesn't lose the probe: it takes a fresh
+    /// reservation and reads its own block, and the other mapping stays
+    /// exactly where it was, byte and all. It runs in a child process
+    /// ([`in_namespace`]), so the window it steals is its own.
+    #[test]
+    fn a_probe_whose_window_another_thread_takes_probes_again() {
+        if !in_namespace(
+            module_path!(),
+            "a_probe_whose_window_another_thread_takes_probes_again",
+        ) {
+            return;
+        }
+        let file = memfd(4 * PMD_SIZE);
+        let stolen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let taken = stolen.clone();
+        WINDOW_GIVEN_BACK_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |window, _length| {
+                // SAFETY: MAP_FIXED_NOREPLACE replaces nothing, and the
+                // window was given back just now.
+                let other = unsafe {
+                    libc::syscall(
+                        libc::SYS_mmap,
+                        window as *mut libc::c_void,
+                        PAGE as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                assert_eq!(other as u64, window, "the other thread took the window");
+                // SAFETY: the page was mapped readable and writable just now.
+                unsafe { (window as *mut u8).write_volatile(0x5a) };
+                taken.set(Some(window));
+            }));
+        });
+        let block = probe(
+            &file,
+            (libc::PROT_READ | libc::PROT_WRITE) as u8,
+            true,
+            PMD_SIZE,
+            PMD_SIZE,
+            Placement::Residue(PAGE),
+        )
+        .expect("the probe took a fresh reservation");
+        assert_eq!(
+            block.vm_flags,
+            Some(
+                reverie::VM_READ
+                    | reverie::VM_WRITE
+                    | reverie::VM_SHARED
+                    | reverie::VM_MAYREAD
+                    | reverie::VM_MAYWRITE
+                    | reverie::VM_MAYEXEC
+                    | reverie::VM_MAYSHARE
+            )
+        );
+        let window = stolen.get().expect("the window was taken");
+        assert!(mapped(window, window + PAGE), "the other mapping is kept");
+        // SAFETY: mincore found the page mapped, and only this test maps or
+        // unmaps it.
+        assert_eq!(unsafe { (window as *const u8).read_volatile() }, 0x5a);
         // SAFETY: the page is this test's.
         unsafe { libc::syscall(libc::SYS_munmap, window, PAGE) };
     }
