@@ -2656,7 +2656,7 @@ impl KvmBackend {
     /// window. Returns whether a window ended.
     pub(crate) fn release_vfork_mm(&self, executor: &mut ElfExecutor) -> Result<bool> {
         executor.release_vfork_mm(&self.memory, |child| {
-            child.return_vfork_changes(BOOT_RESERVED_END)
+            reverie::provider::AddressSpaceOwner::return_vfork(child, BOOT_RESERVED_END)
         })
     }
 

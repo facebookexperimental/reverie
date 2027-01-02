@@ -1428,7 +1428,7 @@ mod shared_file_dispatch_tests {
             memory.read_raw(WORD, &mut bytes).unwrap();
             i32::from_ne_bytes(bytes)
         };
-        let write_back = |copy: &GuestMemory| copy.return_vfork_changes(BOOT_RESERVED_END);
+        let write_back = |copy: &GuestMemory| reverie::provider::AddressSpaceOwner::return_vfork(copy, BOOT_RESERVED_END);
         // The window ends while the parent still uses the address space.
         let mut f = fixture();
         let parent = f.take_executor();

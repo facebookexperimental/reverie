@@ -101,6 +101,9 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn abandon_vfork(&self) {
         self.abandon_vfork_changes();
     }
+    fn return_vfork(&self, user_start: u64) -> Result<bool> {
+        Ok(self.return_vfork_changes(user_start)?.is_some())
+    }
     fn pending_failure(&self) -> Option<crate::Error> {
         self.entry_gate().pending_failure().map(|f| f.error())
     }

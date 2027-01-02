@@ -939,6 +939,8 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     }
     /// Drops a vfork copy's changes because its parent exited.
     fn abandon_vfork(&self) {}
+    /// Returns a vfork copy's changes; true when they reached the parent.
+    fn return_vfork(&self, _user_start: u64) -> Result<bool, Self::Error> { Ok(false) }
     /// A failure recorded outside the current call, if any.
     fn pending_failure(&self) -> Option<Self::Error> {
         None

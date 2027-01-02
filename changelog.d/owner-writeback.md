@@ -1,0 +1,1 @@
+- `AddressSpaceOwner` returns vfork changes and says whether they reached the parent.

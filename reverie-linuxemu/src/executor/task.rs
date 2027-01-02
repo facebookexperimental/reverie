@@ -1001,7 +1001,6 @@ where
         self.fork_child_with_clone_flags(child_pid, clear_sighand, share_address_space, clone_flags)
     }
 
-
     /// [`Self::fork_child`], with the validated clone flags the
     /// staged [`ProcessAction::Fork`] carries, for extension slot
     /// lifecycle.
@@ -1387,7 +1386,6 @@ where
         drop(self.staged_record.take());
         self.process_action.take()
     }
-
 }
 
 impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
@@ -2704,7 +2702,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     pub fn release_vfork_mm(
         &mut self,
         child: &GuestMemory,
-        write_back: impl FnOnce(&GuestMemory) -> crate::Result<Option<crate::memory::VforkWriteBack>>,
+        write_back: impl FnOnce(&GuestMemory) -> crate::Result<bool>,
     ) -> crate::Result<bool> {
         if !self.vfork_window_holds_clear_child_tid(child) {
             return Ok(false);
@@ -2726,7 +2724,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             #[cfg(any(test, feature = "test-support"))]
             crate::memory::vfork_window_steps::note("clear");
         }
-        let reached = write_back(child)?.is_some();
+        let reached = write_back(child)?;
         if let (Some(address), Some(parent), true) = (clear_child_tid, parent, reached) {
             let _ = futex(
                 &ProviderMemory(&parent),
