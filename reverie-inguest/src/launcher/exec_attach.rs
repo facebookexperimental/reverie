@@ -68,10 +68,6 @@ use std::process::Output;
 use std::time::Duration;
 use std::time::Instant;
 
-use reverie::provider::exec::ExecImageError;
-use reverie::provider::exec::ImageHeader;
-use reverie::provider::exec::ImageKind;
-
 use super::ChildWait;
 use super::ExecAttachFailure;
 use super::ExecAttachFailureKind;
@@ -89,6 +85,8 @@ use crate::exec_attach_abi::REPLY_BAD_REQUEST;
 use crate::exec_attach_abi::REPLY_BOOTSTRAP_REFUSED;
 use crate::exec_attach_abi::REPLY_SEIZE_REFUSED;
 use crate::exec_attach_abi::REQUEST_BYTES;
+use crate::exec_attach_abi::image;
+use crate::exec_attach_abi::image::AUDIT_REFUSED;
 use crate::trap::FIXED_GATE_BASE;
 use crate::trap::FIXED_GATE_BYTES;
 use crate::trap::FIXED_WINDOW_PASS_ACTION;
@@ -1483,78 +1481,11 @@ fn read_auxv(pid: libc::pid_t) -> io::Result<Vec<(u64, u64)>> {
         .collect())
 }
 
-/// The new image must be a 64-bit x86-64 ELF with a program interpreter, so
-/// that a loader runs and loads the runtime through LD_PRELOAD, and must not
-/// name an audit library, whose code its loader would run before that. Which
-/// interpreter it names isn't checked: one that loads no runtime ends the run
-/// when its image does (`death_before_adoption`).
+/// Whether the image Linux started, `file`, can run under the runtime
+/// (`image::check_image`).
 fn check_image(file: &File) -> Result<(), String> {
-    let mut head = [0_u8; ImageHeader::BYTES];
-    file.read_exact_at(&mut head, 0)
-        .map_err(|e| e.to_string())?;
-    if &head[..4] != b"\x7fELF" {
-        return Err("the new image is not an ELF file".to_owned());
-    }
-    // Named before the shared check, which would refuse a 32-bit image, an
-    // ordinary one for Linux, for the size of its program headers.
-    if head[4] != 2 || u16::from_le_bytes([head[18], head[19]]) != 62 {
-        return Err(
-            "the new image is not 64-bit x86-64: the inherited filter's architecture check \
-             would end it at its first syscall"
-                .to_owned(),
-        );
-    }
-    let unsupported = |error: ExecImageError| format!("the new image can't be checked: {error}");
-    let header = ImageHeader::parse(&head).map_err(unsupported)?;
-    let (offset, length) = header.program_header_table();
-    let mut table = vec![0_u8; length];
-    file.read_exact_at(&mut table, offset)
-        .map_err(|e| e.to_string())?;
-    let plan = header.plan(&table, ImageKind::Main).map_err(unsupported)?;
-    let segment = |kind: u32| {
-        plan.program_headers()
-            .iter()
-            .find(|header| header.p_type == kind)
-    };
-    if segment(libc::PT_INTERP).is_none() {
-        // A static or static-pie image (or the loader run directly, which
-        // this check cannot tell apart) runs no loader that reads LD_PRELOAD.
-        return Err(
-            "the new image has no program interpreter (PT_INTERP): no loader loads the \
-             runtime, so the image would run outside it"
-                .to_owned(),
-        );
-    }
-    if let Some(dynamic) = segment(libc::PT_DYNAMIC) {
-        if dynamic.p_filesz > MAX_DYNAMIC_BYTES {
-            return Err("the new image's dynamic section is too large to check".to_owned());
-        }
-        let mut entries = vec![0_u8; dynamic.p_filesz as usize];
-        file.read_exact_at(&mut entries, dynamic.p_offset)
-            .map_err(|e| e.to_string())?;
-        if names_audit_library(&entries) {
-            return Err(AUDIT_REFUSED.to_owned());
-        }
-    }
-    Ok(())
-}
-
-/// Far past any program's dynamic section.
-const MAX_DYNAMIC_BYTES: u64 = 1 << 20;
-const AUDIT_REFUSED: &str = "the new image asks its loader for an audit library (LD_AUDIT, or its \
-                             own DT_AUDIT or DT_DEPAUDIT), whose code would run before the runtime";
-
-/// Whether a dynamic section has a DT_AUDIT or DT_DEPAUDIT entry (elf.h).
-fn names_audit_library(dynamic: &[u8]) -> bool {
-    const DT_AUDIT: u64 = 0x6fff_fefc;
-    const DT_DEPAUDIT: u64 = 0x6fff_fefb;
-    dynamic
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|entry| u64::from_le_bytes(entry[..8].try_into().expect("8 bytes")))
-        .take_while(|tag| *tag != 0)
-        .any(|tag| tag == DT_AUDIT || tag == DT_DEPAUDIT)
+    image::check_image(|bytes, offset| file.read_exact_at(bytes, offset))
+        .map_err(|refusal| refusal.to_string())
 }
 
 /// The new image's loader must always load the runtime: each `LD_PRELOAD`
@@ -1639,6 +1570,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::exec_attach_abi::image::names_audit_library;
 
     fn image(started: bool) -> Prepared {
         Prepared {

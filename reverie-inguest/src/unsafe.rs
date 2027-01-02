@@ -77,12 +77,18 @@ pub(crate) fn current_tid() -> i32 {
 /// Whether a descriptor number is open, through a raw syscall because the
 /// guest checks this before its runtime exists.
 pub(crate) fn descriptor_is_open(fd: i32) -> bool {
+    descriptor_flags(fd) >= 0
+}
+
+/// The flags of a descriptor number (`FD_CLOEXEC`), or the kernel's error,
+/// negated.
+pub(crate) fn descriptor_flags(fd: i32) -> i64 {
     // SAFETY: fcntl F_GETFD takes only numbers and touches no Rust memory.
     unsafe {
         crate::trap::raw_syscall6(
             libc::SYS_fcntl,
             [fd as u64, libc::F_GETFD as u64, 0, 0, 0, 0],
-        ) >= 0
+        )
     }
 }
 
@@ -1257,6 +1263,72 @@ pub(crate) fn read_descriptor(fd: i32, bytes: &mut [u8]) -> i64 {
             ],
         )
     }
+}
+/// Reads a runtime-owned descriptor at `offset`, without moving its position.
+/// Returns how many bytes it read, 0 at the end, or the kernel's error, negated.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn read_descriptor_at(fd: &GateFd, bytes: &mut [u8], offset: u64) -> i64 {
+    let (buffer, length) = (bytes.as_mut_ptr() as u64, bytes.len() as u64);
+    // SAFETY: as above, for the mutable slice; the offset is a number.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_pread64,
+            [fd.number() as u64, buffer, length, offset, 0, 0],
+        )
+    }
+}
+/// Opens the program at `path`, an address in this process, for reading, where
+/// an exec of it would find a regular file that this thread may execute; or the
+/// kernel's errno. `flags` is 0 or AT_SYMLINK_NOFOLLOW.
+///
+/// Linux checks a program the same way (`do_open_execat`), on the file it
+/// found: so a FIFO or a device is never opened for reading, and the file
+/// checked is the file read.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn open_program(directory: i32, path: u64, flags: i32) -> Result<GateFd, i32> {
+    // SAFETY: only the four calls below. The kernel validates `path` itself and
+    // only reads it; every other address is a live local's: a NUL-terminated
+    // string, or the one `stat` that fstat writes.
+    let call = |number: i64, args: [u64; 6]| unsafe { crate::trap::raw_syscall6(number, args) };
+    let link = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 {
+        libc::O_NOFOLLOW
+    } else {
+        0
+    };
+    let find = (libc::O_PATH | libc::O_CLOEXEC | link) as u64;
+    let found = GateFd::made(call(
+        libc::SYS_openat,
+        [directory as u64, path, find, 0, 0, 0],
+    ))?;
+    let number = found.number() as u64;
+    // SAFETY: stat is plain integers.
+    let mut stat: libc::stat = unsafe { core::mem::zeroed() };
+    let asked = call(
+        libc::SYS_fstat,
+        [number, (&raw mut stat) as u64, 0, 0, 0, 0],
+    );
+    if asked < 0 {
+        return Err(-asked as i32);
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(libc::EACCES);
+    }
+    let own = (libc::AT_EMPTY_PATH | libc::AT_EACCESS) as u64;
+    let empty = c"".as_ptr() as u64;
+    let allowed = call(
+        libc::SYS_faccessat2,
+        [number, empty, libc::X_OK as u64, own, 0, 0],
+    );
+    if allowed < 0 {
+        return Err(-allowed as i32);
+    }
+    let found = format!("/proc/thread-self/fd/{number}\0");
+    let read = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
+    let directory = libc::AT_FDCWD as u64;
+    GateFd::made(call(
+        libc::SYS_openat,
+        [directory, found.as_ptr() as u64, read, 0, 0, 0],
+    ))
 }
 /// Whether timestamp-counter reads fault in this thread.
 #[cfg(feature = "coordinator-rpc")]

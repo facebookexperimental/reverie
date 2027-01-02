@@ -1,0 +1,1 @@
+- The in-guest runtime looks at the program an exec names before it executes it. A program with no interpreter (a static one) or one that asks for an audit library is refused by name to the caller, which runs on. Until now Linux started it, and the launcher then ended the whole run.

@@ -24,8 +24,9 @@
 //! letter per exec, for the named refusal it got: T the Tool output socket could
 //! not be copied, C the Seccomp_filters count could not be read, F the
 //! file-size limit is too small for the bootstrap, M the kernel refused its
-//! memfd, R the stand-in service's, or K where the service let it execute and
-//! the kernel found no program; a fork child writes on the same socket. Exit codes: 80 the Tool's
+//! memfd, S the program has no program interpreter, R the stand-in service's,
+//! or K where the service let it execute and the kernel found no program; a
+//! fork child writes on the same socket. Exit codes: 80 the Tool's
 //! handoff or answer refused, 81 an exec that failed otherwise, 82 a third
 //! exec in one process, 84 an exec that returned other than -1, 85 a fork
 //! that failed or whose child did not exit 0, 86 a memfd made or refused
@@ -375,6 +376,8 @@ impl Tool for ExecProbe {
             b'F'
         } else if result == Err(Errno::EOPNOTSUPP) && named("vm.memfd_noexec=2") {
             b'M'
+        } else if result == Err(Errno::EOPNOTSUPP) && named("no program interpreter (PT_INTERP)") {
+            b'S'
         } else if result == Err(Errno::EOPNOTSUPP) && named("could not hold this thread") {
             b'R'
         } else if result == Err(Errno::ENOENT) && refusal.is_none() {
@@ -397,7 +400,8 @@ impl Tool for ExecProbe {
 /// ([`answer_memfd_create`]). Then two execs of [`PROGRAM`]: the first in the
 /// descriptor state `case` names ([`take_descriptors`]) or, for "small-files",
 /// with files limited to a page ([`limit_file_size`]), the second once that is
-/// undone. The other cases change nothing in between.
+/// undone. For "static", the first is of a program with no interpreter
+/// instead. The other cases change nothing in between.
 fn child(case: &str) -> ! {
     if case == "small-files" {
         memfd_at_the_file_size_limit();
@@ -452,6 +456,12 @@ fn child(case: &str) -> ! {
     if !matches!(&taken, Ok(Some(bootstrap)) if bootstrap.successor.is_some()) {
         exit(97);
     }
+    let program = (case == "static").then(|| {
+        let image = crate::exec_attach_abi::image::elf(62, &[libc::PT_LOAD], &[]);
+        let file = crate::r#unsafe::sealed_memfd(&[(0, &image)]);
+        let file = file.unwrap_or_else(|_| exit(97)).into_raw_fd();
+        std::ffi::CString::new(format!("/proc/self/fd/{file}")).unwrap()
+    });
     let host = TrapHost::new(TrapOptions::default());
     // SAFETY: this child, on its test thread, before any thread of its own;
     // TrapHost never patches.
@@ -474,7 +484,7 @@ fn child(case: &str) -> ! {
         limit_file_size(4096);
     }
     grow_arena();
-    exec_nothing();
+    exec(program.as_deref().unwrap_or(PROGRAM));
     if case == "small-files" {
         limit_file_size(libc::RLIM_INFINITY);
     }
@@ -485,7 +495,7 @@ fn child(case: &str) -> ! {
         }
     }
     grow_arena();
-    exec_nothing();
+    exec(PROGRAM);
     exit(0)
 }
 
@@ -663,7 +673,7 @@ fn fork_and_wait() {
     let child = unsafe { inline_syscall(libc::SYS_fork, [0; 6]) };
     if child == 0 {
         grow_arena();
-        exec_nothing();
+        exec(PROGRAM);
         exit(0);
     }
     if child < 0 {
@@ -684,13 +694,13 @@ fn fork_and_wait() {
     }
 }
 
-/// The guest's execve of [`PROGRAM`] with an empty environment, outside the
+/// The guest's execve of `program` with an empty environment, outside the
 /// gates, which [`ExecProbe`] injects. Exits 84 if it returns other than -1.
-fn exec_nothing() {
-    let argv = [PROGRAM.as_ptr(), core::ptr::null()];
+fn exec(program: &core::ffi::CStr) {
+    let argv = [program.as_ptr(), core::ptr::null()];
     let envp = [core::ptr::null::<libc::c_char>()];
     // SAFETY: a NUL-terminated path and two NULL-terminated arrays, all live.
-    if unsafe { libc::execve(PROGRAM.as_ptr(), argv.as_ptr(), envp.as_ptr()) } != -1 {
+    if unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) } != -1 {
         exit(84);
     }
 }
@@ -950,7 +960,8 @@ fn run_recorded_case(test: &str, case: &str, table: Option<&Path>) -> (Outcome, 
 /// at the route's copy of the reserved Tool output socket ("tool-output":
 /// no number free from 3 up to RLIMIT_NOFILE, though fd 1 is)
 /// or at its read of the filter count ("no-descriptor": no number free), or
-/// before it writes the bootstrap ("small-files": it would pass RLIMIT_FSIZE). Linux
+/// before it writes the bootstrap ("small-files": it would pass RLIMIT_FSIZE),
+/// or because the program would run outside the runtime ("static"). Linux
 /// would run such an exec, so the route refuses it by name and gives the guest
 /// no errno of its own calls. The guest then execs again, and the Tool sets neither. As
 /// `Guest::set_exec_handoff` and `Guest::set_exec_filter_install_answer`
@@ -967,6 +978,7 @@ fn failed_exec_drops_the_declared_answer_and_handoff() {
         ("tool-output", "IATR", run_case(&test, "tool-output")),
         ("no-descriptor", "IACR", run_case(&test, "no-descriptor")),
         ("small-files", "IAFR", run_case(&test, "small-files")),
+        ("static", "IASR", run_case(&test, "static")),
     ];
     let mut every = Vec::new();
     for (case, _, (outcome, carried)) in &runs {
@@ -985,6 +997,7 @@ fn failed_exec_drops_the_declared_answer_and_handoff() {
         ("tool-output", undeclared()),
         ("no-descriptor", undeclared()),
         ("small-files", undeclared()),
+        ("static", undeclared()),
     ];
     assert_eq!(carried, expected, "the service read {carried:?}");
 }

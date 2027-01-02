@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use reverie::ExecHandoffSite;
 use reverie::FilterInstallAnswer;
 use reverie::Pid;
+use reverie::provider::exec::follow_script_lines;
 use reverie::syscalls::Errno;
 
 use crate::bootstrap::SUCCESSOR_GATE_PAGE_BYTES;
@@ -54,9 +55,14 @@ use crate::exec_attach_abi::NOTICE_REASON_MAX_BYTES;
 use crate::exec_attach_abi::REPLY_ATTACHED;
 use crate::exec_attach_abi::REPLY_BOOTSTRAP_REFUSED;
 use crate::exec_attach_abi::REPLY_SEIZE_REFUSED;
+use crate::exec_attach_abi::image::ImageRefusal;
+use crate::exec_attach_abi::image::check_image;
 use crate::sync::SpinMutex;
 use crate::r#unsafe::ExecCall;
 use crate::r#unsafe::GateFd;
+use crate::r#unsafe::descriptor_flags;
+use crate::r#unsafe::open_program;
+use crate::r#unsafe::read_descriptor_at;
 
 /// What every exec of this image hands on unchanged.
 struct Route {
@@ -357,6 +363,9 @@ pub(crate) fn forward(call: ExecCall, args: [u64; 6], guest_mask: u64) -> ExecRo
     let Ok(filters) = u32::try_from(filters) else {
         return ExecRouteFailure::Refused("this process's Seccomp_filters count is out of range");
     };
+    if let Some(reason) = refusal_before_exec(call, &args) {
+        return ExecRouteFailure::Refused(reason);
+    }
     let envp_index = match call {
         ExecCall::Execve => 2,
         ExecCall::Execveat => 3,
@@ -424,6 +433,71 @@ pub(crate) fn forward(call: ExecCall, args: [u64; 6], guest_mask: u64) -> ExecRo
     let failure = attach_and_execute(call, args, exec_socket, guest_mask, &bootstrap);
     drop(environment);
     failure
+}
+
+/// Why the program this exec names can't run under the runtime, for a program
+/// that Linux would start.
+///
+/// The launcher checks the image Linux did start, and ends it, and the run
+/// with it, when it can't be served. Asked here, before the exec, the same
+/// question costs the caller only its exec. `None` leaves the exec to Linux
+/// and then to the launcher: for a program this can serve, and for a file that
+/// it can't find, open, read or make sense of, or that the caller may not
+/// execute, where the guest must get Linux's own errno. So an exec is refused
+/// here only if it could not have succeeded, though Linux might have failed it
+/// for another reason: its arguments' size (E2BIG) or address (EFAULT), or a
+/// program that is open for writing (ETXTBSY).
+///
+/// Closing the file it read drops the record locks (`fcntl`) this process
+/// holds on that file, as any close does, so a program that locks the very
+/// file it executes loses that lock, even if the exec then fails.
+fn refusal_before_exec(call: ExecCall, args: &[u64; 6]) -> Option<&'static str> {
+    let (directory, path, flags) = match call {
+        ExecCall::Execve => (libc::AT_FDCWD, args[0], 0),
+        ExecCall::Execveat => (args[0] as i32, args[1], args[4] as i32),
+    };
+    if flags & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) != 0 {
+        return None;
+    }
+    let mut first = [0_u8];
+    let empty = crate::r#unsafe::read_own_memory(path, &mut first) == 1 && first == [0];
+    let program = if empty && flags & libc::AT_EMPTY_PATH != 0 {
+        let held = format!("/proc/thread-self/fd/{directory}\0");
+        open_program(libc::AT_FDCWD, held.as_ptr() as u64, 0)
+    } else {
+        open_program(directory, path, flags)
+    };
+    // An interpreter could not open a script again that was found through a
+    // descriptor which the exec closes, so Linux answers ENOENT (`load_script`).
+    let script_closes = directory != libc::AT_FDCWD
+        && first != *b"/"
+        && descriptor_flags(directory) == i64::from(libc::FD_CLOEXEC);
+    let program = follow_script_lines(
+        program.ok()?,
+        |file, head| {
+            let read = read_descriptor_at(file, head, 0);
+            usize::try_from(read).map_err(|_| -read as i32)
+        },
+        |line| {
+            if script_closes {
+                return Err(libc::ENOENT);
+            }
+            let interpreter = [&line.interpreter[..], b"\0"].concat();
+            open_program(libc::AT_FDCWD, interpreter.as_ptr() as u64, 0)
+        },
+    )
+    .ok()?;
+    let read_exact_at = |bytes: &mut [u8], offset: u64| {
+        if read_descriptor_at(&program, bytes, offset) == bytes.len() as i64 {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    };
+    match check_image(read_exact_at) {
+        Err(ImageRefusal::Unserved(reason)) => Some(reason),
+        Ok(()) | Err(ImageRefusal::Unchecked(_)) => None,
+    }
 }
 
 /// Ask the service, then execute; returns why the exec did not happen.
@@ -784,6 +858,176 @@ mod environment_tests {
         assert_eq!(rewrite(&[&preload(MAX_ENTRY_BYTES)]), Err("the kernel"));
         let unreadable = environment_with_runtime(8, Path::new(RUNTIME));
         assert!(matches!(unreadable, Rewrite::KernelFails));
+    }
+}
+
+/// The check before an exec, on real files, each also executed by Linux where
+/// the check leaves the exec to it.
+#[cfg(test)]
+mod before_exec_tests {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+    use crate::exec_attach_abi::image::elf;
+
+    const AT: i32 = libc::AT_FDCWD;
+    const AMD64: u16 = 62;
+    const STATIC: Option<&str> = Some("PT_INTERP");
+
+    /// A new directory, removed on drop. `tempfile` comes only with the
+    /// `launcher` feature, which this module doesn't need.
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            let name = format!("reverie-before-exec-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The check's answer for execveat(`directory`, `path`, `flags`), and for
+    /// execve where that asks the same.
+    fn ask(directory: i32, path: &Path, flags: i32) -> Option<&'static str> {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let path = path.as_ptr() as u64;
+        let args = [directory as u64, path, 0, 0, flags as u64, 0];
+        let answer = refusal_before_exec(ExecCall::Execveat, &args);
+        if (directory, flags) == (AT, 0) {
+            let same = refusal_before_exec(ExecCall::Execve, &[path, 0, 0, 0, 0, 0]);
+            assert_eq!(answer, same);
+        }
+        answer
+    }
+
+    #[test]
+    fn only_a_program_that_linux_would_start_outside_the_runtime_is_refused() {
+        use libc::PT_DYNAMIC;
+        use libc::PT_INTERP;
+        use libc::PT_LOAD;
+        let directory = Directory::new();
+        let at = |name: &str| directory.0.join(name);
+        let write = |name: &str, mode: u32, bytes: &[u8]| {
+            std::fs::write(at(name), bytes).unwrap();
+            std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let script = |name: &str, interpreter: &str| {
+            let line = format!("#! {} -x\n", at(interpreter).display());
+            write(name, 0o755, line.as_bytes());
+        };
+        let plain = elf(AMD64, &[PT_LOAD, PT_INTERP, PT_DYNAMIC], &[1, 0]);
+        write("static", 0o755, &elf(AMD64, &[PT_LOAD], &[]));
+        write("dynamic", 0o755, &plain);
+        let audit = elf(
+            AMD64,
+            &[PT_LOAD, PT_INTERP, PT_DYNAMIC],
+            &[1, 0x6fff_fefc, 0],
+        );
+        write("audit", 0o755, &audit);
+        script("script", "static");
+        script("nested", "script");
+        script("loop", "loop");
+        script("orphan", "missing");
+        write("unnamed", 0o755, b"#!  \n");
+        write("forbidden", 0o644, &elf(AMD64, &[PT_LOAD], &[]));
+        write("machineless", 0o755, &elf(0, &[PT_LOAD], &[]));
+        write("aarch64", 0o755, &elf(183, &[PT_LOAD], &[]));
+        write("text", 0o755, b"echo\n");
+        write("empty", 0o755, b"");
+        write("cut", 0o755, &elf(AMD64, &[PT_LOAD], &[])[..100]);
+        std::os::unix::fs::symlink("static", at("link")).unwrap();
+        let fifo = std::ffi::CString::new(at("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a live path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o755) }, 0);
+
+        let found = |name: &str| ask(AT, &at(name), 0);
+        for (name, refused) in [
+            ("static", STATIC),
+            ("script", STATIC),
+            ("nested", STATIC),
+            ("link", STATIC),
+            ("audit", Some("audit library")),
+            ("dynamic", None),
+        ] {
+            let answer = found(name);
+            assert_eq!(answer.is_some(), refused.is_some(), "{name}: {answer:?}");
+            assert!(
+                answer.unwrap_or("").contains(refused.unwrap_or("")),
+                "{name}: {answer:?}"
+            );
+        }
+        // Linux answers these itself, so the guest gets its errno.
+        for (name, errno) in [
+            ("missing", libc::ENOENT),
+            ("orphan", libc::ENOENT),
+            ("loop", libc::ELOOP),
+            ("unnamed", libc::ENOEXEC),
+            ("forbidden", libc::EACCES),
+            ("fifo", libc::EACCES),
+            (".", libc::EACCES),
+            ("text/below", libc::ENOTDIR),
+            ("machineless", libc::ENOEXEC),
+            ("text", libc::ENOEXEC),
+            ("empty", libc::ENOEXEC),
+            ("cut", libc::ENOEXEC),
+        ] {
+            assert_eq!(found(name), None, "{name}");
+            let linux = std::process::Command::new(at(name)).spawn().unwrap_err();
+            assert_eq!(linux.raw_os_error(), Some(errno), "{name}");
+        }
+        assert_eq!(
+            refusal_before_exec(ExecCall::Execve, &[8, 0, 0, 0, 0, 0]),
+            None
+        );
+        // Linux may have a handler for it (binfmt_misc).
+        assert_eq!(found("aarch64"), None);
+
+        // By a directory, by a descriptor, and with flags.
+        let folder = std::fs::File::open(&directory.0).unwrap();
+        let held = std::fs::File::open(at("static")).unwrap();
+        let (nofollow, by_descriptor) = (libc::AT_SYMLINK_NOFOLLOW, libc::AT_EMPTY_PATH);
+        let refused = |directory: i32, path: &str, flags: i32| {
+            ask(directory, Path::new(path), flags).is_some()
+        };
+        assert!(refused(folder.as_raw_fd(), "static", 0));
+        assert!(refused(
+            folder.as_raw_fd(),
+            "static",
+            nofollow | by_descriptor
+        ));
+        assert!(refused(held.as_raw_fd(), "", by_descriptor));
+        assert!(!refused(held.as_raw_fd(), "", 0));
+        assert!(!refused(folder.as_raw_fd(), "link", nofollow));
+        // A script found through a descriptor is ENOENT if the exec closes it,
+        // and runs its interpreter if not. An absolute path uses no descriptor.
+        let script = std::fs::File::open(at("nested")).unwrap();
+        let absolute = at("script").to_str().unwrap().to_owned();
+        for (held, path, flags) in [(&folder, "script", 0), (&script, "", by_descriptor)] {
+            let held = held.as_raw_fd();
+            assert!(!refused(held, path, flags), "{path}");
+            let name = std::ffi::CString::new(path).unwrap();
+            let none = [core::ptr::null::<libc::c_char>()];
+            // SAFETY: live arguments, for an exec that fails.
+            let linux = unsafe {
+                libc::syscall(libc::SYS_execveat, held, name.as_ptr(), &none, &none, flags)
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!((linux, errno), (-1, Some(libc::ENOENT)), "{path}");
+            assert!(refused(held, &absolute, flags));
+            // SAFETY: fcntl takes only numbers.
+            assert_eq!(unsafe { libc::fcntl(held, libc::F_SETFD, 0) }, 0);
+            assert!(refused(held, path, flags), "{path}");
+        }
+        // AT_EXECVE_CHECK executes nothing.
+        assert!(!refused(folder.as_raw_fd(), "static", 0x10000));
     }
 }
 

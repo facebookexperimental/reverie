@@ -24,6 +24,9 @@
 //! process's death, so an image that dies without the last one never installed
 //! its runtime.
 
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) mod image;
+
 /// The exec service's socket name, in the coordinator socket's directory.
 pub const EXEC_ATTACH_SOCKET: &str = "exec.sock";
 
