@@ -1379,6 +1379,15 @@ where
         child.state.pidfd_holds.clear();
         Ok(child)
     }
+    /// Lets go of a staged action nobody will carry out, closing its
+    /// record as backend failure in the same act. Cleanup uses this, so
+    /// an action and its record can't be stranded apart.
+    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
+        self.staged_result = None;
+        drop(self.staged_record.take());
+        self.process_action.take()
+    }
+
 }
 
 impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
@@ -2708,10 +2717,10 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .process_exit_committed(parent)
         }) {
-            child.abandon_vfork_changes();
+            reverie::provider::AddressSpaceOwner::abandon_vfork(child);
             return Ok(true);
         }
-        let parent = child.vfork_parent();
+        let parent = reverie::provider::AddressSpaceOwner::vfork_parent(child);
         if let Some(address) = clear_child_tid {
             let _ = ProviderMemory(child).put_user_i32(address, 0);
             #[cfg(any(test, feature = "test-support"))]
@@ -2727,13 +2736,6 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             crate::memory::vfork_window_steps::note("wake");
         }
         Ok(true)
-    }
-
-    /// [`Self::drain_process_action`] instead.
-    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
-        self.staged_result = None;
-        drop(self.staged_record.take());
-        self.process_action.take()
     }
 
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {

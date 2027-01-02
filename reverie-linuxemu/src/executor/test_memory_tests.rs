@@ -2179,3 +2179,14 @@ fn forking_and_validation_memory_work_over_the_second_memory() {
     let empty = memory.empty_like().unwrap();
     assert_ne!(memory.space_id(), empty.space_id());
 }
+
+#[test]
+fn the_second_memory_has_no_vfork_parent() {
+    let memory = TestMemory::new();
+    assert!(memory.vfork_parent().is_none());
+    let parent = GuestMemory::new(0, 1024 * 1024).unwrap();
+    let copy = parent.snapshot_sharing_address_space().unwrap();
+    assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_some());
+    reverie::provider::AddressSpaceOwner::abandon_vfork(&copy);
+    assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_none());
+}

@@ -1,0 +1,1 @@
+- `AddressSpaceOwner` names a vfork parent and abandons changes after the parent exits.

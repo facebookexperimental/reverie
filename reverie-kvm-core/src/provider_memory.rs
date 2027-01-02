@@ -95,6 +95,12 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn shares_parent(&self) -> bool {
         self.shares_parent_address_space()
     }
+    fn vfork_parent(&self) -> Option<Self> {
+        GuestMemory::vfork_parent(self)
+    }
+    fn abandon_vfork(&self) {
+        self.abandon_vfork_changes();
+    }
     fn pending_failure(&self) -> Option<crate::Error> {
         self.entry_gate().pending_failure().map(|f| f.error())
     }
