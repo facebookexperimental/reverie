@@ -2408,3 +2408,11 @@ fn the_second_memory_poisons_entry_and_defers_a_truncated_shared_copy() {
     assert_eq!(pending.memory_failure(), Some(reverie::provider::MemoryFailure::SharedFileCapability));
     assert!(!pending.is_guest_fault());
 }
+
+#[test]
+fn a_second_provider_executor_needs_no_kvm_default() {
+    let memory = TestMemory::new();
+    let mut executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    executor.address_space = Some(memory);
+    assert!(executor.address_space.is_some());
+}

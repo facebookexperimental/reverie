@@ -112,3 +112,9 @@ pub use vm::VMCALL_SYSCALL_TRANSPORT;
 
 /// Result type used by the KVM backend prototype.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// LinuxEmu as KVM runs it. The concrete memory choice lives here, with
+/// the backend that makes it, rather than in the emulator's provider.
+pub type KvmElfExecutor = reverie_linuxemu::executor::ElfExecutor<GuestMemory>;
+/// A loaded image in KVM's guest memory.
+pub type KvmLoadedStaticElf = reverie_linuxemu::elf::LoadedStaticElf<GuestMemory>;
