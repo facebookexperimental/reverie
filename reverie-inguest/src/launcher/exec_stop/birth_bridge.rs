@@ -131,7 +131,8 @@ impl LifecycleRun {
         ))
     }
     /// Waits for every descendant to go, then closes what's open. It
-    /// returns only once every write end has gone, the caller's included.
+    /// returns only once every write end has gone, the caller's included,
+    /// or once a read error marks the table's pipe as lost.
     pub fn finish(&self) {
         use std::io::Read;
         let mut byte = [0; 1];
@@ -140,7 +141,11 @@ impl LifecycleRun {
                 Ok(0) => break,
                 Ok(_) => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => {
+                    self.table
+                        .fail(crate::fork::lifecycle_table::TableFailure::PipeLost);
+                    return;
+                }
             }
         }
         crate::fork::lifecycle_table::finish_run(self.table);
@@ -1690,6 +1695,25 @@ mod tests {
         assert!(
             run.table.task_full(0).unwrap().4.is_some(),
             "the census closed what the run left open"
+        );
+    }
+
+    #[test]
+    fn a_read_error_marks_the_table_pipe_lost() {
+        let (mut run, _writing) = LifecycleRun::new().unwrap();
+        run.table.reserve_task(None);
+        run.table.claim_task(0, 100);
+        // Reading a directory fails, where the pipe would have waited.
+        run.ended = std::sync::Arc::new(std::fs::File::open(".").unwrap());
+        run.finish();
+        assert_eq!(
+            run.table.failure(),
+            Some(crate::fork::lifecycle_table::TableFailure::PipeLost),
+            "a read error marks the table instead of closing the run"
+        );
+        assert!(
+            run.table.task_full(0).unwrap().4.is_none(),
+            "the census didn't close what it couldn't see end"
         );
     }
 

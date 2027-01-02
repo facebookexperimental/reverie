@@ -757,6 +757,7 @@ pub(crate) fn fork_claiming(
 
 /// This process's ID, which takes no pointers and can't fail.
 pub(crate) fn own_pid() -> i32 {
+    // SAFETY: getpid takes no pointers and can't fail.
     let pid = unsafe { crate::trap::raw_syscall6(libc::SYS_getpid, [0; 6]) };
     pid as i32
 }
@@ -912,6 +913,8 @@ pub(crate) fn start_test_process() {
 }
 
 pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
+    // SAFETY: the launcher made this descriptor and the bootstrap
+    // checked it before the call; fcntl takes no pointers here.
     unsafe {
         crate::trap::raw_syscall6(
             libc::SYS_fcntl,
@@ -920,6 +923,8 @@ pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
     }
 }
 pub(crate) fn close_descriptor(fd: i32) {
+    // SAFETY: callers pass descriptors the runtime owns, and close
+    // takes no pointers.
     unsafe { crate::trap::raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
 }
 
@@ -930,9 +935,12 @@ pub(crate) fn close_descriptor(fd: i32) {
     feature = "coordinator-rpc"
 ))]
 pub(crate) fn lifecycle_memfd() -> std::io::Result<std::fs::File> {
+    // SAFETY: a static name and no pointers the kernel keeps.
     let fd = unsafe { libc::memfd_create(c"lifecycle".as_ptr(), 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: memfd_create just made this descriptor, and nothing
+    // else owns it.
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
