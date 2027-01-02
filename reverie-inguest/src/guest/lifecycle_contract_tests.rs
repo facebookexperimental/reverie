@@ -782,7 +782,8 @@ fn the_table_records_a_fork() {
         install(
             unsafe { crate::r#unsafe::lifecycle_table_at(base.cast()) },
             fds[1],
-        );
+        )
+        .unwrap();
         let table = table().unwrap();
         let root = table.reserve_task(None).unwrap();
         claimed(root, std::process::id() as i32);

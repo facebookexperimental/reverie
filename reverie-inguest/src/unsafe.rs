@@ -767,7 +767,6 @@ static INSTALLED_TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 /// Records the run's table. It outlives the run by its type, so no caller
 /// can name an address that isn't one.
-#[cfg(test)]
 pub(crate) fn install_table(table: &'static crate::fork::lifecycle_table::LifecycleTable) {
     INSTALLED_TABLE.store(
         std::ptr::from_ref(table) as usize,
@@ -913,8 +912,9 @@ pub(crate) fn start_test_process() {
 }
 
 pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
-    // SAFETY: the launcher made this descriptor and the bootstrap
-    // checked it before the call; fcntl takes no pointers here.
+    // SAFETY: F_DUPFD reads the descriptor table and adds an entry to it,
+    // or answers an errno for a number that isn't open; no memory crosses
+    // the call.
     unsafe {
         crate::trap::raw_syscall6(
             libc::SYS_fcntl,
@@ -922,9 +922,10 @@ pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
         )
     }
 }
+/// Closes `fd`. The caller must own the number.
 pub(crate) fn close_descriptor(fd: i32) {
-    // SAFETY: callers pass descriptors the runtime owns, and close
-    // takes no pointers.
+    // SAFETY: close takes only a number and touches no Rust memory; the
+    // caller owns it, as the doc line requires.
     unsafe { crate::trap::raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
 }
 
@@ -943,4 +944,71 @@ pub(crate) fn lifecycle_memfd() -> std::io::Result<std::fs::File> {
     // SAFETY: memfd_create just made this descriptor, and nothing
     // else owns it.
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+/// Maps a named table memfd shared and closes its descriptor, since the
+/// program has no business seeing it and recording ends at an exec. A
+/// descriptor that isn't open, or one too small to hold the table, refuses
+/// by name rather than crashing on first access.
+pub(crate) fn map_lifecycle_table(
+    fd: i32,
+) -> std::io::Result<&'static crate::fork::lifecycle_table::LifecycleTable> {
+    use std::io;
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lifecycle table descriptor isn't open",
+        ));
+    }
+    // SAFETY: the packet named this descriptor, and the clone right
+    // after it fails by name if it isn't open.
+    let file = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lifecycle table descriptor isn't open",
+            )
+        })?;
+    if (file.metadata()?.len() as usize)
+        < std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lifecycle table is too small",
+        ));
+    }
+    // SAFETY: the size check above passed, and the mapping is exactly
+    // the table, shared with the launcher that made the memfd.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if base == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    close_descriptor(fd);
+    // SAFETY: the mapping lives for the process and holds the launcher's
+    // initialized table, whose fields are atomics.
+    Ok(unsafe { &*(base as *const crate::fork::lifecycle_table::LifecycleTable) })
+}
+
+#[cfg(test)]
+mod lifecycle_table_fd_tests {
+    #[test]
+    fn a_negative_table_descriptor_refuses_by_name() {
+        let error = match super::map_lifecycle_table(-1) {
+            Ok(_) => panic!("negative"),
+            Err(e) => e,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("isn't open"), "{error}");
+    }
 }

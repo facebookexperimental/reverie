@@ -63,7 +63,7 @@ static LIFECYCLE_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
 /// Takes the pipe's write end into the runtime's range, with plain
 /// `F_DUPFD`, because it has to survive an exec. Where no number is free
 /// it stays where it is and is protected there.
-pub fn adopt_lifecycle_pipe(fd: libc::c_int) {
+pub fn adopt_lifecycle_pipe(fd: libc::c_int) -> io::Result<()> {
     let mut moved = -1;
     for minimum in runtime_fd_minimums() {
         moved = crate::r#unsafe::duplicate_descriptor_above(fd, minimum);
@@ -71,11 +71,23 @@ pub fn adopt_lifecycle_pipe(fd: libc::c_int) {
             break;
         }
     }
+    // No free number keeps the old one. Anything else means the packet
+    // named a descriptor that isn't open, and recording without a pipe
+    // would tell the launcher a live run had ended.
+    if moved < 0
+        && !matches!(-moved, x if x == i64::from(libc::EMFILE) || x == i64::from(libc::EINVAL))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lifecycle pipe descriptor isn't open",
+        ));
+    }
     let kept = if moved >= 0 { moved as i32 } else { fd };
     LIFECYCLE_PIPE_FD.store(kept, Ordering::Release);
     if kept != fd {
         crate::r#unsafe::close_descriptor(fd);
     }
+    Ok(())
 }
 /// The lowest number a runtime descriptor takes where `RLIMIT_NOFILE` leaves
 /// one free: the Tool output socket, the coordinator connection
@@ -1805,12 +1817,23 @@ unsafe fn relocate_runtime_fd(fd: libc::c_int) -> Result<(), i64> {
             }
         }
         if moved < 0 {
+            if LIFECYCLE_PIPE_FD.load(Ordering::Acquire) != fd {
+                return Ok(());
+            }
             if let Some(table) = crate::fork::lifecycle_table::table() {
                 table.fail(crate::fork::lifecycle_table::TableFailure::PipeLost);
             }
             return Err(-i64::from(libc::EMFILE));
         }
-        LIFECYCLE_PIPE_FD.store(moved as i32, Ordering::Release);
+        if LIFECYCLE_PIPE_FD
+            .compare_exchange(fd, moved as i32, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Another thread moved it first. Our copy goes, and `fd` may
+            // already hold that thread's guest file, so we don't touch it.
+            crate::r#unsafe::close_descriptor(moved as i32);
+            return Ok(());
+        }
         crate::r#unsafe::close_descriptor(fd);
     } else if TOOL_OUTPUT_FD.load(Ordering::Acquire) == fd {
         unsafe { relocate_tool_output(fd) };

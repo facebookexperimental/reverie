@@ -334,12 +334,6 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
             if let Some(stats) = &bootstrap.stats_coordinator {
                 let _ = BOOTSTRAP_STATS_COORDINATOR.set(stats.clone());
             }
-            if bootstrap.lifecycle.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "lifecycle bootstrap has no guest install yet",
-                ));
-            }
             if let Some(site_patching) = bootstrap.site_patching {
                 let _ = BOOTSTRAP_SITE_PATCHING.set(site_patching);
             }
@@ -347,6 +341,16 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
                 BOOTSTRAP_LAUNCH.set((bootstrap.coordinator.clone(), bootstrap.tool_data.clone()));
             if let Some(successor) = &bootstrap.successor {
                 let _ = BOOTSTRAP_SUCCESSOR.set(successor.clone());
+            }
+            if let Some(life) = bootstrap.lifecycle {
+                let table = crate::r#unsafe::map_lifecycle_table(life.table_fd)?;
+                crate::fork::lifecycle_table::install(table, life.pipe_fd)?;
+                // The launcher reserves and claims task 0, so the guest
+                // doesn't claim it again. An exec ends recording for now:
+                // the next image needs a packet carrying its handover.
+                if life.root {
+                    crate::fork::lifecycle_table::adopt_root();
+                }
             }
             Ok(Some(bootstrap))
         }

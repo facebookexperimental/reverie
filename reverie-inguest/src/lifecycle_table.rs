@@ -955,16 +955,24 @@ impl LifecycleTable {
     }
 }
 
-// This thread's task slot, and its process's first slot.
-std::thread_local! { pub static TASK_SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) }; }
+// This thread's task slot plus one, or zero before it has one. A nonzero
+// initial value would sit in the image's initialized thread-local data and
+// move every zero-initialized cell, one of which the artifact qualifier pins.
+std::thread_local! { static TASK_SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn task_slot() -> Option<u64> {
+    TASK_SLOT.get().checked_sub(1)
+}
+fn set_task_slot(slot: u64) {
+    TASK_SLOT.set(slot + 1);
+}
 /// The first task of this process, where its marks live.
 pub static FIRST_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Installs a table a test made in shared memory. It must outlive the run.
-#[cfg(test)]
-pub fn install(table: &'static LifecycleTable, pipe: i32) {
-    crate::guest::protect::adopt_lifecycle_pipe(pipe);
+pub fn install(table: &'static LifecycleTable, pipe: i32) -> std::io::Result<()> {
+    crate::guest::protect::adopt_lifecycle_pipe(pipe)?;
     crate::r#unsafe::install_table(table);
+    Ok(())
 }
 /// The table, where a test made one.
 pub fn table() -> Option<&'static LifecycleTable> {
@@ -974,10 +982,7 @@ pub fn table() -> Option<&'static LifecycleTable> {
 /// Opens this task's next call, where a table exists.
 pub fn begin(kind: CallKind, child: bool) -> Option<(u64, Option<u64>, CallKey)> {
     let table = table()?;
-    let task = TASK_SLOT.get();
-    if task == u64::MAX {
-        return None;
-    }
+    let task = task_slot()?;
     let key = CallKey {
         task: TaskKey::Slot(task),
         call: table.tasks[task as usize]
@@ -1008,7 +1013,7 @@ pub fn begin(kind: CallKind, child: bool) -> Option<(u64, Option<u64>, CallKey)>
 pub fn claimed(slot: u64, pid: i32) {
     if let Some(table) = table() {
         table.claim_task(slot, pid);
-        TASK_SLOT.set(slot);
+        set_task_slot(slot);
         FIRST_TASK.store(slot, Ordering::Release);
     }
 }
@@ -1020,8 +1025,7 @@ pub fn exiting(group: bool, code: i32) {
         table.issue_call(slot);
         table.close_call(slot, CallClose::Exited(status));
     }
-    let task = TASK_SLOT.get();
-    if task != u64::MAX {
+    if let Some(task) = task_slot() {
         if group {
             table.mark_with(FIRST_TASK.load(Ordering::Acquire), 1, Some(status));
         }
@@ -1040,7 +1044,7 @@ pub fn exiting(group: bool, code: i32) {
 pub fn claimed_thread(slot: u64, pid: i32) {
     if let Some(table) = table() {
         table.claim_task(slot, pid);
-        TASK_SLOT.set(slot);
+        set_task_slot(slot);
     }
 }
 /// Records a call the guard turned away, with its reason.
@@ -1107,12 +1111,9 @@ pub fn exec_finished(number: i64, result: i64) {
     if !matches!(number, libc::SYS_execve | libc::SYS_execveat) {
         return;
     }
-    let (Some(table), task) = (table(), TASK_SLOT.get()) else {
+    let (Some(table), Some(task)) = (table(), task_slot()) else {
         return;
     };
-    if task == u64::MAX {
-        return;
-    }
     let Some(call) = table.tasks[task as usize]
         .calls
         .load(Ordering::Acquire)
@@ -1120,7 +1121,7 @@ pub fn exec_finished(number: i64, result: i64) {
     else {
         return;
     };
-    if result >= 0 || task == u64::MAX {
+    if result >= 0 {
         return;
     }
     for slot in 0..table.next_call.load(Ordering::Acquire).min(table.call_room) {
@@ -1177,5 +1178,48 @@ impl LifecycleTable {
         self.tasks[slot as usize]
             .first_task
             .store(slot + 1, Ordering::Relaxed);
+    }
+}
+
+/// Adopts task 0, which the launcher already reserved and claimed.
+pub fn adopt_root() {
+    set_task_slot(0);
+    FIRST_TASK.store(0, Ordering::Release);
+}
+#[cfg(test)]
+mod root_tests {
+    #[test]
+    fn an_unopened_pipe_descriptor_refuses_by_name() {
+        let table = Box::leak(Box::new(super::LifecycleTable::new(8, 8)));
+        let error = super::install(table, -1).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lifecycle pipe descriptor isn't open"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn a_root_guest_records_on_slot_zero() {
+        let table = Box::leak(Box::new(super::LifecycleTable::new(8, 8)));
+        table.reserve_task(None);
+        table.claim_task(0, 100);
+        // Adoption duplicates the write end and closes the number it's
+        // given, so it needs a pipe of its own rather than stdout. The
+        // read end stays open until the test ends.
+        let (_ended, writing) = std::io::pipe().unwrap();
+        super::install(
+            table,
+            std::os::fd::IntoRawFd::into_raw_fd(std::os::fd::OwnedFd::from(writing)),
+        )
+        .unwrap();
+        super::adopt_root();
+        let (_, _, key) = super::begin(reverie::provider::lifecycle::CallKind::Fork, true).unwrap();
+        assert_eq!(
+            key.task,
+            reverie::provider::lifecycle::TaskKey::Slot(0),
+            "the root's first call names slot 0"
+        );
+        assert_eq!(key.call, 0);
     }
 }
