@@ -119,7 +119,7 @@ fn query(getrandom: VdsoGetrandom, params: &mut OpaqueParams) -> libc::ssize_t {
 #[test]
 fn patched_vdso_getrandom_refuses_the_query_and_forwards_draws() {
     let Some(getrandom) = resolve_vdso_getrandom() else {
-        eprintln!("skipping: this kernel's vDSO exports no {SYMBOL}");
+        reverie::cargo_layout::report_skip(&format!("this kernel's vDSO exports no {SYMBOL}"));
         return;
     };
     // The guest must still be able to drive the original entry point the way
@@ -133,7 +133,7 @@ fn patched_vdso_getrandom_refuses_the_query_and_forwards_draws() {
     };
     let ret = query(getrandom, &mut native);
     if ret != 0 {
-        eprintln!("skipping: native {SYMBOL} parameter query returned {ret}");
+        reverie::cargo_layout::report_skip(&format!("native {SYMBOL} parameter query returned {ret}"));
         return;
     }
 

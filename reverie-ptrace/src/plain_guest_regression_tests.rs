@@ -3181,7 +3181,7 @@ async fn a_timer_past_its_target_is_witnessed_at_exit_or_at_the_next_stop() {
         return;
     }
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let (_, module) = module_path!()
@@ -3871,7 +3871,7 @@ fn stepped_entries(run: &GuestRun, name: &str) -> usize {
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_loop_fires_or_steps_onto_the_next_syscall() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     timer_mode_runs("timer_loop", |[inject, _]| {
@@ -3921,7 +3921,7 @@ async fn a_timer_loop_fires_or_steps_onto_the_next_syscall() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_perf_marker_timer_steps_onto_the_next_syscall() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     timer_mode_runs("perf_marker", |[inject, _]| {
@@ -4248,7 +4248,7 @@ async fn a_sigtrap_repair_never_overwrites_the_guests_own_action() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_guest_int3_in_a_timer_window_takes_sigtraps_default_action() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     require_capped_crash_dumps();
@@ -5735,7 +5735,7 @@ async fn a_sibling_can_never_map_over_the_sealed_repair_page() {
 #[tokio::test(flavor = "current_thread")]
 async fn timer_steps_in_an_execute_only_page_survive_trace_logging() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let subscriber = tracing_subscriber::fmt()
@@ -5773,7 +5773,7 @@ async fn timer_steps_in_an_execute_only_page_survive_trace_logging() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_signal_taken_ahead_of_a_timer_step_report_leaves_no_step_trap() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>| {
@@ -5826,7 +5826,7 @@ async fn a_signal_taken_ahead_of_a_timer_step_report_leaves_no_step_trap() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_last_step_over_a_sigreturn_that_unblocks_a_signal_is_single_stepped() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>| {
@@ -5887,7 +5887,7 @@ const KEPT_ACROSS_STEPS_LINES: [&str; 16] = [
 #[tokio::test(flavor = "current_thread")]
 async fn a_guest_sigtrap_pending_while_blocked_is_kept_across_stepped_injections() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let ppolls = |between_stops| {
@@ -5943,7 +5943,7 @@ async fn a_guest_sigtrap_pending_while_blocked_is_kept_across_stepped_injections
 #[tokio::test(flavor = "current_thread")]
 async fn a_guest_sigtrap_pending_while_blocked_is_kept_across_steps() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let expected = KEPT_ACROSS_STEPS_LINES;
@@ -6022,7 +6022,7 @@ async fn a_guest_sigtrap_pending_while_blocked_is_kept_across_steps() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stashed_sigtrap_is_kept_over_a_sigreturn_that_keeps_it_blocked() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>| {
@@ -6069,7 +6069,7 @@ async fn a_stashed_sigtrap_is_kept_over_a_sigreturn_that_keeps_it_blocked() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stashed_sigtrap_refuses_a_step_over_a_sigreturn_that_unblocks_it() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let error = match run_guest_options("sigtrap_stash_sigreturn_unblocks", GuestOptions::default())
@@ -6094,7 +6094,7 @@ async fn a_stashed_sigtrap_refuses_a_step_over_a_sigreturn_that_unblocks_it() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_sigtrap_queued_after_the_stash_ends_the_run_by_name() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     crate::task::SIGTRAP_SENT_AFTER_STASH_FOR_TEST.with(|sent| sent.set(true));
@@ -6124,7 +6124,7 @@ async fn a_sigtrap_queued_after_the_stash_ends_the_run_by_name() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stashed_sigtrap_is_queued_again_at_a_stepped_syscall() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let stashes = crate::task::SIGTRAP_STASHES_FOR_TEST.with(|count| count.get());
@@ -6166,7 +6166,7 @@ async fn a_stashed_sigtrap_is_queued_again_at_a_stepped_syscall() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stashed_sigtrap_is_pending_for_a_stepped_sigpending() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let stashes = crate::task::SIGTRAP_STASHES_FOR_TEST.with(|count| count.get());
@@ -6209,7 +6209,7 @@ async fn a_stashed_sigtrap_is_pending_for_a_stepped_sigpending() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_requeue_owed_where_the_sigtrap_state_is_unknown_ends_the_run() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     crate::task::SIGTRAP_STATE_UNKNOWN_AT_REQUEUE_FOR_TEST.with(|unknown| unknown.set(true));
@@ -6240,7 +6240,7 @@ async fn a_requeue_owed_where_the_sigtrap_state_is_unknown_ends_the_run() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_tool_that_lets_sigtimedwait_run_unstopped_keeps_no_sigtrap_out_of_the_queue() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     // Consumed only where a SIGTRAP is taken for the timer's steps.
@@ -6313,7 +6313,7 @@ async fn a_requeue_that_would_reorder_synchronous_signals_ends_the_run() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stashed_sigtrap_ends_the_run_at_a_step_that_faults() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let error = match run_guest_options("sigtrap_stash_step_faults", GuestOptions::default()).await
@@ -6481,7 +6481,7 @@ async fn a_guest_sigtrap_with_a_trap_code_is_not_kept_across_steps() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_thread_sigtrap_with_a_trap_code_is_not_stashed_for_a_timer() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let native = native_report("sigtrap_stash_brkpt");
@@ -6515,7 +6515,7 @@ async fn a_thread_sigtrap_with_a_trap_code_is_not_stashed_for_a_timer() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_sigtrap_is_stashed_only_where_every_syscall_stops() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let expected = ["sfd read r=128 signo=5 code=-1 pid=4242"];
@@ -6566,7 +6566,7 @@ async fn a_sigtrap_is_stashed_only_where_every_syscall_stops() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_group_queued_sigtrap_ends_the_run_at_a_timer_step() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let error =
@@ -6591,7 +6591,7 @@ async fn a_group_queued_sigtrap_ends_the_run_at_a_timer_step() {
 #[tokio::test(flavor = "current_thread")]
 async fn sigtrap_state_survives_timer_steps() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let expected: Vec<String> = [
@@ -6649,7 +6649,7 @@ async fn sigtrap_state_survives_timer_steps() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_step_at_a_pending_restore_keeps_a_blocked_sigtrap() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let shields = || crate::task::TIMER_STEP_RESTORE_SHIELDS_FOR_TEST.with(|count| count.get());
@@ -6697,7 +6697,7 @@ async fn a_timer_step_at_a_pending_restore_keeps_a_blocked_sigtrap() {
 #[tokio::test(flavor = "current_thread")]
 async fn unblocked_sigtrap_costs_timer_steps_no_reads_without_sigreturn_reports() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let reads = || crate::task::TIMER_STEP_SHIELD_READS_FOR_TEST.with(|count| count.get());
@@ -6746,7 +6746,7 @@ async fn unblocked_sigtrap_costs_timer_steps_no_reads_without_sigreturn_reports(
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_sequence_reads_the_mask_once() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let reads = || crate::task::TIMER_STEP_STATE_READS_FOR_TEST.with(|count| count.get());
@@ -6791,7 +6791,7 @@ async fn a_timer_sequence_reads_the_mask_once() {
 #[tokio::test(flavor = "current_thread")]
 async fn sigtrap_state_survives_a_timer_step_over_sigreturn() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let before = crate::task::FRAME_SHIELDS_FOR_TEST.with(|count| count.get());
@@ -6829,7 +6829,7 @@ async fn sigtrap_state_survives_a_timer_step_over_sigreturn() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_quiet_timer_sequence_takes_the_full_shield_at_an_unreported_sigreturn() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let reads = || crate::task::TIMER_STEP_SHIELD_READS_FOR_TEST.with(|count| count.get());
@@ -6865,7 +6865,7 @@ async fn a_quiet_timer_sequence_takes_the_full_shield_at_an_unreported_sigreturn
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_step_over_an_untraced_number_returns_enosys_and_fires() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let ptrace = run_guest("timer_allow", false).await;
@@ -6881,7 +6881,7 @@ async fn a_timer_step_over_an_untraced_number_returns_enosys_and_fires() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_counting_timer_survives_an_untraced_number_and_a_handler_return() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     for (mode, line) in [
@@ -6925,7 +6925,7 @@ async fn a_counting_timer_survives_an_untraced_number_and_a_handler_return() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reported_handler_return_keeps_a_timer_at_its_target() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let observing = GuestOptions {
@@ -7006,7 +7006,7 @@ async fn a_reported_handler_return_keeps_a_timer_at_its_target() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reported_handler_return_past_a_held_back_timer_still_delivers_it() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let _serial = SIGRETURN_TESTS.lock().await;
@@ -7045,7 +7045,7 @@ async fn a_reported_handler_return_past_a_held_back_timer_still_delivers_it() {
 #[tokio::test(flavor = "current_thread")]
 async fn every_tool_visible_stop_cancels_a_counting_timer() {
     if !crate::perf::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     timer_mode_runs("timer_cancel", |runs| {

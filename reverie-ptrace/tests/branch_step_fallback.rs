@@ -213,7 +213,7 @@ fn run() -> (
 fn branch_runs_leave_a_guests_breakpoints_alone() {
     ret_without_perf!();
     if !breakpoints_available() {
-        eprintln!("skipping: perf_event_open breakpoints are unavailable here");
+        reverie::cargo_layout::report_skip("perf_event_open breakpoints are unavailable here");
         return;
     }
     set_block_steps(true);

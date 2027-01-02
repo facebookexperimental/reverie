@@ -75,7 +75,7 @@ fn branch(n: u64) -> u64 {
 #[test]
 fn every_precise_timer_fires_once() {
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     reverie_ptrace::testing::check_fn::<ArmAtGetpid, _>(|| {

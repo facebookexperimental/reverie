@@ -51,7 +51,7 @@ fn suppressed_legacy_vsyscall_returns_to_caller() {
     // synthetic mapping is enabled.
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     if !maps.lines().any(|line| line.ends_with("[vsyscall]")) {
-        eprintln!("skipping legacy-vsyscall test: host has no [vsyscall] mapping");
+        reverie::cargo_layout::report_skip("legacy-vsyscall test: host has no [vsyscall] mapping");
         return;
     }
 

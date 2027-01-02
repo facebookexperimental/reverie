@@ -5746,7 +5746,7 @@ mod tests {
         use crate::regs::RegAccess;
 
         if !crate::perf::is_perf_supported() || super::try_get_pmu_config().is_none() {
-            eprintln!("skipping: perf counters are not supported here");
+            reverie::cargo_layout::report_skip("perf counters are not supported here");
             return None;
         }
         struct Reap(i32);
@@ -6232,7 +6232,7 @@ mod tests {
         use reverie::Tid;
 
         if !crate::perf::is_perf_supported() || super::try_get_pmu_config().is_none() {
-            eprintln!("skipping: perf counters are not supported here");
+            reverie::cargo_layout::report_skip("perf counters are not supported here");
             return None;
         }
         struct Reap(i32);
@@ -6503,7 +6503,7 @@ mod tests {
         use crate::regs::RegAccess;
 
         if !crate::perf::is_perf_supported() || super::try_get_pmu_config().is_none() {
-            eprintln!("skipping: perf counters are not supported here");
+            reverie::cargo_layout::report_skip("perf counters are not supported here");
             return None;
         }
         struct Reap(i32);
@@ -7167,7 +7167,7 @@ mod tests {
         const TICKS: u64 = 1_000_000;
         let config = get_pmu_config();
         if !config.stages(TICKS) {
-            eprintln!("skipping: this processor's precise events are not staged");
+            reverie::cargo_layout::report_skip("this processor's precise events are not staged");
             return;
         }
         block_timer_signal();
@@ -7336,7 +7336,7 @@ mod tests {
         let mut timer = TimerImpl::new(pid, tid, false).expect("control requires a working PMU");
         assert_eq!(timer.timer.take_sample_records(), Some(0));
         if !timer.timer.records_sample_time() {
-            eprintln!("skipping: this PMU's overflow records have no time");
+            reverie::cargo_layout::report_skip("this PMU's overflow records have no time");
             return;
         }
         const PERIOD: u64 = 10_000;
@@ -7673,8 +7673,7 @@ mod tests {
     // Uses x86_64-only timer scaffolding (`BranchThread`,
     // `disregard_stop_before_period`, `retire`). Known aarch64 gap.
     #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn a_lost_halved_notification_rearms_the_rest_at_a_disregarded_stop() {
+    fn lost_notification_case(halve: bool) {
         use reverie::Pid;
 
         use super::ActiveEvent;
@@ -7693,10 +7692,13 @@ mod tests {
             .first_stage_margin()
             .max(super::get_pmu_config().skid_margin());
         let ticks = 100 * margin;
-        for halve in [true, false] {
+        {
             let _halving = HalvingForTest::set(halve);
             if halve && !super::halves(ticks - margin, margin) {
-                eprintln!("skipping: no notification is halved under a skid margin override");
+                // The whole case has its own test, so this one can stop here.
+                reverie::cargo_layout::report_skip(
+                    "no notification is halved under a skid margin override",
+                );
                 return;
             }
             timer
@@ -7745,7 +7747,7 @@ mod tests {
             timer.disable_timer_before_stepping();
         }
 
-        // A cancelled event stays cancelled, halved programming or not.
+        if !halve { return; }
         let _halving = HalvingForTest::set(true);
         timer
             .request_event(TimerEventRequest::Precise(ticks))
@@ -7763,6 +7765,18 @@ mod tests {
         assert_eq!(timer.timer_status, EventStatus::Cancelled);
         timer.disable_timer_before_stepping();
         assert!(take_timer_signal_now().is_none());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_lost_halved_notification_rearms_the_rest_at_a_disregarded_stop() {
+        lost_notification_case(true);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_lost_whole_notification_is_handed_on_at_a_disregarded_stop() {
+        lost_notification_case(false);
     }
 
     #[test]
@@ -8360,7 +8374,7 @@ mod tests {
         };
         let ticks = 80 * margin;
         if !super::halves(ticks - margin, margin) {
-            eprintln!("skipping: no notification is halved under a skid margin override");
+            reverie::cargo_layout::report_skip("no notification is halved under a skid margin override");
             return;
         }
         let timer = timer.inner.as_mut().unwrap();
@@ -8506,7 +8520,7 @@ mod tests {
         };
         let ticks = 80 * margin;
         if !super::halves(ticks - margin, margin) {
-            eprintln!("skipping: no notification is halved under a skid margin override");
+            reverie::cargo_layout::report_skip("no notification is halved under a skid margin override");
             return;
         }
         let timer = timer.inner.as_mut().unwrap();

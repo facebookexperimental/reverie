@@ -107,7 +107,7 @@ fn call_sgx_invalid_leaf(address: usize) -> libc::c_int {
 fn resolve_sgx() -> Option<usize> {
     let sgx = resolve(SGX);
     if sgx.is_none() {
-        eprintln!("skipping: this kernel's vDSO exports no {SGX}");
+        reverie::cargo_layout::report_skip(&format!("this kernel's vDSO exports no {SGX}"));
     }
     sgx
 }

@@ -65,7 +65,7 @@ fn unsealed_a_pending_blocked_sigtrap_is_kept_across_timer_steps() {
 fn a_replaced_unsealed_repair_page_is_never_written() {
     unsealed();
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     reverie_ptrace::testing::check_fn::<sigtrap_steps::SyscallSteppingTool, _>(|| {
@@ -194,7 +194,7 @@ fn the_repair_page_is_sealed_by_default() {
 fn a_shared_page_with_a_copied_canary_is_never_written() {
     unsealed();
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     reverie_ptrace::testing::check_fn::<sigtrap_steps::SyscallSteppingTool, _>(|| {
@@ -303,7 +303,7 @@ fn ignore_sigtrap_then_step() -> libc::sighandler_t {
 #[tokio::test(flavor = "current_thread")]
 async fn an_unsealed_repair_that_does_not_take_is_lost() {
     if !crate::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     unsealed();

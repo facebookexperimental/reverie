@@ -237,7 +237,7 @@ fn survive(handler: libc::sighandler_t, blocked: bool) -> (libc::sighandler_t, b
 /// The five SIGTRAP states across a precise timer's single steps.
 pub fn sigtrap_action_and_mask_survive_precise_timer_steps() {
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let before = TIMER_EVENTS.load(Ordering::SeqCst);
@@ -278,7 +278,7 @@ extern "C" fn arming_handler(_: libc::c_int) {
 /// saved, SIGTRAP blocked.
 pub fn sigtrap_state_survives_a_timer_step_over_sigreturn() {
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let before = SIGRETURN_TIMER_EVENTS.load(Ordering::SeqCst);
@@ -339,7 +339,7 @@ pub fn sigtrap_state_survives_a_timer_step_over_sigreturn() {
 /// re-executed call that lost its number), and SIGTRAP must stay ignored.
 pub fn a_repair_at_a_seccomp_stop_runs_the_syscall_once() {
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let base = std::env::temp_dir().join(format!(
@@ -446,7 +446,7 @@ fn sigtrap_pending_for_thread() -> bool {
 /// with a PMU.
 pub fn a_pending_blocked_sigtrap_is_kept_across_timer_steps() {
     if !reverie_ptrace::is_perf_supported() {
-        eprintln!("skipping: perf counters are not supported here");
+        reverie::cargo_layout::report_skip("perf counters are not supported here");
         return;
     }
     let before = NEAR_TIMER_EVENTS.load(Ordering::SeqCst);
