@@ -27,7 +27,7 @@ const DEDICATED_SECTION: &str = ".text.reverie_inguest_trusted_syscall";
 const TRUSTED_SYSCALL_X86_64_BLOCK_SHA256: &str =
     "095374039289c0c2063acdc8eabbd7bb1cbaf6a07e44d50db32ee9ab796fd4e2";
 const GATE_SOURCE_BOUND: usize = 2 * 1024 * 1024;
-const FIXED_SHA: &str = "64893e7df13bc8e5c975de66d391fe80fe2009313692302b33f670f844d403b6";
+const FIXED_SHA: &str = "de92daab94071d4ba20891ef35be1c1dfe3101a41077f07efa6382be009a9fd8";
 #[cfg(test)]
 const MEMBER: &str =
     "reverie_inguest-ba5b7b992d5b00fd.reverie_inguest.5d82eb07abf40ef1-cgu.01.rcgu.o";

@@ -2303,7 +2303,157 @@ pub(crate) fn prepare_handler() -> io::Result<PreparedHandler> {
 
 #[cfg(all(feature = "exec-private-init", target_arch = "x86_64"))]
 pub(crate) unsafe fn adopt_authenticated_initial_gate() -> io::Result<()> {
-    unsafe { fixed_gates::adopt_authenticated_initial_page() }
+    unsafe { fixed_gates::adopt_mapped_page() }
+}
+
+/// The failure a successor image's filter count check
+/// ([`adopt_successor_gates`]) prevents when the image runs under more filters
+/// than its predecessor recorded. Only the exec window runs between the exec
+/// and adoption, and it forwards a filter install it does not answer, which
+/// Linux installs: such a filter is not in the predecessor's record, and
+/// nothing keeps a copy of it, so nothing can tell whether it reads the
+/// instruction pointer.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+const SUCCESSOR_FILTER_COUNT_FAILURE: &str = "a filter was installed before the runtime \
+     adopted the image, and the exec window keeps no copy of it, so a rule in it keyed on the \
+     instruction pointer would decide every later forwarded call at the gate's address";
+
+/// The further failure of that filter when the predecessor recorded no filter
+/// of the guest's own (`record.guest_filter` false): one that does not read
+/// the instruction pointer would not count as the guest's own filter
+/// (`guest::host` `guest_filter_admitted`), so the runtime would stage the
+/// guest's signals to itself past it. With a recorded guest filter, adoption
+/// has already admitted one, and this failure does not arise.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+const SUCCESSOR_FILTER_SELF_SIGNAL_FAILURE: &str = ", and one that does not read it would not \
+     be counted as the guest's own filter, so the guest's signals to itself would be staged past \
+     it";
+
+/// Adopt the gate page a launcher mapped into this successor image
+/// (attach-around-exec), the answer page it mapped after it, and the lineage
+/// filter the image inherited, in this order: verify and publish the gate
+/// page; check that the answer page is page 1 of this image's bootstrap
+/// (`record.answer_page`, mapped readable and byte for byte) and in its
+/// format, then make it read-only; keep the predecessor's record that one of
+/// the inherited filters is the guest's own (`record.guest_filter`); check
+/// that the image runs under the filters its predecessor recorded
+/// (`record.seccomp_filters`), and keep the runtime's filter instead of
+/// stacking another.
+///
+/// Called on the installing thread, first in installation, while the exec
+/// window's handler is the `SIGSYS` action.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn adopt_successor_gates(record: &crate::bootstrap::SuccessorRecord) -> io::Result<()> {
+    // SAFETY: each checks the process's own mappings before it reads its page,
+    // and publishes or protects only a page that then compared equal.
+    unsafe {
+        fixed_gates::adopt_mapped_page()?;
+        fixed_gates::adopt_successor_answer_page(&record.answer_page)?;
+    }
+    if record.guest_filter {
+        crate::guest::host::admit_inherited_guest_filter();
+    }
+    let recorded = u64::from(record.seccomp_filters);
+    // The runtime's own filter is one of them, so a record of none would
+    // have this image keep a filter it doesn't have and trap nothing.
+    let Some(filters) = core::num::NonZeroU64::new(recorded) else {
+        return Err(io::Error::other(
+            "this successor image's record names no seccomp filter, so the runtime's own \
+             isn't among those it inherited",
+        ));
+    };
+    let Some(count) = crate::r#unsafe::seccomp_filter_count() else {
+        return Err(io::Error::other(format!(
+            "this successor image's seccomp filter count could not be read, so the runtime \
+             cannot check it against the {recorded} its predecessor recorded, nor tell its own \
+             filter from another"
+        )));
+    };
+    match count.cmp(&recorded) {
+        core::cmp::Ordering::Equal => {}
+        // More filters than the record: one was installed after it.
+        core::cmp::Ordering::Greater => {
+            let self_signals = if record.guest_filter {
+                ""
+            } else {
+                SUCCESSOR_FILTER_SELF_SIGNAL_FAILURE
+            };
+            return Err(io::Error::other(format!(
+                "this successor image runs under {count} seccomp filters, not the {recorded} its \
+                 predecessor recorded: {SUCCESSOR_FILTER_COUNT_FAILURE}{self_signals}"
+            )));
+        }
+        // Fewer, which no install makes: the record does not describe the
+        // image.
+        core::cmp::Ordering::Less => {
+            return Err(io::Error::other(format!(
+                "this successor image runs under {count} seccomp filters, fewer than the \
+                 {recorded} its predecessor recorded (Linux removes none), so the runtime cannot \
+                 tell its own filter from another"
+            )));
+        }
+    }
+    crate::seccomp::inherit_runtime_filter(filters);
+    Ok(())
+}
+
+/// Unmap an adopted successor image's answer page (page 1 of its bootstrap,
+/// after the gate page) once the runtime's own `SIGSYS` action replaced the
+/// exec window's: only the window reads it. The call's result is not a
+/// refusal: a page left mapped changes no answer, since no action names the
+/// window any more.
+///
+/// Called on the installing thread of an adopted successor, after the runtime's
+/// own `SIGSYS` action is installed.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn release_successor_answer_page() {
+    // SAFETY: this image adopted the page, and no action names the window that
+    // read it.
+    unsafe { crate::r#unsafe::unmap_answer_page() };
+}
+
+/// Install the exec window's pass action for SIGSYS again through the gate,
+/// and unblock SIGSYS, in an adopted successor image (attach-around-exec):
+/// preparing the guest's signal state reset every handler, the window's too,
+/// and blocked every signal. Until the runtime's own SIGSYS action, the window
+/// then forwards each call installation makes outside the published gate
+/// through the native gate. As `InstallReporter::rearm` does for a fresh
+/// launch.
+///
+/// Called on the installing thread of an adopted successor, right after the
+/// guest signal state was prepared.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn rearm_exec_window() -> io::Result<()> {
+    let installed = crate::r#unsafe::install_window_action();
+    if installed != 0 {
+        return Err(io::Error::from_raw_os_error(-installed as i32));
+    }
+    crate::r#unsafe::unblock_sigsys()
 }
 
 /// Adopt the same fixed gate before mapped ToolRegion publication.

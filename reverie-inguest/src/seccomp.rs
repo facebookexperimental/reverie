@@ -76,7 +76,7 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// shows its data on a call the run's filter also traps (the run's newer data
 /// wins the tie): an older filter whose rule is keyed on the instruction
 /// pointer and allows the gate's address is escaped by the guest calls the
-/// runtime makes at its gate (a known gap, bead dh-8yb00t); a fresh launch's
+/// runtime makes at its gate (a known gap); a fresh launch's
 /// installation reporter sees such a filter only if it traps a call
 /// installation makes. The value is ASCII "Re".
 pub(crate) const RUN_TRAP_TAG: u32 = 0x5265;
@@ -405,6 +405,33 @@ impl SeccompFilter {
         RUNTIME_FILTER_INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    /// Install this filter as one the process inherited across an exec
+    /// (attach-around-exec tests): the same program and flags as
+    /// [`Self::install`], but without the record of the runtime's own
+    /// filter, which a successor image's runtime starts without.
+    ///
+    /// Compiled only where its callers are, the successor-install and
+    /// failed-exec tests in `guest::exec_route`, so a test build without
+    /// them (for example with `exec-native-injection` alone) has no dead
+    /// code.
+    ///
+    /// # Safety
+    /// As [`Self::install`].
+    #[cfg(all(
+        test,
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        feature = "fixed-syscall-gates",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) unsafe fn install_as_inherited_for_test(&mut self) -> io::Result<()> {
+        let recorded = runtime_filter_installed();
+        // SAFETY: the caller's.
+        let installed = unsafe { self.install() };
+        RUNTIME_FILTER_INSTALLED.store(recorded, core::sync::atomic::Ordering::Relaxed);
+        installed
+    }
 }
 
 /// What `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ...)`
@@ -433,6 +460,51 @@ static RUNTIME_FILTER_INSTALLED: core::sync::atomic::AtomicBool =
 /// intercepted.
 pub fn runtime_filter_installed() -> bool {
     RUNTIME_FILTER_INSTALLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The seccomp filters this image had at adoption, when one of them is the
+/// runtime's own ([`inherit_runtime_filter`]); 0 in every other image.
+static FILTERS_WITH_INHERITED_RUNTIME_FILTER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Record that this process image runs under the runtime filter its
+/// predecessor installed (attach-around-exec), one of `filters` in all, so
+/// installation keeps that filter instead of stacking another (`lifecycle`).
+/// Only the successor installer (`trap::adopt_successor_gates`) records it.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn inherit_runtime_filter(filters: core::num::NonZeroU64) {
+    FILTERS_WITH_INHERITED_RUNTIME_FILTER
+        .store(filters.get(), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many filters this process image had when it recorded the runtime's own
+/// among them ([`inherit_runtime_filter`]), or `None` in an image that
+/// installs its own.
+pub(crate) fn runtime_filter_inherited() -> Option<core::num::NonZeroU64> {
+    core::num::NonZeroU64::new(
+        FILTERS_WITH_INHERITED_RUNTIME_FILTER.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Whether, before this image's runtime installs or keeps its filter, no
+/// filter but the runtime's own judges the process's calls. A successor image
+/// already has the runtime's own, and any other image has none of it yet. An
+/// unreadable count answers no.
+#[cfg(feature = "rcb-clock")]
+pub(crate) fn no_foreign_filter_before_install() -> bool {
+    let own = u64::from(runtime_filter_inherited().is_some());
+    crate::r#unsafe::seccomp_filter_count() == Some(own)
+}
+
+/// Record the inherited runtime filter as installed: from here on every
+/// guest syscall is intercepted, as after [`SeccompFilter::install`].
+pub(crate) fn keep_inherited_runtime_filter() {
+    RUNTIME_FILTER_INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 const fn stmt(code: u16, value: u32) -> libc::sock_filter {

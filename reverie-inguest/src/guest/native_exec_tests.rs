@@ -1469,7 +1469,16 @@ fn run_watched_case_admission(
         guest_pkru: None,
         unsupported_refusal: None,
     };
+    // What a Tool set for its next exec. Whichever way the exec is refused,
+    // none of it may reach a later one.
+    exec_route::set_handoff_for_test();
     unsafe { host.dispatch(&mut event) };
+    if admitted && matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+        assert!(
+            !exec_route::exec_state_is_set(),
+            "the refused exec left its state to the next one"
+        );
+    }
     let outcome = WatchOutcome {
         event_result: event.result,
         event_refusal: event.unsupported_refusal,

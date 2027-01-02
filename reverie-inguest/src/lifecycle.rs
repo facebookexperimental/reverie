@@ -149,7 +149,14 @@ unsafe fn install_in_process_trap(config: &RuntimeConfig, backing: StackBacking)
         ));
     }
     unsafe { trap::install_handler_with_backing(config.use_alt_stack, backing)? };
-    let mut filter = build_trap_filter(config)?;
+    // A successor image (attach-around-exec) already runs under the filter
+    // its predecessor installed, which admits this image's adopted gate page
+    // (`trap::adopt_successor_gates`): it keeps that one.
+    let inherited = crate::seccomp::runtime_filter_inherited();
+    let filter = match inherited {
+        Some(_) => None,
+        None => Some(build_trap_filter(config)?),
+    };
     // The last point at which the runtime's own syscalls meet no filter of
     // its own: qualify the image's pidfd self-sentinel spelling here, through
     // the raw gate, so that no Tool callback has to.
@@ -166,13 +173,27 @@ unsafe fn install_in_process_trap(config: &RuntimeConfig, backing: StackBacking)
              can't prove its own filter is installed",
         ));
     }
-    unsafe { filter.install() }.map_err(|error| {
-        io::Error::other(format!(
-            "the runtime couldn't install its seccomp filter: {}",
-            crate::guest::support::describe_io_error(&error)
-        ))
-    })?;
-    trap::inherited_filter::prove_runtime_filter(filters_before).map_err(io::Error::other)?;
+    match filter {
+        Some(mut filter) => {
+            unsafe { filter.install() }.map_err(|error| {
+                io::Error::other(format!(
+                    "the runtime couldn't install its seccomp filter: {}",
+                    crate::guest::support::describe_io_error(&error)
+                ))
+            })?;
+            trap::inherited_filter::prove_runtime_filter(filters_before)
+                .map_err(io::Error::other)?;
+        }
+        // The predecessor proved this filter when it installed it, and Linux
+        // removes none across an exec, so an unchanged count proves it's
+        // still here. The runtime's SIGSYS handler is in place by now, so a
+        // filter installed since adoption can no longer slip in unseen.
+        None => {
+            trap::inherited_filter::prove_inherited_runtime_filter(inherited, filters_before)
+                .map_err(io::Error::other)?;
+            crate::seccomp::keep_inherited_runtime_filter();
+        }
+    }
     if config.restrict_signal_return {
         trap::set_signal_return_restricted();
     }

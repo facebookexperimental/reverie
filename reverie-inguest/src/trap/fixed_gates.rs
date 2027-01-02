@@ -68,7 +68,7 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 // (`guest::host`); a declared window answers instead of installing; an
 // undeclared window install made before adoption ends at adoption's filter
 // count check, and one made after it, until the runtime's own SIGSYS action,
-// is counted by nothing (a named gap); a newer filter's trap is never
+// at the second count (`lifecycle`); a newer filter's trap is never
 // forwarded here (`WINDOW_REASON_FOREIGN_TRAP`), nor dispatched in steady state
 // when it traps a guest call (`trap::inherited_filter`).
 
@@ -117,8 +117,8 @@ pub(crate) const WINDOW_REASON_SIGNAL_ACTION: u8 = 7;
 /// gate's address), and the mode probe, which is the runtime's own call, and a
 /// decoy that only a rule keyed on the program pointer catches, where Linux
 /// would not end it (named gaps); and by a forced SIGSEGV when the handler's
-/// read of the answer page faults, which it makes while it blocks SIGSYS.
-/// Linux
+/// read of the answer page faults, which it makes while it blocks SIGSYS
+/// (adoption refuses an unmapped page: `AnswerPageRefusal::Unmapped`). Linux
 /// reads the `seccomp` operation and the `prctl` option as 32-bit values, and
 /// so does the handler. Every operation
 /// other than `SECCOMP_SET_MODE_FILTER` (a query, or
@@ -129,8 +129,8 @@ pub(crate) const WINDOW_REASON_SIGNAL_ACTION: u8 = 7;
 /// read as declared (its mode byte is not 1, or one of its four errnos is
 /// outside 1..=4095): Linux answers it; a filter it installs before adoption
 /// ends at adoption's filter count check, since the window keeps no copy of
-/// it, and one it installs after adoption is counted by nothing (a named
-/// gap). The handler decides declared-or-not on the mode byte and the four
+/// it, and one it installs after adoption at the second count, taken with the
+/// runtime's own action in place (`lifecycle`). The handler decides declared-or-not on the mode byte and the four
 /// errnos, and under a declared page also reads the admitted flags
 /// (`flags_admitted`, bytes 68-71) to answer, so a page that has the decided
 /// bytes right and a stray byte elsewhere, which its predecessor's runtime
@@ -1002,7 +1002,11 @@ enum GateError {
     Entry,
     SyscallOffset,
     ReturnBytes,
-    #[cfg(feature = "exec-private-init")]
+    // Adoption of a mapped page: the InitialImage's, or a successor image's.
+    #[cfg(any(
+        feature = "exec-private-init",
+        all(feature = "coordinator-rpc", feature = "rcb-clock")
+    ))]
     MappedBytes,
 }
 impl GateError {
@@ -1012,7 +1016,10 @@ impl GateError {
             Self::Entry => "fixed gate entry lacks ENDBR64",
             Self::SyscallOffset => "fixed gate syscall has an invalid offset",
             Self::ReturnBytes => "fixed gate return/restorer has invalid bytes",
-            #[cfg(feature = "exec-private-init")]
+            #[cfg(any(
+                feature = "exec-private-init",
+                all(feature = "coordinator-rpc", feature = "rcb-clock")
+            ))]
             Self::MappedBytes => "adopted fixed gate bytes differ",
         }
     }
@@ -1095,7 +1102,10 @@ fn template() -> io::Result<&'static [u8]> {
 // SAFETY: caller retains readable immutable actual gate backing at the exact
 // compiled address for this whole comparison. Bytes alone do not prove RX,
 // ownership, filter authority or permission to publish a gate.
-#[cfg(feature = "exec-private-init")]
+#[cfg(any(
+    feature = "exec-private-init",
+    all(feature = "coordinator-rpc", feature = "rcb-clock")
+))]
 unsafe fn verify_initial_bytes_scalar(bytes: &[u8]) -> Result<(), GateError> {
     let mut offset = 0_usize;
     while offset < FIXED_GATE_BYTES as usize {
@@ -1212,10 +1222,21 @@ unsafe fn prepare_with_sealer(sealer: unsafe fn(u64) -> i64) -> io::Result<()> {
     Ok(())
 }
 
-// InitialImage alone: its trusted launcher owns the existing filter/page.
-// This function verifies physical bytes/protection, not launcher authority.
-#[cfg(feature = "exec-private-init")]
-pub(super) unsafe fn adopt_authenticated_initial_page() -> io::Result<()> {
+// The image's trusted launcher owns the existing filter/page. This function
+// verifies physical bytes/protection, not launcher authority.
+/// Publish the gate page an image's launcher mapped before its first
+/// instruction: the InitialImage route's, or a successor image's.
+///
+/// A successor image (attach-around-exec) finds the gate page of the process
+/// that executed it there, and the lineage filter it inherited admits only that
+/// page's gates. Until the page is published here this
+/// runtime's calls trap, and the exec window's handler on that page forwards
+/// them.
+#[cfg(any(
+    feature = "exec-private-init",
+    all(feature = "coordinator-rpc", feature = "rcb-clock")
+))]
+pub(super) unsafe fn adopt_mapped_page() -> io::Result<()> {
     if published()
         || PREPARING
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1229,9 +1250,120 @@ pub(super) unsafe fn adopt_authenticated_initial_page() -> io::Result<()> {
     Ok(())
 }
 
+/// Where a successor image's answer page lies: page 1 of its bootstrap, which
+/// its launcher maps right after the gate page, and which the exec window
+/// reads (`.Lfixed_answer_page`).
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+const ANSWER_PAGE_ADDRESS: u64 = FIXED_GATE_BASE + FIXED_GATE_BYTES;
+
+/// Why adoption refuses a successor image's answer page, each variant with
+/// the failure the page causes, stated by what the exec window does with it:
+/// the window reads the page for a seccomp filter install until the runtime's
+/// own SIGSYS action replaces it (it is rearmed after adoption).
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[derive(Clone, Copy, Debug)]
+enum AnswerPageRefusal {
+    /// Nothing readable is mapped at [`ANSWER_PAGE_ADDRESS`], so no page 1 of
+    /// this image's bootstrap is there: the window's read of the page would
+    /// fault while it blocks every signal, and Linux would end the process by
+    /// SIGSEGV.
+    Unmapped,
+    /// The page there is readable, but its bytes are not the ones the
+    /// predecessor wrote: the window answers or forwards an install by bytes
+    /// its predecessor did not write.
+    OtherBytes,
+    /// Page 1 is not in its format (`bootstrap::answer_page_format_error`),
+    /// which its predecessor's runtime never writes: the window answers or
+    /// forwards an install by that page (it decides declared-or-not on the
+    /// mode byte and the four errnos, and under a declared page also reads the
+    /// admitted flags to answer), so the answer need not be the one its
+    /// predecessor declared.
+    BadFormat(&'static str),
+    /// The page couldn't be made read-only after the comparison, so a page
+    /// a constructor made writable would stay writable.
+    StillWritable(i64),
+}
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+impl AnswerPageRefusal {
+    fn into_error(self) -> io::Error {
+        io::Error::other(match self {
+            Self::Unmapped => format!(
+                "the page at {ANSWER_PAGE_ADDRESS:#x} is not page 1 of this image's bootstrap \
+                 (it is not mapped readable there): the exec window reads that page for a \
+                 seccomp filter install, so until the runtime's own SIGSYS action such an \
+                 install would fault there, and Linux would end the process by SIGSEGV"
+            ),
+            Self::OtherBytes => format!(
+                "the page at {ANSWER_PAGE_ADDRESS:#x} is not page 1 of this image's bootstrap \
+                 (its bytes differ from the page its predecessor wrote): the exec window answers \
+                 or forwards a seccomp filter install by bytes its predecessor did not write, \
+                 until the runtime's own SIGSYS action"
+            ),
+            Self::BadFormat(what) => format!(
+                "the exec window's answer page (page 1 of this image's bootstrap) is not in its \
+                 format ({what}), which its predecessor's runtime never writes: the window \
+                 answers or forwards a seccomp filter install by that page, so the answer need \
+                 not be the one its predecessor declared, until the runtime's own SIGSYS action"
+            ),
+            Self::StillWritable(rc) => format!(
+                "the exec window's answer page could not be made read-only after adoption \
+                 compared it ({rc}): a writable page could change its answers later"
+            ),
+        })
+    }
+}
+
+/// A successor image's answer page, after [`adopt_mapped_page`]: mapped
+/// readable at [`ANSWER_PAGE_ADDRESS`], byte for byte `expected` (the copy its record read from the bootstrap memfd), and in its
+/// format, else [`AnswerPageRefusal`]; then made read-only, and a failure
+/// there refuses too, since a writable page could change its answers later.
+///
+/// # Safety
+/// The installing thread of a successor image, first in installation, with
+/// the gate page published.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(super) unsafe fn adopt_successor_answer_page(
+    expected: &[u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES],
+) -> io::Result<()> {
+    let mut actual = [0_u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES];
+    // The kernel copies the page, and stops short at one that isn't mapped
+    // readable.
+    if crate::r#unsafe::read_own_memory(ANSWER_PAGE_ADDRESS, &mut actual) != actual.len() {
+        return Err(AnswerPageRefusal::Unmapped.into_error());
+    }
+    if actual != *expected {
+        return Err(AnswerPageRefusal::OtherBytes.into_error());
+    }
+    if let Some(what) = crate::bootstrap::answer_page_format_error(expected) {
+        return Err(AnswerPageRefusal::BadFormat(what).into_error());
+    }
+    // SAFETY: protection of the launcher's mapping of page 1 only.
+    let rc = unsafe {
+        super::raw_syscall6(
+            libc::SYS_mprotect,
+            [
+                ANSWER_PAGE_ADDRESS,
+                FIXED_GATE_BYTES,
+                libc::PROT_READ as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    if rc != 0 {
+        return Err(AnswerPageRefusal::StillWritable(rc).into_error());
+    }
+    Ok(())
+}
+
 // Physical mechanism only. The controlled bootstrap owns this mapping and
 // filter before admission; checking it does not publish either runtime owner.
-#[cfg(feature = "exec-private-init")]
+#[cfg(any(
+    feature = "exec-private-init",
+    all(feature = "coordinator-rpc", feature = "rcb-clock")
+))]
 pub(super) unsafe fn verify_initial_page() -> io::Result<()> {
     let rx = unsafe {
         crate::guest::support::scan_own_maps(|line| {

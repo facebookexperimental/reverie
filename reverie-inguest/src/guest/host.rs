@@ -74,6 +74,9 @@ use crate::trap::raw_syscall6;
 #[path = "host_linux.rs"]
 mod host_linux;
 
+#[path = "exec_route.rs"]
+pub(crate) mod exec_route;
+
 #[path = "native_copied.rs"]
 mod native_copied;
 #[path = "native_entry.rs"]
@@ -776,6 +779,13 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
     ///   are force-released only so the maps can be *leak-replaced*
     ///   (`ThreadStates::reset_to`, the RPC fork reset, and below)
     ///   without ever traversing or dropping the copied contents.
+    /// - The exec route's pending handoff and filter-install answer
+    ///   are the Tool's for the parent's next exec, not this child's:
+    ///   their locks are force-released, and
+    ///   `exec_route::forget_exec_state_in_fork_child` forgets the
+    ///   copied handoff as `birth_stacks` is forgotten (a copy made
+    ///   mid-store may be torn or freed) and stores over the answer,
+    ///   plain data without a destructor.
     /// - The Tool-heap locks are not here at all: the forwarding path
     ///   holds them across the physical fork
     ///   (`alloc::quiesce_for_fork`), so the child inherits a
@@ -795,7 +805,10 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
             self.prepared_exec.force_unlock();
             self.states.force_unlock_slots();
             self.rpc.reinit_after_fork();
+            exec_route::HANDOFF.force_unlock();
+            exec_route::FILTER_INSTALL_ANSWER.force_unlock();
         }
+        exec_route::forget_exec_state_in_fork_child();
         // Leak-replace the birth-stack registry: the copied map is
         // forgotten without traversal (a sibling's admission insert
         // or retire remove may have been copied mid-operation). The
@@ -1964,8 +1977,7 @@ where
         {
             tool_fatal(126, &Error::from(error));
         }
-        let mut lifecycle =
-            CallbackLifecycle::new(is_new, is_new && tid.as_raw() == self.root_pid.as_raw());
+        let mut lifecycle = first_event_lifecycle(is_new, tid.as_raw() == self.root_pid.as_raw());
         if let Err(failure) = enter_tool_callbacks(tool, &mut guest, &mut lifecycle) {
             match failure {
                 EntryFailure::Tool(error) => tool_fatal(124, &error),
@@ -2129,6 +2141,7 @@ where
                 // runs on this route, so the name rides on the event
                 // itself for the dispatch consumer. Unwatched, the
                 // guard below keeps the historical refusal.
+                drop(exec_route::take_exec_state());
                 guest.event.unsupported_refusal = Some(refusal);
                 guest.event.result = -i64::from(Errno::EOPNOTSUPP.into_raw());
                 return;
@@ -2145,6 +2158,11 @@ where
                 self.admit_threads,
                 ForwardRights::Guest(guest_pkru),
             ) {
+                if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+                    // A refused exec is a failed exec: it drops what the Tool
+                    // set for the next exec (`exec_route::take_exec_state`).
+                    drop(exec_route::take_exec_state());
+                }
                 guest.event.result = -i64::from(error.into_raw());
                 return;
             } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
@@ -2403,8 +2421,7 @@ where
         {
             tool_fatal(126, &Error::from(error));
         }
-        let mut lifecycle =
-            CallbackLifecycle::new(is_new, is_new && tid.as_raw() == self.root_pid.as_raw());
+        let mut lifecycle = first_event_lifecycle(is_new, tid.as_raw() == self.root_pid.as_raw());
         if let Err(failure) = enter_tool_callbacks(tool, &mut guest, &mut lifecycle) {
             match failure {
                 EntryFailure::Tool(error) => tool_fatal(124, &error),
@@ -3171,6 +3188,17 @@ impl CallbackLifecycle {
     }
 }
 
+/// The lifecycle callbacks a thread's first event runs: a new thread's start,
+/// and the post-exec callback of an image's root. The root of an image that a
+/// process of the run executed (`bootstrap_successor`) is the thread that
+/// called exec, whose start the Tool already saw: only its post-exec
+/// callback runs.
+fn first_event_lifecycle(is_new: bool, root: bool) -> CallbackLifecycle {
+    let root = is_new && root;
+    let successor_root = root && crate::bootstrap::bootstrap_successor().is_some();
+    CallbackLifecycle::new(is_new && !successor_root, root)
+}
+
 enum EntryFailure {
     Tool(Error),
     Ending(Ending),
@@ -3593,6 +3621,21 @@ pub(crate) fn guest_filter_admitted() -> bool {
     GUEST_FILTER_ADMITTED.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// A successor image's adoption, when its predecessor's record says that one
+/// of the filters the image inherits is the guest's own
+/// (`bootstrap::SuccessorRecord::guest_filter`): [`GUEST_FILTER_ADMITTED`]
+/// holds here as it did in the predecessor, so the guest's signals to itself
+/// run as its own calls, under that filter, and the image's own execs record
+/// it again. One atomic store, during installation.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "rcb-clock"
+))]
+pub(crate) fn admit_inherited_guest_filter() {
+    GUEST_FILTER_ADMITTED.store(true, core::sync::atomic::Ordering::Release);
+}
+
 /// Refuses, by syscall number alone, a process creation (fork, vfork, clone
 /// or clone3) a Tool injects outside a syscall handler: a named Tool error,
 /// status 125, before anything runs, reading no guest memory. Only a syscall
@@ -3689,7 +3732,7 @@ fn read_clone3_fields(address: u64, size: u64) -> Option<[u64; 11]> {
         iov_base: address as usize as *mut libc::c_void,
         iov_len: read_len,
     };
-    let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    let pid = super::protect::current_pid();
     let read = unsafe {
         raw_syscall6(
             libc::SYS_process_vm_readv,
@@ -4066,7 +4109,7 @@ fn creation_storage() -> Result<u64, i32> {
 /// kernel fault; if it does, the process ends rather than continue with the
 /// probe's descriptor open.
 fn pidfs_available() -> Result<(), CreationHookError> {
-    let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    let pid = super::protect::current_pid();
     let pidfd = unsafe { raw_syscall6(libc::SYS_pidfd_open, [pid as u64, 0, 0, 0, 0, 0]) };
     if pidfd < 0 {
         return Err(CreationHookError::PidfsUnavailable);
@@ -4401,7 +4444,7 @@ fn read_guest(address: usize, buffer: &mut [u8]) -> bool {
         iov_base: address as *mut libc::c_void,
         iov_len: buffer.len(),
     };
-    let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    let pid = super::protect::current_pid();
     let read = unsafe {
         raw_syscall6(
             libc::SYS_process_vm_readv,
@@ -5595,6 +5638,10 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         // counter (`clock::initialize_rcb_clock`), before its first return
         // to guest code.
         crate::trap::set_paused_clock_descriptor(-1);
+        if Some(number) == crate::arch::SYS_VFORK {
+            // Its parent waits for it to exit: no exec route here.
+            exec_route::mark_copying_vfork_child();
+        }
     }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
         let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -6477,6 +6524,36 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         self.unsupported_refusal.take()
     }
 
+    /// Offered where the launcher armed the exec route for this process
+    /// (`exec_route`), on the ordinary route only (the native owner keeps
+    /// its own exec), and never in a copying vfork's child.
+    fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+        if self.native.is_some() {
+            return None;
+        }
+        exec_route::handoff_site()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        if self.native.is_some() {
+            return Err(Errno::ENOSYS);
+        }
+        exec_route::set_handoff(bytes)
+    }
+
+    /// Carried, like the handoff, into the next image the exec route starts,
+    /// on the ordinary route only (`exec_route`); the exec window answers
+    /// from it there until the runtime's own SIGSYS action.
+    fn set_exec_filter_install_answer(
+        &mut self,
+        answer: reverie::FilterInstallAnswer,
+    ) -> Result<(), Errno> {
+        if self.native.is_some() {
+            return Err(Errno::ENOSYS);
+        }
+        exec_route::set_filter_install_answer(answer)
+    }
+
     fn injected_syscalls(&self) -> Option<u64> {
         Some(self.injected_syscalls)
     }
@@ -6652,6 +6729,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         if super::native_exec::is_exec(number) {
             let site = self.native_exec_site();
             if let Some(exec) = self.exec.as_mut() {
+                // This exec is the next one, and this route carries neither
+                // the handoff nor the answer the Tool set for it: dropped
+                // here, so that a failure leaves neither to a later exec
+                // (`exec_route::take_exec_state`).
+                drop(exec_route::take_exec_state());
                 let result = exec.inject(
                     (number, raw_args),
                     self.event,
@@ -6681,7 +6763,42 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             if let Some(refusal) = self.exec_native_priority_refusal() {
                 self.unsupported_refusal = Some(refusal);
                 crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Exec);
+                drop(exec_route::take_exec_state());
                 return Err(Errno::EOPNOTSUPP);
+            }
+            if !self.runtime.exec_watch_armed() && exec_route::open() {
+                // Attach-around-exec: the launcher holds this thread through
+                // the exec and prepares the new image (`exec_route`). A
+                // successful exec does not return; a failed one returns the
+                // genuine kernel errno, untagged.
+                let reserved = self.runtime.reserved_signal_mask();
+                let guest_mask = self.resume_signal_mask().unwrap_or_else(|| {
+                    // Without the delivery gate the handler runs under the
+                    // guest's own mask, with SIGSYS added by the kernel.
+                    crate::r#unsafe::signal_mask()
+                }) & !reserved
+                    & !(1_u64 << (libc::SIGSYS - 1));
+                // Inside this thread's SIGSYS handler, after every admission
+                // check above.
+                let call = if number == libc::SYS_execveat {
+                    crate::r#unsafe::ExecCall::Execveat
+                } else {
+                    crate::r#unsafe::ExecCall::Execve
+                };
+                return match exec_route::forward(call, raw_args, guest_mask) {
+                    exec_route::ExecRouteFailure::Kernel(errno) => Err(errno),
+                    exec_route::ExecRouteFailure::Refused(reason) => {
+                        crate::fork::lifecycle_table::refused(
+                            reverie::provider::lifecycle::CallKind::Exec,
+                        );
+                        self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
+                            reverie::UnsupportedOperation::Exec,
+                            Errno::EOPNOTSUPP,
+                            reason,
+                        ));
+                        Err(Errno::EOPNOTSUPP)
+                    }
+                };
             }
             if !self.runtime.exec_watch_armed() {
                 // A typed refusal, so the Tool can tell this from an exec
@@ -6700,6 +6817,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                  are not forwarded",
                 ));
                 crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Exec);
+                drop(exec_route::take_exec_state());
                 return Err(Errno::EOPNOTSUPP);
             }
         }
@@ -6938,6 +7056,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             // terminal result this refusal is; the parked Tool
             // continuation can never take it from the guest view.
             // Unwatched, the guard below refuses.
+            drop(exec_route::take_exec_state());
             self.event.unsupported_refusal = Some(refusal);
             self.tail
                 .set_result(-i64::from(Errno::EOPNOTSUPP.into_raw()));
@@ -6995,6 +7114,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             self.admit_threads,
             ForwardRights::Runtime,
         ) {
+            if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+                // As at the unsubscribed guard: a refused exec drops what the
+                // Tool set for the next exec (`exec_route::take_exec_state`).
+                drop(exec_route::take_exec_state());
+            }
             self.tail.set_result(-i64::from(error.into_raw()));
         } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
             self.tail.set_result(result);

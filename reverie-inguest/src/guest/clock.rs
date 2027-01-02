@@ -127,8 +127,10 @@ fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
 #[cfg(feature = "coordinator-rpc")]
 pub(crate) fn pause_rcb_clock_for_installation() -> bool {
     // An inherited filter's answers can't be trusted, in every build: it can
-    // fake an ioctl's success as easily as errno it.
-    if crate::r#unsafe::seccomp_filter_count() != Some(0) {
+    // fake an ioctl's success as easily as errno it. The runtime's own
+    // filter, which a successor image inherits, admits this gate's calls
+    // and answers none.
+    if !crate::seccomp::no_foreign_filter_before_install() {
         return false;
     }
     crate::trap::set_paused_clock_descriptor(-1);

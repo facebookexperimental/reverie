@@ -232,7 +232,7 @@ reverie-inguest/src/guest/exec_private/mapped_initial/libc_relay/tool_init.rs 49
 reverie-inguest/src/guest/exec_private/native_io.rs 23
 reverie-inguest/src/guest/exec_private/tool_tls_slots.rs 11
 reverie-inguest/src/guest/generic_native_exec_driver.rs 4
-reverie-inguest/src/guest/host.rs 126
+reverie-inguest/src/guest/host.rs 123
 reverie-inguest/src/guest/host_linux.rs 4
 reverie-inguest/src/guest/installed_stack.rs 17
 reverie-inguest/src/guest/installed_tool.rs 52
@@ -268,7 +268,7 @@ reverie-inguest/src/guest/signal.rs 24
 reverie-inguest/src/guest/successor_image_guest.rs 1
 reverie-inguest/src/guest/support.rs 35
 reverie-inguest/src/guest/thread_lease.rs 2
-reverie-inguest/src/guest/tool_install.rs 27
+reverie-inguest/src/guest/tool_install.rs 26
 reverie-inguest/src/guest/tool_region.rs 59
 reverie-inguest/src/guest/tool_region_arena.rs 15
 reverie-inguest/src/guest/tool_region_constructor.rs 45
@@ -300,8 +300,8 @@ reverie-inguest/src/signal.rs 22
 reverie-inguest/src/stats.rs 2
 reverie-inguest/src/stats/native_exec.rs 5
 reverie-inguest/src/sync.rs 5
-reverie-inguest/src/trap.rs 76
-reverie-inguest/src/trap/fixed_gates.rs 37
+reverie-inguest/src/trap.rs 78
+reverie-inguest/src/trap/fixed_gates.rs 39
 reverie-inguest/src/trap/frame.rs 41
 reverie-inguest/src/trap/frame_aarch64.rs 25
 reverie-inguest/src/trap/panic_report.rs 9

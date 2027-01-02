@@ -121,7 +121,11 @@ pub(crate) enum TrapPhase {
 /// anything but name the call and end.
 pub(crate) fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: TrapPhase) -> ! {
     let mut line = StackLine::new();
-    line.push_bytes(b"reverie-inguest: a seccomp filter other than the runtime's traps syscall ");
+    line.push_bytes(if trapped_by_runs_own_filter(trap, phase) {
+        b"reverie-inguest: the run's own seccomp filter traps syscall ".as_slice()
+    } else {
+        b"reverie-inguest: a seccomp filter other than the runtime's traps syscall "
+    });
     line.push_signed(trap.number);
     line.push_bytes(b" (filter data ");
     line.push_unsigned(u64::from(trap.data));
@@ -215,6 +219,19 @@ pub(crate) fn end_by_foreign_trap(trap: &SeccompTrap) -> ! {
     line.push_bytes(FOREIGN_TRAP_LINE_END);
     report_terminal_reason(line.as_bytes());
     crate::r#unsafe::end_by_sigsys()
+}
+
+/// Whether the run's own filter trapped `trap`, met in `phase`. The run's own
+/// filters trap with the run's data (`seccomp::RUN_TRAP_TAG`). While the
+/// runtime installs, that data names the run's own filter, which a successor
+/// image inherits from its predecessor; any other data names another filter.
+/// A call through the runtime's own gate is never trapped by the run's own
+/// filter, which admits its gates, so there every data names another filter.
+/// Never inlined: it runs only on the way to ending the process, and it stays
+/// one symbol in every profile.
+#[inline(never)]
+fn trapped_by_runs_own_filter(trap: &SeccompTrap, phase: TrapPhase) -> bool {
+    trap.data == crate::seccomp::RUN_TRAP_TAG && phase != TrapPhase::Running
 }
 
 /// The longest terminal line [`report_terminal_reason`] writes, its newline
@@ -448,6 +465,33 @@ pub(crate) fn prove_runtime_filter(before: Option<u64>) -> Result<(), String> {
     check_filter_count(before, crate::r#unsafe::seccomp_filter_count())
 }
 
+/// The same proof for a successor image, which keeps the runtime filter its
+/// predecessor installed and proved: `now`, read once the runtime's own SIGSYS
+/// handler is in place, has to equal the count adoption recorded
+/// (`seccomp::runtime_filter_inherited`). Linux removes no filter, so an
+/// unchanged count means the same filters. One more was installed while this
+/// image's runtime was installing, through the exec window, which keeps no
+/// copy of it: nothing could say whether it reads the instruction pointer, so
+/// this refuses it by name.
+pub(crate) fn prove_inherited_runtime_filter(
+    recorded: Option<core::num::NonZeroU64>,
+    now: Option<u64>,
+) -> Result<(), String> {
+    match (recorded, now) {
+        (Some(recorded), Some(now)) if now == recorded.get() => Ok(()),
+        (Some(recorded), Some(now)) => Err(format!(
+            "this successor image had {recorded} seccomp filter(s) when the runtime adopted it \
+             and has {now} now, so a filter was installed while the runtime was installing, and \
+             the runtime can't tell whether it reads the instruction pointer"
+        )),
+        _ => Err(
+            "the runtime can't read this successor image's seccomp filter count, so it can't \
+             prove its own filter is among those the image inherited"
+                .to_owned(),
+        ),
+    }
+}
+
 /// [`prove_runtime_filter`]'s decision, apart from the reads.
 fn check_filter_count(before: Option<u64>, after: Option<u64>) -> Result<(), String> {
     match (before, after) {
@@ -488,6 +532,19 @@ mod tests {
             assert!(
                 refused.contains("seccomp filter"),
                 "{before:?} to {after:?}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_unchanged_count_proves_an_inherited_filter() {
+        let two = core::num::NonZeroU64::new(2);
+        assert!(super::prove_inherited_runtime_filter(two, Some(2)).is_ok());
+        for (recorded, now) in [(two, Some(3)), (two, Some(1)), (two, None), (None, Some(2))] {
+            let refused = super::prove_inherited_runtime_filter(recorded, now).unwrap_err();
+            assert!(
+                refused.contains("seccomp filter"),
+                "{recorded:?} to {now:?}: {refused}"
             );
         }
     }

@@ -37,6 +37,7 @@ use reverie::Pid;
 use reverie::Tool;
 use reverie::ToolConfiguration;
 
+use crate::exec_attach_abi::ExecAttachNotice;
 use crate::guest::context::RegisterContext;
 use crate::guest::continuation;
 use crate::guest::event::InstructionEventKind;
@@ -154,6 +155,15 @@ pub unsafe trait PatchHost {
     /// site patching is on).
     fn prepare_patcher(&self, _vdso_sites: &[reverie::vdso::VdsoSyscallSite]) -> io::Result<()> {
         Ok(())
+    }
+
+    /// This host's settings in its own encoding, for the runtime of an image
+    /// this process executes, which finds them in
+    /// [`SuccessorRecord::selectors`](crate::bootstrap::SuccessorRecord) and
+    /// must take them from there: its environment is the guest's to choose.
+    /// Asked once, after [`Self::preflight`].
+    fn successor_selectors(&self) -> Vec<u8> {
+        Vec::new()
     }
 
     /// The runtime's signal configuration.
@@ -301,23 +311,65 @@ where
     // Everything installation allocates lives in the runtime's private Tool
     // heap, never in the guest's own malloc heap; see LiteInst's installer.
     let _private_allocations = crate::guest::alloc::enter_dispatch();
+    // A successor image (attach-around-exec) adopts, first, the gate page its
+    // launcher mapped, the answer page after it, and the filter it inherited:
+    // until then its own calls trap, and the exec window's handler forwards
+    // them.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    let adopted_successor = match crate::bootstrap::bootstrap_successor() {
+        Some(record) => {
+            // The installing thread, first in installation, under the exec
+            // window's handler. An image that can't adopt them ends here: it
+            // already runs under the run's filter, without the runtime that
+            // answers what the filter traps, so no caller may run it on.
+            if let Err(error) = crate::trap::adopt_successor_gates(record) {
+                end_failed_installation(
+                    b"reverie-inguest: a new image couldn't adopt the syscall gates its launcher \
+                      mapped, so the process ends: ",
+                    &crate::guest::support::describe_io_error(&error),
+                );
+            }
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(all(feature = "fixed-syscall-gates", target_arch = "x86_64")))]
+    let adopted_successor = false;
     // Until the runtime's own SIGSYS handler comes with its filter, a seccomp
     // SIGSYS can come only from a filter the process inherited, trapping a
     // syscall this installation makes; the reporter names it and ends the
     // process. Any other inherited filter is admitted: the runtime's filter
     // stacks on it (`trap::inherited_filter`). In a process where an earlier
     // installation already installed the runtime's filter, its handler stays.
-    let reporter = if crate::seccomp::runtime_filter_installed() {
+    //
+    // An adopted successor image keeps the exec window's handler instead:
+    // the lineage filter it inherited traps every call outside the published
+    // gate, and installation makes such calls (libc's socket and connect for
+    // the coordinator connection, a Tool's own inline syscalls, LiteInst's
+    // arena setup), which the window forwards through the native gate until
+    // the runtime's own SIGSYS action replaces it (`trap::rearm_exec_window`).
+    // The window forwards only the run's own filter's traps; see below, where
+    // it is installed again.
+    let reporter = if adopted_successor || crate::seccomp::runtime_filter_installed() {
         None
     } else {
         Some(InstallReporter::arm()?)
     };
-    host.preflight()?;
+    // From here the launcher takes a successor's death for a failed start.
+    let preflight = if adopted_successor {
+        crate::guest::host::exec_route::announce(ExecAttachNotice::Started)
+            .and_then(|()| host.preflight())
+    } else {
+        host.preflight()?;
+        Ok(())
+    };
     // The guard exists from here on: in a process whose page an earlier
     // install already published, every later failure must still terminate
     // through it, and each reports its reason (`reported`). In a fresh
-    // process it is inert until publication below.
+    // process it is inert until publication below. A successor image's page is
+    // published already, so its preflight failure ends through it too.
     let mut fixed_install = FixedGateInstallation::default();
+    fixed_install.reported(preflight)?;
     fixed_install.reported(host.initialize_continuation())?;
     // The raw syscall, not libc's interposable getpid. It runs here, while
     // the reporter can still name a filter that traps it, rather than after
@@ -335,6 +387,9 @@ where
     // concrete Tool before selecting subscriptions, constructing it or
     // publishing its runtime; Config flags cannot substitute for its role.
     fixed_install.reported(T::facility_admission(rpc.config()).map_err(io::Error::other))?;
+    // The exec route, where the launcher armed it (or the successor record
+    // names it).
+    crate::guest::host::exec_route::arm(coordinator, host.successor_selectors());
     fixed_install.reported(crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd()))?;
     let stats = if let Some(stats_coordinator) = crate::bootstrap::bootstrap_stats_coordinator() {
         fixed_install.reported(crate::stats::initialize_guest_stats(stats_coordinator))?
@@ -426,6 +481,56 @@ where
     if let Some(reporter) = &reporter {
         fixed_install.reported(reporter.rearm())?;
     }
+    // The same reset removed the exec window's action from an adopted
+    // successor and blocked SIGSYS: install it again and let SIGSYS through,
+    // so the window keeps forwarding this installation's calls outside the
+    // gate until the runtime's own SIGSYS action.
+    //
+    // Which filter trapped a call matters. Forwarding alone would not keep a
+    // filter the guest stacked before its exec in force: the forwarded call
+    // ends by SIGSYS only if that filter also traps it at the native gate. A
+    // filter keyed on the instruction pointer can allow the gate's address;
+    // then the forwarded call completes, the installation can succeed where
+    // the reporter refuses, and the guest's later calls, which the runtime
+    // makes at its gate, escape that filter's TRAP rule: a wrong outcome, not
+    // only a lost diagnostic. So the window forwards a trap only when it
+    // carries the run's own data (`seccomp::RUN_TRAP_TAG`). Linux delivers the
+    // data of the newest filter that traps a call, so a filter newer than the
+    // run's shows its own data, and the window ends the image on its terminal
+    // path (`WINDOW_REASON_FOREIGN_TRAP` in `trap/fixed_gates.rs`). Where a
+    // fresh launch's reporter names the filter that traps, the window's
+    // terminal path is a death by SIGSYS that the image's output does not name
+    // itself. The limits of the data's test (a filter with the same
+    // 16-bit data, a filter older than the run's) are on
+    // `seccomp::RUN_TRAP_TAG`.
+    //
+    // Filters can still come into being here (`WINDOW_REASON_FILTER_INSTALL`).
+    // Under an undeclared answer page the window forwards a filter install:
+    // before adoption, one Linux installs ends at adoption's filter count
+    // check, by name; after it, at the second count, taken with the runtime's
+    // own SIGSYS action in place (`lifecycle`), by name too.
+    // Under a declared answer page the window answers the install instead of
+    // making it. A filter installed by a call made at a gate's address is
+    // never seen (a named gap), and the x32 forms of prctl and seccomp answer
+    // ENOSYS.
+    //
+    // Supported boundary for a filter other than the run's: for a guest call
+    // the runtime forwards unchanged, a filter that does not read the
+    // instruction pointer decides at the gate as at the call (KILL at the
+    // call, ERRNO exactly, TRAP as death by SIGSYS; USER_NOTIF, TRACE and LOG
+    // see the gate's address and the handler's context). Enforced: a forwarded
+    // install whose program reads the instruction pointer is refused in steady
+    // state; a declared window answers instead of installing; an undeclared
+    // window install ends the installation at one of the two counts, as above;
+    // a newer filter's trap of a guest call
+    // is never dispatched (`trap::inherited_filter`) nor forwarded by the
+    // window.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    if adopted_successor {
+        // Right after the guest signal state was prepared, before any later
+        // installation call.
+        fixed_install.reported(crate::trap::rearm_exec_window())?;
+    }
     let syscall_subscriptions = subscriptions.iter_syscalls().collect();
     if remove_coordinator_environment {
         // SAFETY: tool installation runs before application-created threads.
@@ -486,6 +591,13 @@ where
         site_patching,
         &vdso_sites,
     );
+    // An adopted successor's answer page goes once the runtime's own SIGSYS
+    // action (`crate::install`, in activate_runtime) replaced the exec
+    // window's, which alone reads it.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    if adopted_successor && result.is_ok() {
+        crate::trap::release_successor_answer_page();
+    }
     // A guard router reserves its signal from the guest, which the runtime
     // mask does not leave out, so the gate refuses it.
     let result = result.and_then(|()| {
@@ -501,6 +613,14 @@ where
                 io::ErrorKind::Unsupported,
                 "the paused guest clock refuses a runtime with a signal routing handler",
             ))
+        } else {
+            Ok(())
+        }
+    });
+    // The launcher stops watching a successor image's start here.
+    let result = result.and_then(|()| {
+        if adopted_successor {
+            crate::guest::host::exec_route::announce(ExecAttachNotice::Adopted)
         } else {
             Ok(())
         }
@@ -578,11 +698,12 @@ fn activate_runtime(
     // seccomp filter inherited from before the runtime could make the
     // runtime's own signal calls report success without running; with
     // handlers admitted the guest cannot add one later (see
-    // record_filter_baseline). So admit handlers only in a process with none,
-    // and only in one whose memory all has protection key 0.
+    // record_filter_baseline). So admit handlers only in a process with none
+    // but the runtime's own, which a successor image inherits, and only in
+    // one whose memory all has protection key 0.
     let admitted = sigalrm_handlers
         && !site_patching
-        && unsafe { crate::guest::sigalrm::seccomp_filter_count() } == Some(0)
+        && crate::seccomp::no_foreign_filter_before_install()
         && unsafe { crate::guest::sigalrm::protection_keys_in_use() } == Some(false);
     if admitted {
         // In ordinary context, before any guest call: the restorer check
@@ -657,34 +778,46 @@ impl FixedGateInstallation {
 impl Drop for FixedGateInstallation {
     fn drop(&mut self) {
         if !self.complete && crate::trap::fixed_gates_published() {
-            let mut line = crate::guest::support::StackLine::new();
-            line.push_bytes(
+            let reason = self
+                .reason
+                .as_deref()
+                .unwrap_or("installation did not complete");
+            end_failed_installation(
                 b"reverie-inguest: installation failed after the fixed syscall gates were \
                   published, so the process ends: ",
+                reason,
             );
-            line.push_bytes(
-                self.reason
-                    .as_deref()
-                    .unwrap_or("installation did not complete")
-                    .as_bytes(),
-            );
-            line.push_bytes(b"\n");
-            unsafe {
-                crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
-                raw_syscall6(
-                    libc::SYS_exit_group,
-                    [
-                        crate::trap::inherited_filter::TERMINAL_STATUS as u64,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                );
-                crate::arch::trap_unreachable();
-            }
         }
+    }
+}
+
+/// Ends this process, whose installation failed where no guest code may run on:
+/// `what` and `reason` go to standard error, and `reason` to the launcher of a
+/// successor image, which ends the run with it. An image a launcher started has
+/// none to tell. A launcher that can't be reached learns of the failure from
+/// the death itself.
+fn end_failed_installation(what: &[u8], reason: &str) -> ! {
+    crate::guest::host::exec_route::announce_failure(reason);
+    let mut line = crate::guest::support::StackLine::new();
+    line.push_bytes(what);
+    line.push_bytes(reason.as_bytes());
+    line.push_bytes(b"\n");
+    // SAFETY: the line is this frame's, and exit_group reads no memory. If
+    // neither call ends the process, the trap does.
+    unsafe {
+        crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
+        raw_syscall6(
+            libc::SYS_exit_group,
+            [
+                crate::trap::inherited_filter::TERMINAL_STATUS as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        crate::arch::trap_unreachable();
     }
 }
 
