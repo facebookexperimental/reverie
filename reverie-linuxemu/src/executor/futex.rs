@@ -15,12 +15,20 @@ pub(super) fn futex<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &M,
     args: &[u64; 6],
 ) -> i64 {
+    futex_in_run(memory, None, args)
+}
+
+pub(super) fn futex_in_run<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: Option<&LoadedStaticElf>,
+    args: &[u64; 6],
+) -> i64 {
     let operation = args[1] as libc::c_int;
     let command = operation & libc::FUTEX_CMD_MASK;
     // sys_futex imports and validates timeout-bearing commands before
     // do_futex observes either futex word. Own that copied value instead of
     // retaining a guest mapping for the duration of a blocking host wait.
-    let timeout = if args[3] != 0
+    let mut timeout = if args[3] != 0
         && matches!(
             command,
             libc::FUTEX_WAIT
@@ -68,6 +76,40 @@ pub(super) fn futex<M: GuestMemoryAccess<Error = crate::Error>>(
             | libc::FUTEX_LOCK_PI2
     ) {
         return negative_errno(libc::ENOSYS);
+    }
+
+    // A standalone guest computes its deadlines from the logical
+    // clock, so an absolute one sits near zero or at the fixed epoch
+    // and the host would expire it at once. Translate it to the same
+    // distance ahead of the host's clock. FUTEX_WAIT is the relative
+    // command; every other timeout here is absolute.
+    let mut logical_spent = None;
+    if let Some(request) = timeout {
+        if command == libc::FUTEX_WAIT {
+            logical_spent = state.and_then(logical_nanos).map(|now| {
+                now.saturating_add(
+                    (request.tv_sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(request.tv_nsec as u64),
+                )
+            });
+        } else {
+            // LOCK_PI's deadline is always realtime, and Linux
+            // rejects the flag on it.
+            let realtime =
+                command == libc::FUTEX_LOCK_PI || operation & libc::FUTEX_CLOCK_REALTIME != 0;
+            if let Some(remaining) = state.and_then(|s| logical_remaining(s, request, realtime)) {
+                logical_spent = state.and_then(|s| logical_target(s, request, realtime));
+                timeout = Some(host_deadline(
+                    if realtime {
+                        libc::CLOCK_REALTIME
+                    } else {
+                        libc::CLOCK_MONOTONIC
+                    },
+                    remaining,
+                ));
+            }
+        }
     }
 
     // These non-PI handlers enter get_futex_key before any error with a
@@ -144,6 +186,12 @@ pub(super) fn futex<M: GuestMemoryAccess<Error = crate::Error>>(
     } else {
         result as i64
     };
+    if result == negative_errno(libc::ETIMEDOUT)
+        && let Some(spent) = logical_spent
+        && let Some(state) = state
+    {
+        logical_wait_timed_out(state, spent);
+    }
     drop((uaddr, second_operand, timeout));
     result
 }

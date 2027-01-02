@@ -43,21 +43,269 @@ fn host_clock_id(clock_id: libc::clockid_t) -> Result<libc::clockid_t, i64> {
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review the standalone logical clock and its sleeps.
+
+/// What guest work charges, in nanoseconds. Dispatch charges both
+/// for every call it serves: the entry that reached the call is user
+/// time, serving it is system time, and the run's clock moves by the
+/// two together. That's what keeps CPU time from outrunning the
+/// monotonic clock. A compute-bound guest under-reports, since KVM
+/// gives LinuxEmu no instruction count and a stretch without an exit
+/// charges nothing until the next one.
+///
+/// Two routes around these calls deserve naming. The vDSO isn't one:
+/// the canonical image's `__vdso_clock_gettime` is a syscall stub, so
+/// glibc's reading arrives here as a call. File times are, and they're
+/// still the host's. A guest's clock says 2026 while `stat` reports
+/// the host's date, and builds compare exactly those two, so closing
+/// that divergence is its own slice rather than a line here.
+const LOGICAL_USER_NANOS: u64 = 1_000_000;
+const LOGICAL_SYSTEM_NANOS: u64 = 1_000_000;
+/// A standalone run's date at its epoch, 2026-01-01 UTC. Fixed, so a
+/// guest can't learn when its launcher ran it.
+const LOGICAL_EPOCH_SECONDS: u64 = 1_767_225_600;
+
+/// Move the clock forward by `nanos`, saturating. An enormous sleep
+/// must not wrap time backwards.
+fn advance_logical_clock(state: &LoadedStaticElf, nanos: u64) {
+    let _ = state.logical_clock.try_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |now| Some(now.saturating_add(nanos)),
+    );
+}
+
+/// Charge one call dispatch is about to serve, to the caller's own
+/// CPU totals and to the run's clock. A run with a tool above it
+/// charges nothing, since the tool answers time itself.
+pub(super) fn charge_logical_call(state: &LoadedStaticElf) {
+    if state.extension_table.identity().is_none() {
+        return;
+    }
+    // The clock moves first, so a sibling can't read more CPU time
+    // than monotonic time between the two updates.
+    advance_logical_clock(state, LOGICAL_USER_NANOS + LOGICAL_SYSTEM_NANOS);
+    state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .charge_cpu(state.tid, LOGICAL_USER_NANOS, LOGICAL_SYSTEM_NANOS);
+}
+
+/// The readings themselves don't charge anything. Dispatch already
+/// charged the call that asked, and charging here too would make the
+/// unit clock reads again.
+pub(super) fn logical_nanos(state: &LoadedStaticElf) -> Option<u64> {
+    state.extension_table.identity().map(|_| {
+        state
+            .logical_clock
+            .load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+/// How long a standalone guest's absolute deadline still has to run,
+/// in nanoseconds, or `None` in a run whose tool answers time. A
+/// deadline already reached is zero, and one too far away saturates
+/// rather than looking like the past. Guest deadlines computed from
+/// the logical clock sit near zero or at the fixed epoch, so handing
+/// one to the host untranslated expires every timed wait at once.
+pub(super) fn logical_target(
+    state: &LoadedStaticElf,
+    deadline: libc::timespec,
+    realtime: bool,
+) -> Option<u64> {
+    logical_nanos(state)?;
+    let base = if realtime {
+        i128::from(LOGICAL_EPOCH_SECONDS)
+    } else {
+        0
+    };
+    let target =
+        (i128::from(deadline.tv_sec) - base) * 1_000_000_000 + i128::from(deadline.tv_nsec);
+    let target = u64::try_from(target.max(0)).unwrap_or(u64::MAX);
+    Some(target)
+}
+
+pub(super) fn logical_remaining(
+    state: &LoadedStaticElf,
+    deadline: libc::timespec,
+    realtime: bool,
+) -> Option<u64> {
+    Some(logical_target(state, deadline, realtime)?.saturating_sub(logical_nanos(state)?))
+}
+
+/// The host's absolute deadline `remaining` nanoseconds from now, on
+/// `clock`. Zero stays in the host's past, as Linux has a deadline
+/// already reached.
+pub(super) fn host_deadline(clock: libc::clockid_t, remaining: u64) -> libc::timespec {
+    if remaining == 0 {
+        return libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+    }
+    let now = nix::time::clock_gettime(nix::time::ClockId::from_raw(clock))
+        .map(|t| *t.as_ref())
+        .unwrap_or(libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        });
+    let nanos = (now.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec.max(0) as u64)
+        .saturating_add(remaining);
+    libc::timespec {
+        tv_sec: (nanos / 1_000_000_000).min(i64::MAX as u64) as i64,
+        tv_nsec: (nanos % 1_000_000_000) as i64,
+    }
+}
+
+/// A wait that timed out reached its deadline, so the run's clock
+/// moves up to that target and no further. Adding the distance
+/// instead would let eight threads on one deadline move the clock
+/// eight times. A wait something woke charges only the call itself,
+/// since measuring the host would put the host's speed in a
+/// guest-visible clock.
+pub(super) fn logical_wait_timed_out(state: &LoadedStaticElf, target: u64) {
+    if state.extension_table.identity().is_some() {
+        state
+            .logical_clock
+            .fetch_max(target, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn logical_timespec(nanos: u64, realtime: bool) -> libc::timespec {
+    libc::timespec {
+        tv_sec: (nanos / 1_000_000_000 + if realtime { LOGICAL_EPOCH_SECONDS } else { 0 }) as i64,
+        tv_nsec: (nanos % 1_000_000_000) as i64,
+    }
+}
+
+/// What a pending signal does to a logical sleep that would have to
+/// wait, or `None` where nothing stops it. The helper wants the
+/// signal transaction held, as the poll paths hold it.
+fn logical_sleep_signal(state: &LoadedStaticElf) -> Option<i64> {
+    let transaction = state.signal_transaction.clone();
+    let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+    // Bind the mask first: a guard in the argument would live for the
+    // whole call, and the helper takes that same lock.
+    let blocked = state.thread_signals.lock().blocked;
+    match temporary_mask_signal(state, blocked) {
+        TemporaryMaskSignal::None => None,
+        TemporaryMaskSignal::Interrupts => Some(negative_errno(libc::EINTR)),
+        // A signal Linux would discard or stop on leaves a restart a
+        // scalar return can't express, so this stays refused, as poll
+        // refuses it.
+        TemporaryMaskSignal::Unrepresentable => Some(negative_errno(libc::ENOSYS)),
+    }
+}
+
+fn read_logical_request<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    address: u64,
+) -> Result<libc::timespec, i64> {
+    if address == 0 {
+        return Err(negative_errno(libc::EFAULT));
+    }
+    let request = read_guest_struct::<libc::timespec>(memory, address)?;
+    if request.tv_sec < 0 || !(0..1_000_000_000).contains(&request.tv_nsec) {
+        return Err(negative_errno(libc::EINVAL));
+    }
+    Ok(request)
+}
+
+/// A logical sleep: the clock moves by the request instead of anyone
+/// waiting. A signal that's pending and unblocked interrupts it with
+/// the whole request remaining, as Linux does for a sleep that never
+/// got to wait, and the clock doesn't move by the request.
+fn logical_sleep<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    request_address: u64,
+    remainder_address: u64,
+) -> i64 {
+    let request = match read_logical_request(memory, request_address) {
+        Ok(request) => request,
+        Err(error) => return error,
+    };
+    if let Some(error) = logical_sleep_signal(state) {
+        if error == negative_errno(libc::EINTR)
+            && remainder_address != 0
+            && write_struct(memory, remainder_address, &request) != 0
+        {
+            return negative_errno(libc::EFAULT);
+        }
+        return error;
+    }
+    let nanos = (request.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(request.tv_nsec as u64);
+    let target = logical_nanos(state).unwrap_or(0).saturating_add(nanos);
+    logical_wait_timed_out(state, target);
+    0
+}
+
 pub(super) fn nanosleep<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
+    if state.extension_table.identity().is_some() {
+        return logical_sleep(memory, state, args[0], args[1]);
+    }
     host_sleep(memory, None, 0, args[0], args[1])
 }
 
 pub(super) fn clock_nanosleep<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
     let clock_id = match host_clock_id(args[0] as libc::clockid_t) {
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
+    if state.extension_table.identity().is_some() {
+        // Linux also sleeps on the process CPU clock and TAI. This
+        // backend doesn't, so those sleeps answer EOPNOTSUPP with no
+        // refusal recorded, which is a named gap rather than a
+        // claim that Linux refuses them too.
+        if !matches!(
+            clock_id,
+            libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC | libc::CLOCK_BOOTTIME
+        ) {
+            return negative_errno(if (0..=11).contains(&clock_id) {
+                libc::EOPNOTSUPP
+            } else {
+                libc::EINVAL
+            });
+        }
+        // Linux reads TIMER_ABSTIME and ignores the rest.
+        let flags = args[1] as libc::c_int;
+        if flags & libc::TIMER_ABSTIME == 0 {
+            return logical_sleep(memory, state, args[2], args[3]);
+        }
+        // An absolute logical deadline. One already reached needs no
+        // wait, so a pending signal doesn't interrupt it; one ahead
+        // waits, and the signal check comes before the clock moves.
+        // Linux stores no remainder for an absolute sleep.
+        let request = match read_logical_request(memory, args[2]) {
+            Ok(request) => request,
+            Err(error) => return error,
+        };
+        let remaining =
+            logical_remaining(state, request, clock_id == libc::CLOCK_REALTIME).unwrap_or(0);
+        if remaining == 0 {
+            return 0;
+        }
+        if let Some(error) = logical_sleep_signal(state) {
+            return error;
+        }
+        let target = logical_target(state, request, clock_id == libc::CLOCK_REALTIME).unwrap_or(0);
+        logical_wait_timed_out(state, target);
+        return 0;
+    }
     host_sleep(
         memory,
         Some(clock_id),
@@ -116,12 +364,45 @@ fn host_sleep<M: GuestMemoryAccess<Error = crate::Error>>(
 
 pub(super) fn clock_gettime<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
     let clock_id = match host_clock_id(args[0] as libc::clockid_t) {
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
+    if let Some(nanos) = logical_nanos(state) {
+        // The CPU clocks read the caller's own counter, never the
+        // run's clock: a sleep moves that one by seconds the guest
+        // didn't spend, and another process's calls move it too.
+        let (nanos, realtime) = match clock_id {
+            libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE | libc::CLOCK_REALTIME_ALARM => {
+                (nanos, true)
+            }
+            // TAI runs 37 seconds ahead of UTC at the fixed epoch.
+            libc::CLOCK_TAI => (nanos.saturating_add(37_000_000_000), true),
+            libc::CLOCK_MONOTONIC
+            | libc::CLOCK_MONOTONIC_COARSE
+            | libc::CLOCK_MONOTONIC_RAW
+            | libc::CLOCK_BOOTTIME
+            | libc::CLOCK_BOOTTIME_ALARM => (nanos, false),
+            libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
+                let (thread, process) = state
+                    .task_lifecycle
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cpu_totals(state.tid);
+                let (user, system) = if clock_id == libc::CLOCK_THREAD_CPUTIME_ID {
+                    thread
+                } else {
+                    process
+                };
+                (user.saturating_add(system), false)
+            }
+            _ => return negative_errno(libc::EINVAL),
+        };
+        return write_struct(memory, args[1], &logical_timespec(nanos, realtime));
+    }
     let time = match nix::time::clock_gettime(nix::time::ClockId::from_raw(clock_id)) {
         Ok(time) => time,
         Err(error) => return io_error(error.into()),
@@ -240,6 +521,7 @@ fn guest_cpu_clock_is_valid(state: &LoadedStaticElf, clock_id: libc::clockid_t) 
 /// `copy_to_user`, which stores the writable prefix before it faults.
 pub(super) fn gettimeofday<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
     const TV_USEC_OFFSET: u64 = std::mem::offset_of!(libc::timeval, tv_usec) as u64;
@@ -248,6 +530,26 @@ pub(super) fn gettimeofday<M: GuestMemoryAccess<Error = crate::Error>>(
         tv_usec: 0,
     };
     let mut zone = [0 as libc::c_int; 2];
+    if let Some(nanos) = logical_nanos(state) {
+        let t = logical_timespec(nanos, true);
+        time = libc::timeval {
+            tv_sec: t.tv_sec,
+            tv_usec: t.tv_nsec / 1000,
+        };
+        if args[0] != 0 {
+            let stored = memory.put_user_u64(args[0], time.tv_sec as u64).is_ok()
+                && args[0]
+                    .checked_add(TV_USEC_OFFSET)
+                    .is_some_and(|a| memory.put_user_u64(a, time.tv_usec as u64).is_ok());
+            if !stored {
+                return negative_errno(libc::EFAULT);
+            }
+        }
+        if args[1] != 0 && memory.copy_to_user(args[1], &[0; 8]).is_err() {
+            return negative_errno(libc::EFAULT);
+        }
+        return 0;
+    }
     // SAFETY: both pointers name live host storage of the kernel's layouts.
     if unsafe { libc::syscall(libc::SYS_gettimeofday, &mut time, zone.as_mut_ptr()) } != 0 {
         return io_error(std::io::Error::last_os_error());
@@ -276,10 +578,15 @@ pub(super) fn gettimeofday<M: GuestMemoryAccess<Error = crate::Error>>(
 /// EFAULT.
 pub(super) fn time<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
     // SAFETY: a null tloc asks only for the value.
-    let seconds = unsafe { libc::time(std::ptr::null_mut()) };
+    let seconds = match logical_nanos(state) {
+        Some(nanos) => logical_timespec(nanos, true).tv_sec,
+        // SAFETY: a null tloc asks only for the value.
+        None => unsafe { libc::time(std::ptr::null_mut()) },
+    };
     if args[0] != 0 && memory.put_user_u64(args[0], seconds as u64).is_err() {
         return negative_errno(libc::EFAULT);
     }

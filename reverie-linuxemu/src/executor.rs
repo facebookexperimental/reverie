@@ -839,6 +839,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
                 real: true,
             },
         },
+        logical_clock: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: Arc::new(Mutex::new(
             crate::credentials::ResourceLimits::from_launcher(false),
         )),
@@ -27124,6 +27125,489 @@ mod tests {
         );
         let proc: libc::stat = read_struct(&memory, 0x400);
         assert_eq!((proc.st_uid, proc.st_gid), (0, 0), "proc drops to root");
+    }
+
+    fn checked_call(
+        executor: &mut ElfExecutor,
+        memory: &GuestMemory,
+        number: libc::c_long,
+        args: [u64; 6],
+    ) -> i64 {
+        executor
+            .execute_checked(&SyscallRequest::new(number as u64, args), memory)
+            .unwrap()
+    }
+
+    fn standalone_clock(executor: &mut ElfExecutor, memory: &GuestMemory, clock: i32) -> i64 {
+        assert_eq!(
+            checked_call(
+                executor,
+                memory,
+                libc::SYS_clock_gettime,
+                [clock as u64, 0x400, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let t: libc::timespec = read_struct(memory, 0x400);
+        t.tv_sec * 1_000_000_000 + t.tv_nsec
+    }
+
+    fn write_timespec(memory: &mut GuestMemory, address: u64, sec: i64, nsec: i64) {
+        let request = libc::timespec {
+            tv_sec: sec,
+            tv_nsec: nsec,
+        };
+        // SAFETY: the timespec is live for the copy and 16 bytes long.
+        memory
+            .write(address, unsafe {
+                std::slice::from_raw_parts((&request as *const libc::timespec).cast::<u8>(), 16)
+            })
+            .unwrap();
+    }
+
+    /// A standalone run's clock is its own, and guest work moves it.
+    /// The charge is per call dispatch serves, so five hundred calls
+    /// that never read the clock still move it by a second; a charge
+    /// in the readings would show one call's worth instead.
+    #[test]
+    fn a_standalone_clock_is_logical_and_a_sleep_advances_it() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let first = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        assert_eq!(first, 2_000_000, "one call, charged user and system");
+        for _ in 0..500 {
+            checked_call(&mut executor, &memory, libc::SYS_getpid, [0; 6]);
+        }
+        let second = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        assert_eq!(second - first, 501 * 2_000_000, "every call charged");
+        // A five-second sleep returns at once and moves the clock.
+        write_timespec(&mut memory, 0x400, 5, 0);
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_nanosleep,
+                [0x400, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let after = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        assert!(after - second >= 5_000_000_000, "{second} -> {after}");
+        // Realtime, gettimeofday and time agree with it.
+        let real = standalone_clock(&mut executor, &memory, libc::CLOCK_REALTIME);
+        assert!(
+            (1_767_225_600_000_000_000..1_767_225_660_000_000_000).contains(&real),
+            "realtime {real} is the fixed epoch"
+        );
+        assert_eq!(
+            checked_call(&mut executor, &memory, libc::SYS_time, [0; 6]),
+            real / 1_000_000_000
+        );
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_gettimeofday,
+                [0x400, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let tv: libc::timeval = read_struct(&memory, 0x400);
+        assert!((tv.tv_sec - real / 1_000_000_000).abs() <= 1);
+        // A bad clock and a bad request keep Linux's errors, and an
+        // enormous sleep saturates instead of wrapping time backwards.
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_clock_gettime,
+                [999, 0x400, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        write_timespec(&mut memory, 0x400, -1, 0);
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_nanosleep,
+                [0x400, 0, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        write_timespec(&mut memory, 0x400, i64::MAX, 999_999_999);
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_nanosleep,
+                [0x400, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_clock_gettime,
+                [libc::CLOCK_MONOTONIC as u64, 0x400, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let end: libc::timespec = read_struct(&memory, 0x400);
+        assert!(
+            end.tv_sec > after / 1_000_000_000,
+            "time didn't wrap: {end:?}"
+        );
+    }
+
+    /// The CPU clocks are the caller's own counter. A sleep isn't CPU
+    /// time, and neither is another process's work, though both move
+    /// the run's clock.
+    #[test]
+    fn a_standalone_cpu_clock_excludes_sleeps_and_other_processes() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        for _ in 0..50 {
+            checked_call(&mut executor, &memory, libc::SYS_getpid, [0; 6]);
+        }
+        let cpu = standalone_clock(&mut executor, &memory, libc::CLOCK_PROCESS_CPUTIME_ID);
+        assert_eq!(
+            standalone_clock(&mut executor, &memory, libc::CLOCK_THREAD_CPUTIME_ID) - cpu,
+            2_000_000,
+            "one thread, so the two differ by the reading itself"
+        );
+        write_timespec(&mut memory, 0x400, 5, 0);
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_nanosleep,
+                [0x400, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let mut child = executor.fork_child(7, false, false).unwrap();
+        for _ in 0..500 {
+            checked_call(&mut child, &memory, libc::SYS_getpid, [0; 6]);
+        }
+        let cpu_after = standalone_clock(&mut executor, &memory, libc::CLOCK_PROCESS_CPUTIME_ID);
+        assert!(
+            cpu_after - cpu < 20_000_000,
+            "a sleep and a child's work aren't this process's CPU: {cpu} -> {cpu_after}"
+        );
+        assert!(
+            standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC) > 6_000_000_000,
+            "though the run's clock carried both"
+        );
+    }
+
+    /// A signal that's pending and unblocked interrupts a logical
+    /// sleep with the whole request remaining, relative or absolute,
+    /// and the clock doesn't move by the request. A blocked one lets
+    /// the sleep complete, a deadline already reached needs no wait,
+    /// and flags Linux doesn't define are ignored.
+    /// A logical sleep answers at once. This runs on its own thread
+    /// with a short receive timeout because the failure it guards is
+    /// a deadlock: the signal check once held the thread-signal lock
+    /// while its helper took it, and a suite timeout half an hour
+    /// later is a poor way to learn that.
+    #[test]
+    fn a_standalone_sleep_answers_without_waiting() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = TestDir::new();
+            let (state, _) = standalone_status(&root);
+            let mut executor = ElfExecutor::new(state, false);
+            let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            write_timespec(&mut memory, 0x400, 5, 0);
+            let result = checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_nanosleep,
+                [0x400, 0, 0, 0, 0, 0],
+            );
+            let _ = sender.send(result);
+        });
+        assert_eq!(
+            receiver.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(0),
+            "a logical sleep must not wait or deadlock"
+        );
+    }
+
+    #[test]
+    fn a_pending_signal_interrupts_a_standalone_sleep() {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let pid = state.pid;
+        write_timespec(&mut memory, 0x400, 5, 250_000_000);
+        // Blocked first, on its own signal: this sleep completes.
+        test_block_signal(&mut state, libc::SIGUSR2);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_kill,
+                [pid as u64, libc::SIGUSR2 as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_nanosleep,
+                [0x400, 0x500, 0, 0, 0, 0]
+            ),
+            0,
+            "a blocked signal doesn't interrupt"
+        );
+        let cell = state.logical_clock.clone();
+        let clock = move || cell.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(clock(), 5_250_000_000);
+        // Now one nothing blocks.
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_kill,
+                [pid as u64, libc::SIGUSR1 as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        memory.write(0x500, &[0; 16]).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_nanosleep,
+                [0x400, 0x500, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EINTR)
+        );
+        let remaining: libc::timespec = read_struct(&memory, 0x500);
+        assert_eq!(
+            (remaining.tv_sec, remaining.tv_nsec),
+            (5, 250_000_000),
+            "the whole request remains"
+        );
+        assert_eq!(clock(), 5_250_000_000, "an interrupted sleep moves nothing");
+        // An absolute deadline ahead interrupts the same way, with no
+        // remainder; one already reached returns at once.
+        write_timespec(&mut memory, 0x400, 60, 0);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_clock_nanosleep,
+                [
+                    libc::CLOCK_MONOTONIC as u64,
+                    libc::TIMER_ABSTIME as u64,
+                    0x400,
+                    0x500,
+                    0,
+                    0
+                ]
+            ),
+            negative_errno(libc::EINTR)
+        );
+        assert_eq!(clock(), 5_250_000_000, "the deadline didn't arrive");
+        write_timespec(&mut memory, 0x400, 1, 0);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_clock_nanosleep,
+                [
+                    libc::CLOCK_MONOTONIC as u64,
+                    libc::TIMER_ABSTIME as u64,
+                    0x400,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0,
+            "a deadline already reached needs no wait"
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_clock_nanosleep,
+                [libc::CLOCK_MONOTONIC as u64, 0x40, 0x400, 0, 0, 0]
+            ),
+            negative_errno(libc::EINTR),
+            "Linux ignores flags it doesn't define, so the signal decides"
+        );
+        // A deadline too far away to represent waits, so the pending
+        // signal interrupts it instead of overflow looking like the past.
+        write_timespec(&mut memory, 0x400, i64::MAX, 999_999_999);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_clock_nanosleep,
+                [
+                    libc::CLOCK_MONOTONIC as u64,
+                    libc::TIMER_ABSTIME as u64,
+                    0x400,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            negative_errno(libc::EINTR),
+            "a far deadline isn't a past one"
+        );
+    }
+
+    /// A timed wait whose deadline came from the logical clock waits
+    /// its real distance. Untranslated, the host sees a deadline near
+    /// zero and expires it at once, which is the failure this guards:
+    /// the futex has to spend most of its 300 ms, the run's clock has
+    /// to move by the wait, and a timerfd armed five logical seconds
+    /// out mustn't already be readable.
+    #[test]
+    fn a_standalone_timed_wait_waits_its_logical_distance() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.write(0x300, &0_u32.to_ne_bytes()).unwrap();
+        let now = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        let deadline = now + 300_000_000;
+        write_timespec(
+            &mut memory,
+            0x400,
+            deadline / 1_000_000_000,
+            deadline % 1_000_000_000,
+        );
+        let started = std::time::Instant::now();
+        let result = checked_call(
+            &mut executor,
+            &memory,
+            libc::SYS_futex,
+            [
+                0x300,
+                (libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG) as u64,
+                0,
+                0x400,
+                0,
+                u32::MAX as u64,
+            ],
+        );
+        assert_eq!(result, negative_errno(libc::ETIMEDOUT));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(200),
+            "the wait expired early after {:?}",
+            started.elapsed()
+        );
+        let after = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        assert!(
+            after - now >= 300_000_000,
+            "the clock carried the wait: {now} -> {after}"
+        );
+        // A timerfd on the same clock.
+        let fd = checked_call(
+            &mut executor,
+            &memory,
+            libc::SYS_timerfd_create,
+            [
+                libc::CLOCK_MONOTONIC as u64,
+                libc::TFD_NONBLOCK as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(fd >= 0, "timerfd {fd}");
+        let now = standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC);
+        memory.write(0x400, &[0; 16]).unwrap();
+        write_timespec(
+            &mut memory,
+            0x410,
+            (now + 5_000_000_000) / 1_000_000_000,
+            (now + 5_000_000_000) % 1_000_000_000,
+        );
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_timerfd_settime,
+                [fd as u64, libc::TFD_TIMER_ABSTIME as u64, 0x400, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_timerfd_gettime,
+                [fd as u64, 0x500, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let current: libc::itimerspec = read_struct(&memory, 0x500);
+        assert!(
+            current.it_value.tv_sec >= 1,
+            "five logical seconds remain: {current:?}"
+        );
+        // The common case: a default condvar deadline is realtime.
+        let real = standalone_clock(&mut executor, &memory, libc::CLOCK_REALTIME);
+        let deadline = real + 200_000_000;
+        write_timespec(
+            &mut memory,
+            0x400,
+            deadline / 1_000_000_000,
+            deadline % 1_000_000_000,
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            checked_call(
+                &mut executor,
+                &memory,
+                libc::SYS_futex,
+                [
+                    0x300,
+                    (libc::FUTEX_WAIT_BITSET
+                        | libc::FUTEX_PRIVATE_FLAG
+                        | libc::FUTEX_CLOCK_REALTIME) as u64,
+                    0,
+                    0x400,
+                    0,
+                    u32::MAX as u64
+                ]
+            ),
+            negative_errno(libc::ETIMEDOUT)
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(120),
+            "realtime expired early: {:?}",
+            started.elapsed()
+        );
+        // Two waiters on one deadline move the clock once: reaching a
+        // target the clock already holds changes nothing, where adding
+        // each waiter's distance would move it again.
+        let target =
+            standalone_clock(&mut executor, &memory, libc::CLOCK_MONOTONIC) as u64 + 1_000_000_000;
+        logical_wait_timed_out(&executor.state, target);
+        logical_wait_timed_out(&executor.state, target);
+        assert_eq!(
+            executor
+                .state
+                .logical_clock
+                .load(std::sync::atomic::Ordering::SeqCst),
+            target,
+            "one deadline, one second"
+        );
     }
 
     /// A refused exec ends the run, which is the case an ordinary

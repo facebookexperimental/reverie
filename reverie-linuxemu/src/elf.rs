@@ -389,6 +389,12 @@ pub struct TaskLifecycleState {
     /// them publish too.
     pub capability_bounding: u64,
     pub capability_ambient: u64,
+    /// This task's logical CPU time, in nanoseconds. Dispatch charges
+    /// every served call here and to the run's clock together, so a
+    /// guest's CPU clocks can't outrun its monotonic clock, and a sleep
+    /// moves the clock without touching these.
+    pub cpu_user_nanos: u64,
+    pub cpu_system_nanos: u64,
     pub real_parent: Option<reverie::SignalTaskIdentity>,
     pub parent_death_signal: i32,
 }
@@ -419,6 +425,11 @@ pub struct TaskLifecycleTable {
     /// reaped; reuse of the numeric pid (`register`) also discards
     /// them. One entry per exited process.
     zombie_capabilities: std::collections::BTreeMap<(i32, u64), crate::credentials::CapabilitySets>,
+    /// Exited threads' CPU totals by process, so a process total
+    /// doesn't go backwards when a worker dies. The reap that moves a
+    /// child's total into its parent arrives with the readings that
+    /// need children; until then the entry stays with its process.
+    exited_cpu: std::collections::BTreeMap<(i32, u64), (u64, u64)>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.
     root_tgid: Option<i32>,
@@ -476,6 +487,8 @@ impl TaskLifecycleTable {
                 capability_inheritable: 0,
                 capability_bounding: crate::credentials::capability_mask(),
                 capability_ambient: 0,
+                cpu_user_nanos: 0,
+                cpu_system_nanos: 0,
                 real_parent: None,
                 parent_death_signal: 0,
             },
@@ -608,6 +621,14 @@ impl TaskLifecycleTable {
                 },
             );
         }
+        {
+            let total = self
+                .exited_cpu
+                .entry((task.tgid, task.process_generation))
+                .or_default();
+            total.0 = total.0.saturating_add(task.cpu_user_nanos);
+            total.1 = total.1.saturating_add(task.cpu_system_nanos);
+        }
         let exit = self
             .process_exits
             .entry((task.tgid, task.process_generation))
@@ -679,6 +700,34 @@ impl TaskLifecycleTable {
     /// so it answers `ESRCH` as for a gone task.
     pub(crate) fn release_zombie_capabilities(&mut self, tgid: i32, process_generation: u64) {
         self.zombie_capabilities.remove(&(tgid, process_generation));
+    }
+
+    /// Charge one served call to a task. A task the table doesn't
+    /// know charges nothing, since no process total could carry it.
+    pub(crate) fn charge_cpu(&mut self, tid: i32, user: u64, system: u64) {
+        if let Some(task) = self.tasks.get_mut(&tid) {
+            task.cpu_user_nanos = task.cpu_user_nanos.saturating_add(user);
+            task.cpu_system_nanos = task.cpu_system_nanos.saturating_add(system);
+        }
+    }
+
+    /// A thread's CPU total and its process's, each (user, system) in
+    /// nanoseconds. The process carries its exited threads too.
+    pub(crate) fn cpu_totals(&self, tid: i32) -> ((u64, u64), (u64, u64)) {
+        let Some(task) = self.tasks.get(&tid) else {
+            return ((0, 0), (0, 0));
+        };
+        let key = (task.tgid, task.process_generation);
+        let mut process = self.exited_cpu.get(&key).copied().unwrap_or_default();
+        for other in self
+            .tasks
+            .values()
+            .filter(|t| (t.tgid, t.process_generation) == key)
+        {
+            process.0 = process.0.saturating_add(other.cpu_user_nanos);
+            process.1 = process.1.saturating_add(other.cpu_system_nanos);
+        }
+        ((task.cpu_user_nanos, task.cpu_system_nanos), process)
     }
 
     /// An exited process leader's retained (effective, permitted,
@@ -1695,6 +1744,13 @@ pub struct LoadedStaticElf {
     pub pkey_zero_claimed: std::sync::Arc<AtomicBool>,
     /// Capability credentials (R1 Credentials group).
     pub credentials: Credentials,
+    /// A standalone run's logical clock, in nanoseconds since its
+    /// own epoch. Every process shares it, because time isn't per
+    /// process. It advances on calls served and by sleeps, never from
+    /// the host, and it under-reports a compute-bound guest: KVM gives
+    /// LinuxEmu no instruction count, so a long stretch without an
+    /// exit charges nothing until the next one.
+    pub logical_clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// This process's resource limits. Threads share them, a fork
     /// takes a copy and exec keeps them, as Linux keeps `rlim` on the
     /// thread group. The core reads them from inside descriptor
@@ -2332,6 +2388,7 @@ impl LoadedStaticElf {
                 self.pkey_zero_claimed.load(Ordering::SeqCst),
             )),
             credentials: self.credentials,
+            logical_clock: self.logical_clock.clone(),
             resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
                 *self
                     .resource_limits
@@ -2575,6 +2632,7 @@ impl LoadedStaticElf {
         self.credentials.capability_bounding = capabilities.bounding;
         self.credentials.capability_ambient = capabilities.ambient;
         self.credentials.credential_root = previous.credentials.credential_root;
+        self.logical_clock = previous.logical_clock;
         self.resource_limits = previous.resource_limits;
         self.dumpable = true;
         self.process_signals = std::sync::Arc::new(std::sync::Mutex::new(process_signals));
@@ -3523,6 +3581,7 @@ fn load_executable(
             capability_ambient: capabilities.ambient,
             credential_root: launcher.root,
         },
+        logical_clock: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
             crate::credentials::ResourceLimits::from_launcher(table.identity().is_some()),
         )),

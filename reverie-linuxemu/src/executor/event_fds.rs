@@ -759,13 +759,49 @@ pub(super) fn timerfd_settime<M: GuestMemoryAccess<Error = crate::Error>>(
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
-    let Ok(flags) = libc::c_int::try_from(args[1]) else {
+    let Ok(mut flags) = libc::c_int::try_from(args[1]) else {
         return negative_errno(libc::EINVAL);
     };
-    let new_value = match read_guest_struct::<libc::itimerspec>(memory, args[2]) {
+    let mut new_value = match read_guest_struct::<libc::itimerspec>(memory, args[2]) {
         Ok(value) => value,
         Err(error) => return error,
     };
+    // A standalone absolute deadline comes from the logical clock,
+    // so the host would fire it at once. Arm the same distance as a
+    // relative timer instead; a disarming zero and a relative value
+    // pass through. The descriptor's own clock, from fdinfo, says
+    // which epoch the guest meant.
+    if flags & libc::TFD_TIMER_ABSTIME != 0
+        && (new_value.it_value.tv_sec != 0 || new_value.it_value.tv_nsec != 0)
+        && new_value.it_value.tv_sec >= 0
+        && (0..1_000_000_000).contains(&new_value.it_value.tv_nsec)
+    {
+        let realtime = std::fs::read_to_string(format!("/proc/self/fdinfo/{host_fd}"))
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find_map(|line| line.strip_prefix("clockid:"))
+                    .and_then(|id| id.trim().parse::<libc::clockid_t>().ok())
+            })
+            .is_some_and(|clock| {
+                matches!(clock, libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_ALARM)
+            });
+        if let Some(remaining) = logical_remaining(state, new_value.it_value, realtime) {
+            flags &= !libc::TFD_TIMER_ABSTIME;
+            // Zero would disarm, so a deadline already reached arms
+            // the shortest timer the host takes.
+            let remaining = remaining.max(1);
+            new_value.it_value = libc::timespec {
+                tv_sec: (remaining / 1_000_000_000).min(i64::MAX as u64) as i64,
+                tv_nsec: (remaining % 1_000_000_000) as i64,
+            };
+        }
+    }
+    // A timer that fires doesn't move the run's clock. The host
+    // expires it after the right distance, but the deadline belongs
+    // to the open file rather than its number, and nothing carries it
+    // there yet; an event loop that checks the clock before re-arming
+    // can therefore re-arm a deadline that already passed.
     let mut old_value = libc::itimerspec {
         it_interval: libc::timespec {
             tv_sec: 0,

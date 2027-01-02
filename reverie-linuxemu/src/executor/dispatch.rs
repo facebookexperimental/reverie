@@ -473,7 +473,26 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_ppoll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            ppoll(&mut ProviderMemory(memory), state, args)
+            let requested = if args[2] == 0 {
+                None
+            } else {
+                read_guest_struct::<libc::timespec>(&ProviderMemory(memory), args[2])
+                    .ok()
+                    .filter(|t| t.tv_sec >= 0 && (0..1_000_000_000).contains(&t.tv_nsec))
+                    .map(|t| {
+                        (t.tv_sec as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(t.tv_nsec as u64)
+                    })
+            };
+            let requested = requested.map(|n| logical_nanos(state).unwrap_or(0).saturating_add(n));
+            let result = ppoll(&mut ProviderMemory(memory), state, args);
+            if result == 0
+                && let Some(nanos) = requested
+            {
+                logical_wait_timed_out(state, nanos);
+            }
+            result
         }
         _ if number == libc::SYS_epoll_create1 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1078,20 +1097,22 @@ fn execute_basic_syscall_inner(
             getrandom(&mut ProviderMemory(memory), args[0], args[1], args[2])
         }
         _ if number == libc::SYS_clock_gettime as u64 => {
-            clock_gettime(&mut ProviderMemory(memory), args)
+            clock_gettime(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_clock_getres as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             clock_getres(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_nanosleep as u64 => nanosleep(&mut ProviderMemory(memory), args),
+        _ if number == libc::SYS_nanosleep as u64 => {
+            nanosleep(&mut ProviderMemory(memory), state, args)
+        }
         _ if number == libc::SYS_clock_nanosleep as u64 => {
-            clock_nanosleep(&mut ProviderMemory(memory), args)
+            clock_nanosleep(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_gettimeofday as u64 => {
-            gettimeofday(&mut ProviderMemory(memory), args)
+            gettimeofday(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_time as u64 => time(&mut ProviderMemory(memory), args),
+        _ if number == libc::SYS_time as u64 => time(&mut ProviderMemory(memory), state, args),
         _ if number == libc::SYS_readlink as u64 => {
             readlink(&mut ProviderMemory(memory), state, args)
         }
@@ -1152,7 +1173,7 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_futex as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            futex(&ProviderMemory(memory), args)
+            futex_in_run(&ProviderMemory(memory), Some(state), args)
         }
         _ if number == libc::SYS_rseq as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1353,6 +1374,11 @@ impl ElfExecutor {
         // any whose entries another thread retired meanwhile are replaced
         // then, before the guest continues (`PrivateCopies`); a replacement
         // that fails there ends the run by name (`CallScope::end`).
+        // One site charges every call this wrapper serves, including
+        // the waits, accepts and process actions that never reach
+        // basic dispatch. It runs first, so a clock reading includes
+        // its own call.
+        charge_logical_call(&self.state);
         let call = self.state.private_copy_gate.call_scope();
         // This function owns the call record from issue until a staged
         // action or the pending exit takes it. A run error drops the local
