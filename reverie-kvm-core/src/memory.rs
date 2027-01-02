@@ -900,19 +900,22 @@ impl AddressSpaceState {
     /// memory files huge pages, the first touch of a 2 MiB block fills all of
     /// it. Before there is a layout, a memory is written without reserving
     /// anything, so every page counts.
+    ///
+    /// Every mapped page is a reserved one too. This goes through the mapped
+    /// ones all the same, which costs little: if one ever wasn't reserved, the
+    /// child would read zeros there, and nobody would notice.
     fn runs_to_copy(&self, first: u64, end: u64) -> Vec<Range<u64>> {
-        #[cfg(any(test, feature = "test-support"))]
-        assert!(
-            self.pages
-                .range(first..end)
-                .all(|(page, _)| self.reservations.contains_key(page)),
-            "a mapped page isn't reserved, so a copy would lose it"
-        );
         if self.identity_end.is_none() {
             return std::iter::once(first..end).collect();
         }
+        let reserved = self.reservations.range(first..end);
+        let mapped = self.pages.range(first..end);
+        let mut reserved = reserved.map(|(&page, _)| page).peekable();
+        let mut mapped = mapped.map(|(&page, _)| page).peekable();
         let mut runs: Vec<Range<u64>> = Vec::new();
-        for (&page, _) in self.reservations.range(first..end) {
+        while let Some(&page) = [reserved.peek(), mapped.peek()].into_iter().flatten().min() {
+            reserved.next_if_eq(&page);
+            mapped.next_if_eq(&page);
             match runs.last_mut() {
                 Some(run) if run.end == page => run.end += 1,
                 _ => runs.push(page..page + 1),
@@ -9550,6 +9553,33 @@ mod tests {
                 child.read_raw(address, &mut bytes).unwrap();
                 assert_eq!(bytes, [0; 15], "at {address:#x}");
             }
+        }
+    }
+
+    /// A mapped page is a reserved one. But the copy doesn't rely on that: the
+    /// child would read zeros there, and nobody would notice.
+    #[test]
+    fn a_fork_of_a_program_copies_a_mapped_page_that_nobody_reserved() {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let memory = GuestMemory::new(0, 16 * MIB as usize).unwrap();
+        memory.set_user_identity_end(12 * MIB);
+        // Alone, right before a reserved page, and right after one.
+        let unreserved = [4 * MIB, 6 * MIB, 8 * MIB + PAGE];
+        let reserved = [6 * MIB + PAGE, 8 * MIB];
+        for address in unreserved.into_iter().chain(reserved) {
+            memory.map_user_protection(address, PAGE, RW).unwrap();
+            memory.write_raw(address, &address.to_le_bytes()).unwrap();
+        }
+        for address in unreserved {
+            let mut state = memory.mapping.address_space.lock().unwrap();
+            let kind = state.reservations.remove(&(address / PAGE));
+            assert_eq!(kind, Some(RegionKind::User));
+        }
+        let child = memory.snapshot().unwrap();
+        for address in unreserved.into_iter().chain(reserved) {
+            let mut bytes = [0; 8];
+            child.read_raw(address, &mut bytes).unwrap();
+            assert_eq!(bytes, address.to_le_bytes(), "at {address:#x}");
         }
     }
 
