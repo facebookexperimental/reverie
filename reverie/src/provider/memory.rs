@@ -801,6 +801,15 @@ pub struct Provenance {
     pub shared_anonymous: bool,
 }
 
+/// The ranges a memory's own boot map reserves, in backing offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootMap {
+    /// One past the boot area's last byte.
+    pub reserved_end: u64,
+    /// Ranges inside it a tool uses as scratch.
+    pub scratch: [(u64, u64); 2],
+}
+
 /// Establishing an address space's layout for a new image. Backing offsets
 /// name the memory's own storage, since a loader carves windows out of it,
 /// while every address a guest sees is a [`UserAddress`]. The layout a
@@ -829,6 +838,18 @@ pub trait Arena: Mappings {
     fn watch_stack_window(&self);
     /// Stops watching it.
     fn detach_stack_window_watch(&self);
+    /// Maps backing at its identity address, accessible and writable
+    /// unless `accessible` is false, which maps it with no access.
+    fn map_identity(&self, start: u64, length: u64, accessible: bool) -> Result<(), Self::Error>;
+    /// Maps backing as a new mapping with this protection.
+    fn protect_storage(&self, start: u64, length: u64, prot: u8) -> Result<(), Self::Error>;
+    /// Installs the loader's allocation cursors, which speak user
+    /// addresses; a memory that stores another kind translates here.
+    fn install_cursors(&self, cursors: Cursors);
+    /// The boot ranges this memory reserves for itself.
+    fn boot_map(&self) -> BootMap {
+        BootMap { reserved_end: self.backing_base(), scratch: [(0, 0); 2] }
+    }
     /// Clears every mapping and cursor, for a new image.
     fn clear_access(&self);
     /// Clears the windows, so a new image can lay the space out again.

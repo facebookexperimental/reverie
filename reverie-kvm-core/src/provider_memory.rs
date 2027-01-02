@@ -965,6 +965,30 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
     fn detach_stack_window_watch(&self) {
         self.0.detach_user_stack_window_watch();
     }
+    fn map_identity(&self, start: u64, length: u64, accessible: bool) -> Result<()> {
+        self.0.map_user_range(start, length, !accessible)
+    }
+    fn protect_storage(&self, start: u64, length: u64, prot: u8) -> Result<()> {
+        self.0.map_user_protection(start, length, prot)
+    }
+    fn install_cursors(&self, cursors: reverie::provider::Cursors) {
+        self.0.set_allocation_cursors(self.stored_cursors(cursors));
+    }
+    fn boot_map(&self) -> reverie::provider::BootMap {
+        reverie::provider::BootMap {
+            reserved_end: crate::bootstrap::BOOT_RESERVED_END,
+            scratch: [
+                (
+                    crate::bootstrap::TOOL_STACK_TOP - crate::bootstrap::TOOL_STACK_SIZE,
+                    crate::bootstrap::TOOL_STACK_TOP,
+                ),
+                (
+                    crate::bootstrap::THREAD_TOOL_STACK_AREA_START,
+                    crate::bootstrap::BOOT_RESERVED_END,
+                ),
+            ],
+        }
+    }
     fn clear_access(&self) {
         self.0.clear_user_access();
     }

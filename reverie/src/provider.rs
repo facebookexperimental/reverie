@@ -93,6 +93,7 @@ pub use memory::Access;
 pub use memory::AddressSpace;
 pub use memory::AddressSpaceOwner;
 pub use memory::Arena;
+pub use memory::BootMap;
 pub use memory::Cursors;
 pub use memory::DeclaredMapping;
 pub use memory::Discarded;

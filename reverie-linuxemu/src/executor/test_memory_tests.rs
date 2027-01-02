@@ -58,6 +58,7 @@ struct TestInner {
 struct TestMemory {
     inner: Arc<TestShared>,
     base: u64,
+    geometry: (u64, u64),
 }
 
 struct TestShared {
@@ -143,8 +144,12 @@ impl TestMemory {
                 }),
             }),
             base,
+            geometry: (128 * 1024 * 1024, 192 * 1024 * 1024),
         }
     }
+    /// Backing a whole image load can use: identity from zero, unlike the
+    /// windowed default the handler cases rely on.
+    fn for_loading() -> Self { let mut m=Self::new(); m.geometry=(0,64*1024*1024); m }
 
     fn end(&self) -> u64 {
         self.base + (TEST_PAGES as u64) * PAGE_SIZE
@@ -1269,7 +1274,12 @@ impl reverie::provider::Mappings for TestMemory {
     }
     fn write_backed(&self, a: reverie::provider::UserAddress, b: &[u8]) -> bool {
         if self.offset(a.get(), b.len()).is_err() {
-            return false;
+            // Arena backing, through a window or identity.
+            let windows = self.lock().windows.clone();
+            let backing = windows.iter().find(|w| a.get() >= w.2 && a.get() + b.len() as u64 <= w.3)
+                .map(|w| w.0 + a.get() - w.2)
+                .or_else(|| (a.get() >= self.geometry.0 && a.get() + b.len() as u64 <= self.geometry.1).then_some(a.get()));
+            return backing.is_some_and(|s| reverie::provider::Arena::write_storage(self, s, b).is_ok());
         }
         let _s = self.lock();
         self.copy_out(a.get(), b);
@@ -1621,10 +1631,10 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
 
 impl reverie::provider::Arena for TestMemory {
     fn backing_base(&self) -> u64 {
-        128 * 1024 * 1024
+        self.geometry.0
     }
     fn backing_end(&self) -> u64 {
-        128 * 1024 * 1024 + 64 * 1024 * 1024
+        self.geometry.1
     }
     fn establish_window(
         &self,
@@ -1640,13 +1650,25 @@ impl reverie::provider::Arena for TestMemory {
         self.lock().identity_end = b;
     }
     fn map_stack_window(&self, l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
-        Ok(reverie::provider::UserAddress::new(self.backing_end() - l))
+        let user = (1_u64 << 47) - l;
+        self.lock().windows.push((self.backing_end() - l, self.backing_end(), user, user + l));
+        Ok(reverie::provider::UserAddress::new(user))
     }
     fn watch_stack_window(&self) {
         self.lock().watched = true;
     }
     fn detach_stack_window_watch(&self) {
         self.lock().watched = false;
+    }
+    fn map_identity(&self, s: u64, l: u64, a: bool) -> Result<(), crate::Error> {
+        self.map_storage(s, l, reverie::provider::Permissions { readable: a, writable: a })
+    }
+    fn protect_storage(&self, s: u64, l: u64, p: u8) -> Result<(), crate::Error> {
+        self.map_storage(s, l, reverie::provider::Permissions { readable: p & 1 != 0, writable: p & 2 != 0 })
+    }
+    fn install_cursors(&self, c: reverie::provider::Cursors) { self.lock().cursors = Some(c); }
+    fn boot_map(&self) -> reverie::provider::BootMap {
+        reverie::provider::BootMap { reserved_end: self.backing_base() + 1024 * 1024, scratch: [(0, 0); 2] }
     }
     fn clear_access(&self) {
         let mut s = self.lock();
@@ -2118,7 +2140,7 @@ fn memory_independent_facts_answer_over_the_second_memory() {
 impl reverie::provider::AddressSpaceOwner for TestMemory {
     type Error = crate::Error;
     type View<'a> = Self;
-    type Weak = (std::sync::Weak<TestShared>, u64);
+    type Weak = (std::sync::Weak<TestShared>, u64, (u64, u64));
     fn view(&self) -> Self {
         self.clone()
     }
@@ -2126,7 +2148,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         reverie::provider::SpaceId::new(Arc::as_ptr(&self.inner) as u64)
     }
     fn downgrade(&self) -> Self::Weak {
-        (Arc::downgrade(&self.inner), self.base)
+        (Arc::downgrade(&self.inner), self.base, self.geometry)
     }
     type Deferred<'a> = ();
     fn rebind_from(&mut self, other: &Self) { *self = other.clone(); }
@@ -2136,6 +2158,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         Some(Self {
             inner: weak.0.upgrade()?,
             base: weak.1,
+            geometry: weak.2,
         })
     }
 }
@@ -2189,4 +2212,28 @@ fn the_second_memory_has_no_vfork_parent() {
     assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_some());
     reverie::provider::AddressSpaceOwner::abandon_vfork(&copy);
     assert!(reverie::provider::AddressSpaceOwner::vfork_parent(&copy).is_none());
+}
+
+#[test]
+fn a_whole_image_loads_on_the_second_memory() {
+    use reverie::provider::Mappings as _;
+    let mut memory = TestMemory::for_loading();
+    let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
+    let loaded = crate::elf::load_static_elf(
+        &mut memory,
+        &image,
+        &["second"],
+        &[],
+        &std::env::temp_dir(),
+    )
+    .unwrap();
+    assert_eq!(loaded.entry_point, 0x20_0000);
+    assert!(loaded.stack_pointer > (1_u64 << 47) - crate::elf::STACK_LIMIT);
+    let cursors = memory.cursors().expect("the loader installed cursors");
+    assert!(cursors.mmap_base.get() < cursors.mmap_limit.get());
+    assert_eq!(cursors.program_break.get(), loaded.mm.heap_base);
+    let s = memory.lock();
+    assert_eq!(&s.arena[&0x20_0000][..2], &[0x90, 0xf4]);
+    assert!(s.watched, "the stack window is watched");
+    assert!(s.windows.len() >= 2, "mapping and stack windows: {:?}", s.windows);
 }
