@@ -2663,6 +2663,7 @@ rust_unittest(
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         ":reverie-loader",
         ":reverie-ptrace",

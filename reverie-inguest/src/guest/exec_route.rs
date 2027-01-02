@@ -790,3 +790,14 @@ mod environment_tests {
 // Tests of what the Tool sets for the next exec (`set_handoff`,
 // `set_filter_install_answer`) across an exec that fails and across a fork.
 // They carry their own copy of the successor fixture below, whose helpers are
+// private to `successor_install_tests`.
+#[cfg(all(
+    test,
+    feature = "coordinator-rpc",
+    feature = "rcb-clock",
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64"
+))]
+#[path = "failed_exec_tests.rs"]
+mod failed_exec_tests;
+
