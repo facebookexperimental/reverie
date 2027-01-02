@@ -20,26 +20,33 @@
 //! alternate stack and starts `signal_entry` there, which puts the host's
 //! thread pointer back before any Rust code or C library code can run, and
 //! then returns to the code that entered the guest. That leaves the signal
-//! handler without `rt_sigreturn`, which is sound because the handler changes
-//! no signal mask and nothing on the alternate stack is needed once the frame
-//! has been copied.
+//! handler without `rt_sigreturn`, which is sound because whoever entered the
+//! guest had blocked the signals that stay blocked now, and nothing on the
+//! alternate stack is needed once the frame has been copied.
 //!
-//! Every other signal is blocked on a thread that runs guests ([`Thread`]),
-//! since the host's handler for it would start with a guest's thread pointer.
-//! The kernel gives a signal for the whole process to one of its other
-//! threads.
+//! Every other signal is blocked while a guest runs, since the host's handler
+//! for it would start with a guest's thread pointer. A [`Thread`] keeps them
+//! blocked for as long as it is one, and the kernel gives a signal for the
+//! whole process to one of its other threads. An [`InterruptibleThread`] does
+//! other work between its guests with a signal mask of its own. There, signals
+//! that take the thread back from its guest stay open while the guest runs, and
+//! come in through [`signal_entry`] too ([`install_interrupt`]).
 
 use std::arch::naked_asm;
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::ffi::c_void;
+use std::io;
 use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
+use reverie_kvm_core::host_signal::Handler;
 use reverie_kvm_core::hosted::Traps;
 use reverie_signal::altstack::GuestStack;
 use reverie_signal::frame::KernelSigset;
@@ -53,18 +60,29 @@ use crate::cpu::Cpu;
 use crate::cpu::ExtendedState;
 use crate::window::WINDOW_END;
 
-/// The signals that stop a guest: a refused system call, the faults an
-/// instruction can raise, and the push that another guest's exit or a signal
-/// for this task sends ([`super::push`]).
-const SIGNALS: [c_int; 7] = [
+/// The signals a guest causes itself: a refused system call, and the faults an
+/// instruction can raise.
+const FAULTS: [c_int; 6] = [
     libc::SIGSYS,
     libc::SIGSEGV,
     libc::SIGBUS,
     libc::SIGILL,
     libc::SIGFPE,
     libc::SIGTRAP,
-    libc::SIGURG,
 ];
+/// The push that another guest's exit or a signal for this task sends
+/// ([`super::push`]).
+const PUSH: c_int = libc::SIGURG;
+/// The signals that stop every guest.
+const SIGNALS: [c_int; 7] = {
+    let mut signals = [PUSH; 7];
+    let mut index = 0;
+    while index < FAULTS.len() {
+        signals[index] = FAULTS[index];
+        index += 1;
+    }
+    signals
+};
 
 /// `si_code` of the `SIGSYS` a seccomp filter raises.
 const SYS_SECCOMP: i32 = 1;
@@ -243,15 +261,11 @@ fn action() -> libc::sigaction {
     // SAFETY: a zeroed sigaction is a valid value of it.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = signal_entry as *const () as usize;
-    // With SA_NODEFER the handler runs with the interrupted mask plus the
-    // push. Blocking that one signal matters twice: a push can't land
-    // inside the entry, and it can't reuse this alternate stack while the
-    // frame that stopped the guest is still being read from it.
-    // SAFETY: the mask is the zeroed action's own.
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaddset(&mut action.sa_mask, libc::SIGURG);
-    }
+    // With SA_NODEFER the handler runs with the interrupted mask and
+    // every other signal but the faults in it. So nothing that can arrive
+    // on its own lands inside the entry, or on this alternate stack while
+    // the frame that stopped the guest is still being read from it.
+    action.sa_mask = all_but(&FAULTS);
     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
     action
 }
@@ -259,12 +273,75 @@ fn action() -> libc::sigaction {
 /// The actions this process had for [`SIGNALS`] before [`install`].
 static PREVIOUS: OnceLock<[libc::sigaction; SIGNALS.len()]> = OnceLock::new();
 
+/// The handlers of the signals that take a thread back from its guest, each at
+/// its signal's number. The push works without one.
+static INTERRUPTS: [OnceLock<Handler>; 65] = [const { OnceLock::new() }; 65];
+/// The same signals as the kernel's set of them.
+static INTERRUPT_SET: AtomicU64 = AtomicU64::new(1 << (PUSH - 1));
+
+fn interrupt_handler(signal: c_int) -> Option<Handler> {
+    INTERRUPTS.get(signal as usize)?.get().copied()
+}
+
+/// Makes `signal` take a thread back from the guest it runs, and calls
+/// `handler` then. A signal that arrives while the thread runs host code only
+/// calls it. This installs `handler` the way reverie-kvm asks for
+/// ([`reverie_kvm_core::host_signal::Front`]), once for each signal.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
+    )
+)]
+pub(crate) fn install_interrupt(
+    signal: c_int,
+    handler: Handler,
+    flags: c_int,
+) -> io::Result<usize> {
+    if INTERRUPTS[signal as usize].set(handler).is_err() {
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
+    let address = signal_entry as *const () as usize;
+    // SAFETY: the action is initialized before the call reads it, and
+    // signal_entry follows the signal handler convention.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = address;
+        action.sa_flags = flags | libc::SA_SIGINFO | libc::SA_ONSTACK;
+        action.sa_mask = all_but(&FAULTS);
+        if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    INTERRUPT_SET.fetch_or(1 << (signal - 1), Ordering::Release);
+    Ok(address)
+}
+
+/// Every signal but those in `open`. The C library leaves out the two that it
+/// needs itself.
+fn all_but(open: &[c_int]) -> libc::sigset_t {
+    // SAFETY: zeros are a valid set, and both calls only write this one.
+    unsafe {
+        let mut others: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut others);
+        for &signal in open {
+            libc::sigdelset(&mut others, signal);
+        }
+        others
+    }
+}
+
 /// A signal that isn't a guest's has the effect it had before [`install`]: a
 /// fault in host code, or what somebody sent to this process. What somebody
 /// sent either ends the process, or leaves [`action`] installed, which guests
 /// need to come back.
 unsafe extern "C" fn host_signal(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    if signal == libc::SIGURG {
+    if let Some(handler) = interrupt_handler(signal) {
+        handler.function()(signal);
+        return;
+    }
+    if signal == PUSH {
         // A push found this thread in host code. Returning is the whole
         // point: a blocked host call ends with EINTR, and the code around it
         // reads why it was pushed.
@@ -538,9 +615,9 @@ impl Drop for Block {
     }
 }
 
-/// What a host thread has while it has a [`Thread`], which is one at a time.
-/// Two of them would end in any order, and the later one would put back the
-/// stack of one that is gone. It stays on the thread: signals of another
+/// What a host thread has while it has a [`SignalStack`], which is one at a
+/// time. Two of them would end in any order, and the later one would put back
+/// the stack of one that is gone. It stays on the thread: signals of another
 /// thread don't arrive on this one's stack.
 struct Only(PhantomData<*mut ()>);
 
@@ -566,22 +643,60 @@ impl Drop for Only {
     }
 }
 
-/// This host thread's half of running guests: the alternate stack its guests'
-/// signals arrive on, and a signal mask that keeps all others away. It belongs
-/// to the thread that made it, which has its own stack and mask back once this
-/// is dropped. A host thread has one at a time.
-pub struct Thread {
+/// The alternate stack that the signals of a thread's guests arrive on. It
+/// belongs to the thread that made it, which has one at a time.
+struct SignalStack {
     block: Block,
-    /// The signal mask this thread has now, and its guests run with.
-    mask: KernelSigset,
-    /// The alternate stack and the signal mask this thread had before.
-    before: (libc::stack_t, libc::sigset_t),
+    /// The alternate stack this thread had before.
+    before: libc::stack_t,
     _only: Only,
 }
 
-impl Thread {
-    /// Makes the calling thread one that can run guests.
-    pub fn new() -> Result<Self> {
+/// What the signal that stopped a guest said.
+struct Stopped {
+    signal: c_int,
+    info: [u8; 128],
+}
+
+impl Stopped {
+    /// The four bytes of the kernel's `siginfo_t` at `offset`.
+    fn word(&self, offset: usize) -> i32 {
+        i32::from_ne_bytes(
+            self.info[offset..offset + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
+    }
+
+    /// What the guest did.
+    fn trap(&self) -> Result<Trap> {
+        let signal = self.signal;
+        let code = self.word(8);
+        let address = u64::from_ne_bytes(self.info[16..24].try_into().expect("eight bytes"));
+        if signal == PUSH {
+            return Ok(Trap::Pushed);
+        }
+        if signal != libc::SIGSYS {
+            return Ok(Trap::Fault(Fault {
+                signal,
+                code,
+                address,
+            }));
+        }
+        let number = self.word(24) as u32;
+        let architecture = self.word(28) as u32;
+        if code != SYS_SECCOMP || architecture != AUDIT_ARCH_X86_64 {
+            return Err(Error::Unsupported(format!(
+                "system call {number} of architecture {architecture:#x} at {address:#x}"
+            )));
+        }
+        Ok(Trap::Call(number.into()))
+    }
+}
+
+impl SignalStack {
+    /// Gives the calling thread one.
+    fn new() -> Result<Self> {
         let only = Only::take()?;
         let block = Block::take()?;
         let GuestStack { sp, flags, size } = block.stack();
@@ -590,52 +705,32 @@ impl Thread {
             ss_flags: flags as c_int,
             ss_size: size as usize,
         };
-        // SAFETY: zeros are valid values of both types.
-        let (mut stack_before, mut mask_before, mut mask): (_, libc::sigset_t, libc::sigset_t) =
-            unsafe { std::mem::zeroed() };
+        // SAFETY: zeros are a valid stack_t.
+        let mut before: libc::stack_t = unsafe { std::mem::zeroed() };
         // SAFETY: the stack stays this thread's until Drop takes it away.
-        if unsafe { libc::sigaltstack(&stack, &mut stack_before) } != 0 {
+        if unsafe { libc::sigaltstack(&stack, &mut before) } != 0 {
             return Err(Error::last("setting a signal stack"));
-        }
-        // SAFETY: every pointer is null or names one of the sets above.
-        unsafe {
-            libc::sigfillset(&mut mask);
-            for signal in SIGNALS {
-                libc::sigdelset(&mut mask, signal);
-            }
-            libc::pthread_sigmask(libc::SIG_SETMASK, &mask, &mut mask_before);
-            // What is really blocked now: the C library leaves out the
-            // signals it needs itself.
-            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
         }
         Ok(Self {
             block,
-            // SAFETY: the kernel's set is the first bytes of the C library's.
-            mask: KernelSigset::from_bytes(unsafe { *std::ptr::from_ref(&mask).cast() }),
-            before: (stack_before, mask_before),
+            before,
             _only: only,
         })
     }
 
-    /// Runs the guest `cpu` in what the guests' addresses show, until it
-    /// stops. The caller has blocked the push. The guest's frame lets it
-    /// arrive, and the handler blocks it again. Leaving the handler without
-    /// rt_sigreturn keeps it blocked until `blocked` is dropped, on every way
-    /// out of here. So no push can reuse the alternate stack while anything is
-    /// still read from it.
-    ///
-    /// `traps` are on this thread only while the guest runs. Nothing of the
-    /// host's comes between them and the guest, not even a look at the clock,
-    /// which reads the timestamp counter.
-    pub(crate) fn run(
+    /// Runs the guest `cpu` in what the guests' addresses show, with the
+    /// signal mask `mask`, until a signal stops it. `traps` are on this
+    /// thread only while the guest runs: nothing of the host's comes between
+    /// them and the guest, not even a look at the clock, which reads the
+    /// timestamp counter.
+    fn run(
         &self,
         cpu: &mut Cpu,
         _: &Addresses,
+        mask: KernelSigset,
         traps: Traps,
-        blocked: super::push::Blocked,
-    ) -> Result<Trap> {
-        let _blocked = blocked;
-        let frame = Aligned(cpu.frame(self.block.stack(), self.mask));
+    ) -> Result<Stopped> {
+        let frame = Aligned(cpu.frame(self.block.stack(), mask));
         let lane = self.block.lane();
         // SAFETY: whoever has the guests' addresses has installed the way
         // back. The lane is this thread's, and the frame and the extended
@@ -660,15 +755,9 @@ impl Thread {
                 .save(std::slice::from_raw_parts(image, length))?;
             ((*lane).signal as c_int, *(*lane).info)
         };
-        let word = |offset: usize| {
-            i32::from_ne_bytes(info[offset..offset + 4].try_into().expect("four bytes"))
-        };
-        let address = u64::from_ne_bytes(info[16..24].try_into().expect("eight bytes"));
-        let code = word(8);
-        if signal == libc::SIGURG {
-            return Ok(Trap::Pushed);
-        }
-        if code <= 0 {
+        let stopped = Stopped { signal, info };
+        let takes_back = signal == PUSH || interrupt_handler(signal).is_some();
+        if stopped.word(8) <= 0 && !takes_back {
             // SAFETY: both still lie on this thread's alternate stack.
             unsafe {
                 let (info, context) = ((*lane).info, (*lane).context);
@@ -682,24 +771,31 @@ impl Thread {
         let entry = enter_guest as *const () as usize as u64;
         if (entry..entry + 256).contains(&rip) {
             return Err(Error::Unsupported(format!(
-                "a processor state the kernel refused to enter (signal {signal}, code {code})"
+                "a processor state the kernel refused to enter (signal {signal}, code {})",
+                stopped.word(8)
             )));
         }
-        if signal != libc::SIGSYS {
-            return Ok(Trap::Fault(Fault {
-                signal,
-                code,
-                address,
-            }));
-        }
-        let number = word(24) as u32;
-        let architecture = word(28) as u32;
-        if code != SYS_SECCOMP || architecture != AUDIT_ARCH_X86_64 {
-            return Err(Error::Unsupported(format!(
-                "system call {number} of architecture {architecture:#x} at {address:#x}"
-            )));
-        }
-        Ok(Trap::Call(number.into()))
+        Ok(stopped)
+    }
+}
+
+impl Drop for SignalStack {
+    fn drop(&mut self) {
+        // SAFETY: zeros are a valid stack_t, and the stacks are this thread's
+        // own, as the kernel gave them. No handler is running on the block's.
+        let restored = unsafe {
+            let mut current: libc::stack_t = std::mem::zeroed();
+            libc::sigaltstack(std::ptr::null(), &mut current);
+            // Where a thread ends, the standard library may have taken the
+            // stack from before away by now, and set this one aside for it.
+            if current.ss_sp == self.block.at(PAGE_SIZE) {
+                libc::sigaltstack(&self.before, std::ptr::null_mut())
+            } else {
+                0
+            }
+        };
+        // Another thread gets the block next, so no signal may arrive there.
+        assert_eq!(restored, 0, "a thread that keeps a signal stack");
     }
 }
 
@@ -707,17 +803,164 @@ impl Thread {
 #[repr(align(16))]
 struct Aligned([u8; UCONTEXT_SIZE]);
 
+/// This host thread's half of running guests: the alternate stack its guests'
+/// signals arrive on, and a signal mask that keeps all others away. It belongs
+/// to the thread that made it, which has its own stack and mask back once this
+/// is dropped. A host thread has one at a time.
+pub struct Thread {
+    stack: SignalStack,
+    /// The signal mask this thread has now, and its guests run with.
+    mask: KernelSigset,
+    /// The signal mask this thread had before.
+    before: libc::sigset_t,
+}
+
+impl Thread {
+    /// Makes the calling thread one that can run guests.
+    pub fn new() -> Result<Self> {
+        let stack = SignalStack::new()?;
+        let mut mask = all_but(&SIGNALS);
+        // SAFETY: zeros are a valid set.
+        let mut before: libc::sigset_t = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is null or names one of the sets above.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &mask, &mut before);
+            // What is really blocked now: the C library leaves out the
+            // signals it needs itself.
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
+        }
+        Ok(Self {
+            stack,
+            // SAFETY: the kernel's set is the first bytes of the C library's.
+            mask: KernelSigset::from_bytes(unsafe { *std::ptr::from_ref(&mask).cast() }),
+            before,
+        })
+    }
+
+    /// Runs the guest `cpu` in what the guests' addresses show, until it
+    /// stops, with `traps` on meanwhile. The caller has blocked the push. The
+    /// guest's frame lets it arrive, and the handler blocks it again. Leaving
+    /// the handler without rt_sigreturn keeps it blocked until `blocked` is
+    /// dropped, on every way out of here. So no push can reuse the alternate
+    /// stack while anything is still read from it.
+    pub(crate) fn run(
+        &self,
+        cpu: &mut Cpu,
+        addresses: &Addresses,
+        traps: Traps,
+        blocked: super::push::Blocked,
+    ) -> Result<Trap> {
+        let _blocked = blocked;
+        self.stack.run(cpu, addresses, self.mask, traps)?.trap()
+    }
+}
+
 impl Drop for Thread {
     fn drop(&mut self) {
-        let (stack, mask) = &self.before;
-        // SAFETY: both are this thread's own, as the kernel gave them, and no
-        // handler is running on the block's stack.
-        let restored = unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
-            libc::sigaltstack(stack, std::ptr::null_mut())
+        // SAFETY: the mask is this thread's own, as the kernel gave it.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.before, std::ptr::null_mut()) };
+    }
+}
+
+/// A host thread that runs guests between its other work. It keeps its own
+/// signal mask, and a signal can take it back from its guest
+/// ([`install_interrupt`]).
+pub(crate) struct InterruptibleThread(SignalStack);
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
+    )
+)]
+impl InterruptibleThread {
+    /// Makes the calling thread one that can run guests.
+    pub(crate) fn new() -> Result<Self> {
+        SignalStack::new().map(Self)
+    }
+
+    /// Runs the guest `cpu` in what the guests' addresses show, until it
+    /// stops, and keeps what `admit` returns until then. It comes back as
+    /// [`Trap::Pushed`] if a signal took the thread back instead, or if
+    /// `admit` doesn't let the guest run. The guest goes on from `cpu` in
+    /// either case.
+    pub(crate) fn run<T>(
+        &self,
+        cpu: &mut Cpu,
+        addresses: &Addresses,
+        traps: Traps,
+        admit: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Trap> {
+        let quiet = Quiet::new()?;
+        // A signal that arrives from here on waits for the guest's mask, and
+        // stops the guest at once. `admit` may wait for long, and a signal
+        // that came and went meanwhile would be lost.
+        let Some(admitted) = admit()? else {
+            return Ok(Trap::Pushed);
         };
-        // Another thread gets the block next, so no signal may arrive there.
-        assert_eq!(restored, 0, "a thread that keeps a signal stack");
+        let stopped = self.0.run(cpu, addresses, guest_mask(), traps)?;
+        drop(admitted);
+        drop(quiet);
+        if let Some(handler) = interrupt_handler(stopped.signal) {
+            handler.function()(stopped.signal);
+            return Ok(Trap::Pushed);
+        }
+        stopped.trap()
+    }
+}
+
+/// The signals blocked while a guest of an [`InterruptibleThread`] runs: all
+/// but those that stop it.
+fn guest_mask() -> KernelSigset {
+    let mut mask = Quiet::mask();
+    let interrupts = INTERRUPT_SET.load(Ordering::Acquire);
+    mask.remove_all(KernelSigset::from_bytes(interrupts.to_ne_bytes()));
+    mask
+}
+
+/// The calling thread with every signal blocked but [`FAULTS`], until this is
+/// dropped. That includes the two the C library keeps for itself.
+struct Quiet {
+    before: [u8; 8],
+}
+
+impl Quiet {
+    fn new() -> Result<Self> {
+        let mut before = [0; 8];
+        if !Self::change(&Self::mask().to_bytes(), &mut before) {
+            return Err(Error::last("blocking signals for a guest"));
+        }
+        Ok(Self { before })
+    }
+
+    fn mask() -> KernelSigset {
+        let mut mask = KernelSigset::from_bytes([0xff; 8]);
+        for signal in FAULTS {
+            mask.remove(signal);
+        }
+        mask
+    }
+
+    /// Gives this thread the mask `next`, and returns whether that worked.
+    fn change(next: &[u8; 8], before: &mut [u8; 8]) -> bool {
+        // SAFETY: both pointers name the eight bytes of a kernel signal set.
+        unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_SETMASK,
+                next.as_ptr(),
+                before.as_mut_ptr(),
+                next.len(),
+            ) == 0
+        }
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        let changed = Self::change(&self.before, &mut [0; 8]);
+        assert!(changed, "a thread that keeps its signals blocked");
     }
 }
 
@@ -785,10 +1028,12 @@ pub(crate) fn traps_cpuid() -> bool {
 #[cfg(test)]
 mod tests {
     use std::arch::asm;
+    use std::cell::OnceCell;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicI32;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
     use crate::push;
@@ -841,16 +1086,92 @@ mod tests {
     #[track_caller]
     fn run_to_the_end(thread: &Thread, cpu: &mut Cpu) {
         let trap = run(thread, cpu);
-        assert!(
-            matches!(
-                trap,
-                Ok(Trap::Fault(Fault {
-                    signal: libc::SIGILL,
-                    ..
-                }))
-            ),
-            "{trap:?}"
-        );
+        assert!(ended(&trap), "{trap:?}");
+    }
+
+    /// Whether a guest stopped at its `ud2`.
+    fn ended(trap: &Result<Trap>) -> bool {
+        matches!(
+            trap,
+            Ok(Trap::Fault(Fault {
+                signal: libc::SIGILL,
+                ..
+            }))
+        )
+    }
+
+    /// Sends `signal` to a thread of this process.
+    fn send(thread: i32, signal: c_int) {
+        // SAFETY: the call names a thread and a signal by numbers alone.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), thread, signal) };
+        assert_eq!(sent, 0, "signal {signal} to thread {thread}");
+    }
+
+    /// The signals that take a thread back from its guest here. The kernel
+    /// queues each of them, even if there is one already.
+    const TAKES_BACK: [c_int; 2] = [40, 41];
+
+    /// How often each one's handler was called on the thread it was for.
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+    thread_local! {
+        /// Whether this is that thread. A handler that still has a guest's
+        /// thread pointer doesn't get here.
+        static HERE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn take_back(signal: c_int) {
+        CALLS[(signal - TAKES_BACK[0]) as usize].fetch_add(HERE.get().into(), Ordering::SeqCst);
+    }
+
+    fn calls() -> [u32; 2] {
+        [0, 1].map(|index| CALLS[index].load(Ordering::SeqCst))
+    }
+
+    /// Makes the calling thread one that those signals take back.
+    fn interruptible() -> InterruptibleThread {
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            for signal in TAKES_BACK {
+                // SAFETY: an atomic and a thread-local without a destructor
+                // are all it uses.
+                let handler = unsafe { Handler::new(take_back) };
+                install_interrupt(signal, handler, 0).expect("install the handler");
+                let again = install_interrupt(signal, handler, 0).expect_err("only once");
+                assert_eq!(again.raw_os_error(), Some(libc::EBUSY));
+            }
+        });
+        HERE.set(true);
+        for calls in &CALLS {
+            calls.store(0, Ordering::SeqCst);
+        }
+        InterruptibleThread::new().expect("make the thread ready for guests")
+    }
+
+    /// Enough steps for a second or more, and so a guest that only a signal
+    /// stops earlier. If none does, it ends, and its test doesn't hang.
+    const MANY: u64 = 1 << 32;
+
+    /// A guest that says it runs, in the word RDI names, computes for as many
+    /// steps as RSI says, and ends.
+    #[unsafe(naked)]
+    unsafe extern "C" fn computes_for_a_while() {
+        naked_asm!("mov dword ptr [rdi], 1", "2: dec rsi", "jnz 2b", "ud2",)
+    }
+
+    fn for_a_while(ran: &AtomicI32, steps: u64) -> Cpu {
+        let mut cpu = guest(computes_for_a_while, ran.as_ptr() as u64);
+        cpu.registers.rsi = steps;
+        cpu
+    }
+
+    /// Runs a guest on a thread that a signal can take back.
+    fn run_admitted<T>(
+        thread: &InterruptibleThread,
+        cpu: &mut Cpu,
+        admit: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Trap> {
+        thread.run(cpu, &Addresses::unreserved(), Traps::default(), admit)
     }
 
     #[unsafe(naked)]
@@ -1133,9 +1454,7 @@ mod tests {
                 while running.load(Ordering::SeqCst) == 0 {
                     std::thread::yield_now();
                 }
-                // SAFETY: this names a thread of this process that lives until
-                // the scope ends.
-                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), here, libc::SIGTRAP) };
+                send(here, libc::SIGTRAP);
             });
             run(&thread, &mut guest(computes, running.as_ptr() as u64))
         });
@@ -1273,6 +1592,179 @@ mod tests {
         // SAFETY: this is the action from above.
         unsafe { libc::sigaction(libc::SIGURG, &before, std::ptr::null_mut()) };
         assert_eq!(late, 0, "pushes that arrived after the turn");
+    }
+
+    /// Both handlers are called, and the guest hasn't run a single
+    /// instruction. It goes on later as if nothing had been.
+    #[test]
+    fn a_signal_that_comes_while_a_guest_waits_stops_it_at_once() {
+        let _blocks = blocks();
+        let before = blocked();
+        let thread = interruptible();
+        let ran = AtomicI32::new(0);
+        let mut cpu = for_a_while(&ran, MANY);
+        let trap = run_admitted(&thread, &mut cpu, || {
+            for signal in TAKES_BACK {
+                send(push::host_tid(), signal);
+            }
+            assert_eq!(calls(), [0, 0], "they wait for the guest");
+            Ok(Some(()))
+        });
+        assert!(matches!(trap, Ok(Trap::Pushed)), "{trap:?}");
+        assert_eq!(calls(), [1, 1]);
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the guest ran");
+        let start = computes_for_a_while as *const () as u64;
+        assert_eq!(cpu.registers.rip, start);
+        assert_eq!(blocked(), before);
+        cpu.registers.rsi = 1;
+        let trap = run_admitted(&thread, &mut cpu, || Ok(Some(())));
+        assert!(ended(&trap), "{trap:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    /// Another thread wants this one back again and again, at any moment of a
+    /// guest's entry, its run and its stop. It leaves word each time before it
+    /// sends the signal, as a run loop's interrupt does. Every second guest
+    /// computes until it's stopped, and the others end about then.
+    #[test]
+    fn no_signal_is_lost_in_a_crowd() {
+        const SIGNALS: u32 = 20_000;
+        let _blocks = blocks();
+        let thread = interruptible();
+        let here = push::host_tid();
+        let (ran, expected) = (AtomicI32::new(0), AtomicU32::new(0));
+        let wanted = AtomicBool::new(false);
+        let mut lost = None;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 1..=SIGNALS {
+                    while expected.load(Ordering::SeqCst) < number {
+                        std::hint::spin_loop();
+                    }
+                    for _ in 0..number % 97 * 8 {
+                        std::hint::spin_loop();
+                    }
+                    wanted.store(true, Ordering::SeqCst);
+                    send(here, TAKES_BACK[0]);
+                }
+            });
+            for number in 1..=SIGNALS {
+                expected.store(number, Ordering::SeqCst);
+                let steps = if number % 2 == 0 { MANY } else { 1000 };
+                let trap = loop {
+                    let mut cpu = for_a_while(&ran, steps);
+                    let trap = run_admitted(&thread, &mut cpu, || {
+                        Ok((!wanted.load(Ordering::SeqCst)).then_some(()))
+                    });
+                    if wanted.swap(false, Ordering::SeqCst) {
+                        break trap;
+                    }
+                };
+                if steps == MANY && !matches!(trap, Ok(Trap::Pushed)) {
+                    lost = Some((number, trap));
+                    // The other thread sends the rest now, and ends.
+                    expected.store(SIGNALS, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        assert!(lost.is_none(), "a guest that went on: {lost:?}");
+        assert_eq!(calls(), [SIGNALS, 0]);
+    }
+
+    /// The push has no handler. Whoever wants the window gets it.
+    #[test]
+    fn a_push_stops_a_guest_and_calls_nobody() {
+        let _blocks = blocks();
+        let thread = interruptible();
+        let ran = AtomicI32::new(0);
+        let mut cpu = for_a_while(&ran, MANY);
+        let trap = run_admitted(&thread, &mut cpu, || {
+            push::push(push::host_tid());
+            Ok(Some(()))
+        });
+        assert!(matches!(trap, Ok(Trap::Pushed)), "{trap:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the guest ran");
+        assert_eq!(calls(), [0, 0]);
+    }
+
+    #[test]
+    fn a_guest_that_isnt_admitted_doesnt_run() {
+        let _blocks = blocks();
+        let before = blocked();
+        let thread = interruptible();
+        let ran = AtomicI32::new(0);
+        let mut cpu = for_a_while(&ran, 1);
+        let trap = run_admitted(&thread, &mut cpu, || Ok(None::<()>));
+        assert!(matches!(trap, Ok(Trap::Pushed)), "{trap:?}");
+        assert_eq!(blocked(), before);
+        let trap = run_admitted(&thread, &mut cpu, || {
+            Err::<Option<()>, _>(Error::Unsupported("a window that is gone".to_owned()))
+        });
+        assert!(matches!(trap, Err(Error::Unsupported(_))), "{trap:?}");
+        assert_eq!(blocked(), before);
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the guest ran");
+    }
+
+    /// A guest's turn ends after the guest has stopped and before a signal can
+    /// arrive. So a push sent during the turn finds its thread here.
+    #[test]
+    fn what_admitted_a_guest_lasts_until_it_has_stopped() {
+        struct Admitted<'a> {
+            ran: &'a AtomicI32,
+            end: &'a Cell<Option<(i32, bool)>>,
+        }
+
+        impl Drop for Admitted<'_> {
+            fn drop(&mut self) {
+                let quiet = blocked().contains(&PUSH);
+                self.end.set(Some((self.ran.load(Ordering::SeqCst), quiet)));
+            }
+        }
+
+        let _blocks = blocks();
+        let thread = interruptible();
+        let (ran, end) = (AtomicI32::new(0), Cell::new(None));
+        let trap = run_admitted(&thread, &mut for_a_while(&ran, 1), || {
+            let ran = &ran;
+            Ok(Some(Admitted { ran, end: &end }))
+        });
+        assert!(ended(&trap), "{trap:?}");
+        assert_eq!(end.get(), Some((1, true)));
+    }
+
+    /// A thread may keep its half for as long as it lives. By the time its
+    /// locals go, the stack it had before is gone.
+    #[test]
+    fn a_thread_that_ends_has_no_signal_stack() {
+        /// Where the thread's alternate stack was at the very end.
+        static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+        struct Last;
+
+        impl Drop for Last {
+            fn drop(&mut self) {
+                LEFT.store(alternate_stack().0, Ordering::SeqCst);
+            }
+        }
+
+        thread_local! {
+            static KEPT: OnceCell<InterruptibleThread> = const { OnceCell::new() };
+            static LAST: OnceCell<Last> = const { OnceCell::new() };
+        }
+
+        let _blocks = blocks();
+        let runs_guests = || {
+            // A thread's locals go in the opposite order.
+            LAST.with(|last| assert!(last.set(Last).is_ok()));
+            KEPT.with(|kept| assert!(kept.set(interruptible()).is_ok()));
+            alternate_stack()
+        };
+        let [first, second] = [(); 2].map(|()| {
+            let stack = std::thread::spawn(runs_guests).join().expect("the thread");
+            assert_eq!(LEFT.swap(usize::MAX, Ordering::SeqCst), 0);
+            stack
+        });
+        assert_eq!(first, second, "an unused block is used again");
     }
 
     /// Code of this process there would have its system calls trapped.
