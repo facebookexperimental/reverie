@@ -102,7 +102,7 @@ mod fd_authority_tests {
                 .unwrap_or_else(|| panic!("descriptor {fd} has no description"))
         });
         assert!(
-            table.cloexec_fds.contains(&9) && !table.cloexec_fds.contains(&fd),
+            table.cloexec_fds().contains(&9) && !table.cloexec_fds().contains(&fd),
             "close-on-exec is the slot's, not the description's"
         );
         assert!(
@@ -1365,5 +1365,26 @@ mod fd_authority_tests {
         assert_eq!(rights.len(),2);
         let table=executor.file_table.lock().unwrap();
         for right in rights { assert!(Arc::ptr_eq(&description,&table.description(right).unwrap())); }
+    }
+
+    /// A descriptor closed through the real path holds no
+    /// close-on-exec fact, and the file that reuses its number
+    /// doesn't inherit one.
+    #[test]
+    fn a_closed_descriptor_holds_no_cloexec_fact() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (state, fd) = state_with_file(&root, "closed");
+        let mut executor = ElfExecutor::new(state, false);
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_fcntl, [fd as u64, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0]),
+            0
+        );
+        assert!(executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
+        super::pidfd_test_close(&mut executor, &memory, i64::from(fd));
+        assert!(!executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
+        let reused = call(&mut executor, &memory, libc::SYS_dup, [0, 0, 0, 0, 0, 0]) as i32;
+        assert_eq!(reused, fd, "the dup reuses the closed number");
+        assert!(!executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
     }
 }

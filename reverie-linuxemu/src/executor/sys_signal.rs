@@ -759,7 +759,7 @@ impl ElfExecutor {
             .file_table
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .cloexec_fds
+            .cloexec_fds()
             .iter()
             .copied()
             .collect();

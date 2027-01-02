@@ -2096,7 +2096,7 @@ fn pdeath_close_replacement_and_exec_cloexec_require_owned_completion_authority(
             std::fs::File::from_raw_fd(socket.into_raw_fd())
         });
         table.insert_fixture(&executor.state, 7, std::fs::File::open(&path).unwrap());
-        table.cloexec_fds.insert(5);
+        table.slots.get_mut(&5).unwrap().cloexec = true;
     }
     let site = executor.begin_signal_callback().unwrap();
     let original = SyscallRequest::new(libc::SYS_execve as u64, [0x100, 0, 0, 0, 0, 0]);
@@ -2124,7 +2124,7 @@ fn pdeath_close_replacement_and_exec_cloexec_require_owned_completion_authority(
             file_mode(table.files.get(&5).unwrap()).unwrap() & libc::S_IFMT,
             libc::S_IFSOCK
         );
-        assert!(table.cloexec_fds.contains(&5));
+        assert!(table.cloexec_fds().contains(&5));
         assert!(table.files.contains_key(&7));
     }
     assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");

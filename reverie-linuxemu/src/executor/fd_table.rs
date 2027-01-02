@@ -37,6 +37,7 @@ pub(crate) enum Carrier {
 #[derive(Clone, Debug)]
 pub(super) struct FdSlot {
     pub(super) carrier: Carrier,
+    pub(super) cloexec: bool,
     pub(super) entry_id: Arc<crate::elf::FdEntry>,
     pub(super) native_poll: Option<Arc<NativePollBinding>>,
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
@@ -54,7 +55,6 @@ pub struct FileTableState {
     pub(super) files: std::collections::BTreeMap<i32, std::fs::File>,
     pub(super) epoll_domain: Arc<Mutex<EpollDomain>>,
     pub(super) poll_table_id: Arc<NativePollTable>,
-    pub(super) cloexec_fds: std::collections::BTreeSet<i32>,
     pub(super) closed_standard_fds: std::collections::BTreeSet<i32>,
     pub(super) synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
     pub(super) signalfd_fds: std::collections::BTreeSet<i32>,
@@ -111,6 +111,16 @@ impl FileTableState {
             .iter()
             .filter(|(fd, slot)| self.files.contains_key(fd) && slot.carrier != Carrier::Host)
             .map(|(&fd, slot)| (fd, slot.carrier))
+            .collect()
+    }
+
+    /// The close-on-exec descriptors, from their slots: a closed
+    /// descriptor has no slot, so it can hold no fact.
+    pub(super) fn cloexec_fds(&self) -> std::collections::BTreeSet<i32> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.cloexec)
+            .map(|(&fd, _)| fd)
             .collect()
     }
 
@@ -216,6 +226,7 @@ impl FileTableState {
                 fd,
                 FdSlot {
                     carrier: state.carriers.get(&fd).copied().unwrap_or_default(),
+                    cloexec: state.cloexec_fds.contains(&fd),
                     // The table makes an entry no route made, so a slot
                     // can't lack one. Production insertion always did;
                     // this covers a fixture that inserted directly, and
@@ -269,6 +280,7 @@ impl FileTableState {
                     } else {
                         Carrier::Output(OutputAlias::Stderr)
                     },
+                    cloexec: state.cloexec_fds.contains(&fd),
                     entry_id: state
                         .fd_entry_ids
                         .get(&fd)
@@ -461,7 +473,6 @@ impl FileTableState {
             files,
             epoll_domain: state.epoll_domain.clone(),
             poll_table_id: state.poll_table_id.clone(),
-            cloexec_fds: state.cloexec_fds.clone(),
             closed_standard_fds: state.closed_standard_fds.clone(),
             synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds.clone(),
             signalfd_fds: state
@@ -504,7 +515,6 @@ impl FileTableState {
             files,
             epoll_domain,
             poll_table_id,
-            cloexec_fds,
             closed_standard_fds,
             synthetic_proc_nofollow_fds,
             // install never writes the task's signalfd set.
@@ -575,7 +585,16 @@ impl FileTableState {
                         })
             }
             && self.carriers() == state.carriers
-            && *cloexec_fds == state.cloexec_fds
+            // Against the open descriptors only: the task's set can
+            // still name a closed one, and that stale fact isn't a
+            // difference an install should act on.
+            && self.cloexec_fds()
+                == state
+                    .cloexec_fds
+                    .iter()
+                    .copied()
+                    .filter(|fd| self.slots.contains_key(fd))
+                    .collect::<std::collections::BTreeSet<_>>()
             && *closed_standard_fds == state.closed_standard_fds
             && {
                 let slot_inodes: Vec<_> = self
@@ -724,7 +743,7 @@ impl FileTableState {
             .filter_map(|(&fd, slot)| slot.guest_pidfd.as_ref().map(|p| (fd, Arc::downgrade(p))))
             .collect();
         state.carriers = self.carriers();
-        state.cloexec_fds.clone_from(&self.cloexec_fds);
+        state.cloexec_fds = self.cloexec_fds();
         state
             .closed_standard_fds
             .clone_from(&self.closed_standard_fds);
@@ -820,7 +839,7 @@ impl FileTableState {
                     .collect(),
                 guest_pidfds: &guest_pidfds,
                 carriers: &self.carriers(),
-                cloexec_fds: &self.cloexec_fds,
+                cloexec_fds: &self.cloexec_fds(),
                 closed_standard_fds: &self.closed_standard_fds,
                 proc_files: &proc_files,
                 synthetic_proc_nofollow_fds: &self.synthetic_proc_nofollow_fds,
