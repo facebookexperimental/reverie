@@ -39,9 +39,10 @@
 //! for, ends the run too. What the runtime does once it started has no limit
 //! here: its installation can wait for the Tool.
 //!
-//! A failure ends the service with the run. It ends the callers it holds, the
-//! images nobody adopted and the run's first process, which can be waiting for
-//! one of them for good, and it closes its socket.
+//! A failure ends the service with the run, and so does a launch that stops
+//! waiting for it. It ends the callers it holds, the images nobody adopted and
+//! the run's first process, which can be waiting for one of them for good, sees
+//! them dead, and closes its socket.
 //!
 //! What this can't see: the new image's loader, and every library constructor
 //! it runs before the runtime's, make their calls straight to Linux. Nor is it
@@ -50,6 +51,7 @@
 
 use std::fs::File;
 use std::io;
+use std::io::PipeReader;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
@@ -104,7 +106,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// timed, so a stopped process and a launcher that itself gets no time use up
 /// none.
 const LOADER_LOOKS: u32 = 120;
-/// How long a process may take to end once this service killed it.
+/// How long the processes of a run may take to end once this service killed
+/// them.
 const KILL_BOUND: Duration = Duration::from_secs(10);
 /// Exit values with which the kernel restarts the call after the stop
 /// (-ERESTARTSYS, -ERESTARTNOINTR, -ERESTARTNOHAND, -ERESTART_RESTARTBLOCK).
@@ -130,6 +133,8 @@ pub(super) struct ExecAttachService {
     runtime: PathBuf,
     vdso_syscall_offset: u64,
     on_failure: OnFailure,
+    /// Closes once nobody waits for the run any more, which ends it.
+    given_up: PipeReader,
     /// The run's lifecycle table. Only a test makes one: a production run
     /// records nothing.
     lifecycle: Option<&'static crate::fork::lifecycle_table::LifecycleTable>,
@@ -206,11 +211,14 @@ impl Connection {
 impl ExecAttachService {
     /// Arm the route: bind the exec socket beside the coordinator socket in
     /// `directory`. `runtime` is the runtime library each new image's loader
-    /// must reach, and `on_failure` takes each failure that ends the run.
+    /// must reach, and `on_failure` takes each failure that ends the run. The
+    /// run also ends when the other end of `given_up` closes, which the caller
+    /// keeps open for as long as it waits for the run.
     pub(super) fn bind(
         directory: &Path,
         runtime: &Path,
         on_failure: OnFailure,
+        given_up: PipeReader,
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(directory.join(EXEC_ATTACH_SOCKET))?;
         listener.set_nonblocking(true)?;
@@ -219,6 +227,7 @@ impl ExecAttachService {
             runtime: runtime.to_owned(),
             vdso_syscall_offset: own_vdso_syscall_offset()?,
             on_failure,
+            given_up,
             lifecycle: None,
         })
     }
@@ -275,6 +284,11 @@ struct Run {
 impl Run {
     fn new(service: ExecAttachService, mut child: Child, capture_output: bool) -> io::Result<Self> {
         let leader = child.id() as libc::pid_t;
+        let leader_pidfd = crate::r#unsafe::open_pidfd(leader).inspect_err(|_| {
+            // Nothing would serve it, and dropping it leaves it running.
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         let mut pipes = [(None, Vec::new()), (None, Vec::new())];
         if capture_output {
             pipes[0].0 = child
@@ -290,7 +304,7 @@ impl Run {
             service,
             child,
             leader,
-            leader_pidfd: crate::r#unsafe::open_pidfd(leader)?,
+            leader_pidfd,
             exited: None,
             capture_output,
             pipes,
@@ -362,7 +376,10 @@ impl Run {
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut fds = vec![poll_entry(self.service.listener.as_raw_fd())];
+        let mut fds = vec![
+            poll_entry(self.service.listener.as_raw_fd()),
+            poll_entry(self.service.given_up.as_raw_fd()),
+        ];
         let leader_slot = self.exited.is_none().then(|| {
             fds.push(poll_entry(self.leader_pidfd.as_raw_fd()));
             fds.len() - 1
@@ -392,6 +409,11 @@ impl Run {
             } else {
                 Err(error)
             };
+        }
+        if fds[1].revents != 0 {
+            // Whoever gave the run up knows why, so there is nothing to report.
+            self.failed = true;
+            return Ok(());
         }
         // The images that had died by this poll. They are judged only once
         // the socket is drained: a notice was sent before its process died.
@@ -638,18 +660,27 @@ impl Run {
 
     /// The leader's wait result. After a failure the run is ended first: nobody
     /// would let a held caller go, an image nobody adopted runs outside its
-    /// runtime, and the leader can wait for either for good. An error says
-    /// that the leader outlived its SIGKILL.
+    /// runtime, and the leader can wait for either for good. All of them are
+    /// dead when this returns, unless one outlived its SIGKILL for
+    /// [`KILL_BOUND`]. The leader has that time for itself, whatever the others
+    /// took; an error says that it outlived it.
     fn finish(mut self) -> io::Result<ChildWait> {
+        let give_up = Instant::now() + KILL_BOUND;
         if self.failed {
-            for mut window in std::mem::take(&mut self.windows) {
-                let status = window.abandon();
+            // All at once, so that one bound is enough for all.
+            let held = self.windows.iter().map(|window| &window.pidfd);
+            for pidfd in held.chain(self.prepared.iter().map(|image| &image.pidfd)) {
+                crate::r#unsafe::signal_process(pidfd, libc::SIGKILL);
+            }
+            for window in &mut self.windows {
+                let status = window.abandon(give_up);
                 if window.pid == self.leader && self.exited.is_none() {
                     self.exited = status;
                 }
             }
-            for image in &self.prepared {
-                crate::r#unsafe::signal_process(&image.pidfd, libc::SIGKILL);
+            let held = self.windows.iter().map(|window| &window.pidfd);
+            for pidfd in held.chain(self.prepared.iter().map(|image| &image.pidfd)) {
+                await_death(pidfd, give_up);
             }
         }
         let status = match self.exited {
@@ -670,8 +701,8 @@ impl Run {
 
     /// Kills the leader and collects its status.
     fn end_leader(&mut self) -> io::Result<ExitStatus> {
-        crate::r#unsafe::signal_process(&self.leader_pidfd, libc::SIGKILL);
         let give_up = Instant::now() + KILL_BOUND;
+        crate::r#unsafe::signal_process(&self.leader_pidfd, libc::SIGKILL);
         while Instant::now() < give_up {
             if let Some(status) = self.child.try_wait()? {
                 return Ok(status);
@@ -682,6 +713,27 @@ impl Run {
             io::ErrorKind::TimedOut,
             "the run's first process did not end when it was killed",
         ))
+    }
+}
+
+/// Waits until the process of `pidfd` is dead, whether or not its parent has
+/// collected it, or until `give_up`.
+fn await_death(pidfd: &OwnedFd, give_up: Instant) {
+    let mut fds = [libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        // Rounded up, so that the last wait isn't a spin.
+        let left = give_up.saturating_duration_since(Instant::now());
+        let left = left.as_millis() as libc::c_int + 1;
+        match crate::r#unsafe::poll_descriptors(&mut fds, left) {
+            1 => return,
+            0 => break tracing::warn!("exec service: a process outlived its SIGKILL"),
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
     }
 }
 
@@ -736,18 +788,8 @@ fn death_before_adoption(
     status: Option<ExitStatus>,
 ) -> Option<ExecAttachFailure> {
     let signal = status.and_then(|status| status.signal());
-    let sent = signal.is_some_and(|signal| {
-        !matches!(
-            signal,
-            libc::SIGSEGV
-                | libc::SIGBUS
-                | libc::SIGILL
-                | libc::SIGFPE
-                | libc::SIGTRAP
-                | libc::SIGABRT
-                | libc::SIGSYS
-        )
-    });
+    // A runtime that gives up aborts itself.
+    let sent = signal.is_some_and(|signal| !is_fault(signal) && signal != libc::SIGABRT);
     if image.started && sent {
         tracing::debug!(
             tgid = image.tgid,
@@ -1070,12 +1112,13 @@ impl Window {
         Outcome::Died(None)
     }
 
-    /// End a caller, wherever it is, at the end of the run; its status if this
-    /// tracer collected it.
-    fn abandon(&mut self) -> Option<ExitStatus> {
-        crate::r#unsafe::signal_process(&self.pidfd, libc::SIGKILL);
-        // Its exit stop waits for this tracer.
-        let give_up = Instant::now() + KILL_BOUND;
+    /// Lets a caller that was killed end, wherever it is, by `give_up`; its
+    /// status if this tracer collected it.
+    fn abandon(&mut self, give_up: Instant) -> Option<ExitStatus> {
+        // Linux drops a signal to a process that is already ending, so one held
+        // at its exit stop leaves it only this way. Anywhere else the SIGKILL
+        // has taken it out of its stop, and its exit stop waits for this tracer.
+        let _ = tracee::command(tracee::Command::Detach(libc::SIGKILL), self.pid);
         while Instant::now() < give_up {
             match self.next_stop() {
                 Ok(None) => std::thread::sleep(Duration::from_millis(1)),
@@ -1095,12 +1138,26 @@ impl Window {
 
     /// Serves one stop; `Err` is how the window ended. Whatever the phase, a
     /// signal goes on to the caller, a group stop lasts until SIGCONT, and a
-    /// death is the caller's own.
+    /// death is the caller's own. Only a fault of the injected calls is not.
     fn serve(&mut self, stop: Stop, service: &ExecAttachService) -> Result<(), Outcome> {
         match stop {
             Stop::Gone(_) | Stop::Exiting => return Err(self.death(stop)),
             Stop::Group => tracee::command(tracee::Command::Listen, self.pid)?,
-            Stop::Signal(signal) => self.resume(signal)?,
+            Stop::Signal(signal) => {
+                // A fault's signal has a code above 0, which another process
+                // can't send. The new image has run nothing of its own yet.
+                if let Phase::Preparing(preparation) = &self.phase
+                    && is_fault(signal)
+                    && tracee::signal_code(self.pid)? > 0
+                {
+                    return Err(Outcome::Refused(format!(
+                        "call {}, which prepares the new image, raised a fault ({})",
+                        preparation.calls[preparation.at].number,
+                        ExitStatus::from_raw(signal)
+                    )));
+                }
+                self.resume(signal)?;
+            }
             Stop::Trap => {
                 if matches!(self.phase, Phase::Seized) {
                     self.held()?;
@@ -1260,6 +1317,14 @@ impl Window {
                 tracee::set_registers(self.pid, &registers)?;
             }
             return Ok(self.resume(0)?);
+        }
+        // A filter that traps a call, or ends its process, leaves its number for
+        // a result, which none of these calls returns.
+        if value == call.number {
+            return Err(Outcome::Refused(format!(
+                "a seccomp filter of the guest's own stopped call {value}, which prepares the \
+                 new image"
+            )));
         }
         if let Some(reason) = (call.refusal)(value) {
             return Err(Outcome::Refused(reason));
@@ -1426,6 +1491,15 @@ fn prepare(
         at: 0,
         entered: false,
     })
+}
+
+/// Whether Linux raises `signal` for what a thread itself does, such as an
+/// instruction that faults or a call that a seccomp filter traps.
+fn is_fault(signal: libc::c_int) -> bool {
+    matches!(
+        signal,
+        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE | libc::SIGTRAP | libc::SIGSYS
+    )
 }
 
 fn is_exec(number: i64) -> bool {

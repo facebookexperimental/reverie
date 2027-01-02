@@ -657,6 +657,19 @@ pub(crate) mod tracee {
         Ok(info)
     }
 
+    /// The `si_code` of the signal the stopped thread is about to get.
+    pub(crate) fn signal_code(pid: libc::pid_t) -> io::Result<libc::c_int> {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: PTRACE_GETSIGINFO fills one siginfo_t, plain integers that
+        // are valid as the zeroes they start as.
+        unsafe {
+            if libc::ptrace(libc::PTRACE_GETSIGINFO, pid, 0_usize, info.as_mut_ptr()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.assume_init().si_code)
+        }
+    }
+
     /// The next wait status of the traced thread `pid`, if there is one yet.
     pub(crate) fn poll_status(pid: libc::pid_t) -> io::Result<Option<libc::c_int>> {
         let mut status = 0;
@@ -683,8 +696,9 @@ pub(crate) fn file_seals(file: &std::fs::File) -> libc::c_int {
 /// zombie nobody has reaped.
 #[cfg(all(feature = "launcher", target_arch = "x86_64"))]
 pub(crate) fn pidfd_unreaped(pidfd: &std::os::fd::OwnedFd) -> bool {
-    // Signal 0 is only a check.
-    signal_process(pidfd, 0)
+    // Signal 0 is only a check. Another error than this one is about a process
+    // that is there, such as one this process may not signal.
+    signal_process(pidfd, 0) || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Sends `signal` to the process of `pidfd`; false when it could not be sent.
@@ -1571,7 +1585,8 @@ pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os:
 /// It waits for the process's first thread, which started this one and has
 /// every signal blocked until that call returns. A seccomp filter put on both
 /// threads before then would end the process at that thread's next call. (A new
-/// image, which these processes stand for, has one thread.)
+/// image, which these processes stand for, has one thread.) Once that thread
+/// sleeps it waits for the test's end, and holds no lock that a fork would copy.
 ///
 /// It also keeps the process from dumping its core when a signal ends it: a
 /// core limit of 1 aborts even a piped core_pattern. Only the soft limit moves,
@@ -1603,7 +1618,8 @@ pub(crate) fn start_test_process() {
             .find_map(|line| line.strip_prefix("SigBlk:"))
             .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
             .unwrap();
-        if blocked & (1 << (libc::SIGSYS - 1)) == 0 {
+        let sleeps = status.contains("State:\tS");
+        if blocked & (1 << (libc::SIGSYS - 1)) == 0 && sleeps {
             break;
         }
         assert!(std::time::Instant::now() < give_up, "SigBlk {blocked:x}");

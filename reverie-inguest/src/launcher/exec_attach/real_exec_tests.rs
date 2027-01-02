@@ -12,7 +12,8 @@
 //! [`a_process_of_these_tests`] with its role in the environment. A caller does
 //! what an executing runtime does on the exec socket and nothing more: no
 //! runtime is installed in it, and a seccomp filter is in force only in the
-//! case "filtered". The image it executes sends the notices a runtime would.
+//! cases "filtered", "trapped-call" and "killed-call". The image it executes
+//! sends the notices a runtime would.
 //! The library the launcher takes for the runtime is libc, which each image
 //! loads anyway.
 //!
@@ -28,7 +29,13 @@ use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Once;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
+use reverie::GlobalTool;
+use reverie::Pid;
+use reverie::Tool;
 use reverie::provider::lifecycle::CallClose;
 use reverie::provider::lifecycle::CallKey;
 use reverie::provider::lifecycle::CallKind;
@@ -47,10 +54,18 @@ const SOCKET: &str = "REVERIE_EXEC_SERVICE_SOCKET";
 const RUNTIME: &str = "REVERIE_EXEC_SERVICE_RUNTIME";
 /// The lifecycle table a caller records its exec in, where a test made one.
 const TABLE: &str = "REVERIE_EXEC_SERVICE_TABLE";
+/// What its caller told an image to find: the mask it asked for and the inode of
+/// its own bootstrap.
+const MASK: &str = "REVERIE_EXEC_SERVICE_MASK";
+const BOOTSTRAP: &str = "REVERIE_EXEC_SERVICE_BOOTSTRAP";
+/// Where a launched process says which processes it started.
+const STARTED: &str = "REVERIE_EXEC_SERVICE_STARTED";
 /// The bound on each wait.
 const BOUND: Duration = Duration::from_secs(60);
-/// The mask the new image starts with: SIGUSR2 blocked.
+/// The mask a new image starts with: SIGUSR2 blocked.
 const GUEST_MASK: u64 = 1 << (libc::SIGUSR2 - 1);
+/// The bytes a large image fills.
+const LARGE: usize = 256 << 20;
 /// A prepared image that found itself as it should be.
 const PREPARED: i32 = 7;
 
@@ -61,13 +76,20 @@ fn a_process_of_these_tests() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
-    crate::r#unsafe::start_test_process();
     let words: Vec<&str> = role.split(' ').collect();
+    // It inherits its bootstrap, which the next step would close.
+    let launch = matches!(words[..], ["launched", _]).then(|| {
+        // SAFETY: nothing else in this process takes the bootstrap.
+        unsafe { crate::bootstrap::take_preload_bootstrap() }
+    });
+    crate::r#unsafe::start_test_process();
     let status = match words[..] {
         ["image", image] => start_as(image),
         // The caller is a process's only thread.
         ["leader", case, image] => {
-            // SAFETY: the child runs only the branch below.
+            // SAFETY: as `start_test_process` left it, this process's only
+            // other thread sleeps until this test ends, so it holds no lock that
+            // the child could need.
             let child = unsafe { libc::fork() };
             if child == 0 {
                 exit(execute(case, image));
@@ -108,9 +130,150 @@ fn a_process_of_these_tests() {
             }
             execute("recorded", image)
         }
+        ["pairs", who, case, count] => pairs(who, case, count.parse().unwrap()),
+        ["starved"] => starved(),
+        ["launched", failure] => launched(&launch.unwrap().unwrap().unwrap().coordinator, failure),
         _ => panic!("no such role: {role}"),
     };
     exit(status)
+}
+
+/// A launcher that has no descriptor left once its first process runs.
+fn starved() -> i32 {
+    let directory = tempfile::tempdir().unwrap();
+    let (given_up, _waiting) = io::pipe().unwrap();
+    let report = Box::new(|failure| panic!("{failure:?}"));
+    let service = ExecAttachService::bind(directory.path(), &runtime(), report, given_up);
+    // Without a hold on this test's output, should it be left running.
+    let child = Command::new("/bin/sleep")
+        .arg("600")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let child = child.unwrap();
+    let process = child.id() as libc::pid_t;
+    let limit = |files: libc::rlim_t| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads and lowers, or puts back, this process's own soft limit.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+            limit.rlim_cur = files.min(limit.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+        }
+    };
+    limit(0);
+    let run = Run::new(service.unwrap(), child, false);
+    limit(1024);
+    assert_eq!(run.err().unwrap().raw_os_error(), Some(libc::EMFILE));
+    // SAFETY: ends the process, if it is still there.
+    let there = unsafe { libc::kill(process, libc::SIGKILL) };
+    let error = io::Error::last_os_error().raw_os_error();
+    assert_eq!((there, error), (-1, Some(libc::ESRCH)));
+    PREPARED
+}
+
+/// Runs `count` processes, some at a time, in each of which two threads execute
+/// at once, as `case` says: its leader and another, or two others. Returns what
+/// its first image that isn't as it should be says, or [`PREPARED`].
+fn pairs(who: &str, case: &str, count: usize) -> i32 {
+    let mut started = Vec::new();
+    for process in 0..count {
+        // SAFETY: as in the role "leader".
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let caller = || {
+                exit(execute(case, "adopted"));
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(caller);
+                if who == "leader" {
+                    caller();
+                }
+                threads.spawn(caller);
+            });
+        }
+        started.push(child);
+        if started.len() < 8 && process + 1 < count {
+            continue;
+        }
+        for child in started.drain(..) {
+            let mut status = 0;
+            // SAFETY: waits for this process's own child; writes one int.
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            if ExitStatus::from_raw(status).code() != Some(PREPARED) {
+                eprintln!("process {process}: {}", ExitStatus::from_raw(status));
+                return 101;
+            }
+        }
+    }
+    PREPARED
+}
+
+/// Waits, without a call, until both threads of a pair are here.
+fn meet(arrived: &AtomicU32) {
+    arrived.fetch_add(1, Ordering::AcqRel);
+    while arrived.load(Ordering::Acquire) < 2 {
+        std::hint::spin_loop();
+    }
+}
+
+/// The first process of a launch with its socket at `coordinator`. It starts a
+/// large image whose loader hangs and a caller that stops while it is held, and
+/// says which processes they are. Then, for `failure` "service", a caller the
+/// service ends the run for.
+fn launched(coordinator: &Path, failure: &str) -> i32 {
+    let start = |role: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(test_arguments())
+            .env(ROLE, role)
+            .env(SOCKET, coordinator.with_file_name(EXEC_ATTACH_SOCKET))
+            .spawn()
+            .unwrap()
+            .id()
+    };
+    let file = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let traced = |task: &Path| {
+        let status = file(format!("{}/status", task.display()));
+        status.contains("TracerPid:") && !status.contains("TracerPid:\t0\n")
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let give_up = Instant::now() + BOUND;
+        while !done() {
+            assert!(Instant::now() < give_up, "no end to the wait for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let image = start("thread plain hangs-large");
+    until("the prepared image", &|| {
+        let environment = file(format!("/proc/{image}/environ"));
+        let task = PathBuf::from(format!("/proc/{image}"));
+        let status = file(format!("/proc/{image}/status"));
+        let resident = status.lines().find_map(|line| {
+            let size = line.strip_prefix("VmRSS:")?.trim();
+            size.strip_suffix(" kB")?.parse::<usize>().ok()
+        });
+        environment.contains(&format!("{ROLE}=image hangs"))
+            && !traced(&task)
+            && resident.is_some_and(|resident| resident >= LARGE / 1024)
+    });
+    let held = start("thread stops-held adopted");
+    until("the held caller", &|| {
+        std::fs::read_dir(format!("/proc/{held}/task"))
+            .unwrap()
+            .any(|task| traced(&task.unwrap().path()))
+    });
+    let path = PathBuf::from(std::env::var_os(STARTED).unwrap());
+    let whole = path.with_extension("whole");
+    std::fs::write(&whole, format!("{} {image} {held}", std::process::id())).unwrap();
+    std::fs::rename(whole, path).unwrap();
+    if failure == "service" {
+        start("thread strays adopted");
+    }
+    std::thread::sleep(BOUND * 2);
+    0
 }
 
 fn exit(status: i32) -> ! {
@@ -123,8 +286,15 @@ fn exit(status: i32) -> ! {
 fn execute(case: &str, image: &str) -> i32 {
     // What the injected calls need of a gate page: a `syscall` at its place.
     let mut gate_page = [0xcc_u8; FIXED_GATE_BYTES as usize];
-    gate_page[0x80..0x82].copy_from_slice(&[0x0f, 0x05]);
-    map_gate_page(&gate_page);
+    let instruction = if case == "faulty-gate" {
+        [0x0f, 0x0b] // ud2
+    } else {
+        [0x0f, 0x05]
+    };
+    gate_page[0x80..0x82].copy_from_slice(&instruction);
+    // One page for all threads that execute.
+    static MAPPED: Once = Once::new();
+    MAPPED.call_once(|| map_gate_page(&gate_page));
     let mut answer_page = [0_u8; SUCCESSOR_ANSWER_PAGE_BYTES];
     crate::bootstrap::stamp_answer_pass_action(&mut answer_page);
     let file = |gate: &[u8], answers: &[u8]| {
@@ -155,11 +325,22 @@ fn execute(case: &str, image: &str) -> i32 {
     let arguments: Vec<CString> = std::iter::once(program.clone())
         .chain(test_arguments().map(|argument| text(argument.into())))
         .collect();
+    // Two threads that execute at once ask for different masks.
+    static CALLERS: AtomicU32 = AtomicU32::new(0);
+    static READY: AtomicU32 = AtomicU32::new(0);
+    static HELD: AtomicU32 = AtomicU32::new(0);
+    let second = CALLERS.fetch_add(1, Ordering::AcqRel) == 1;
+    let mask = GUEST_MASK | u64::from(second) << (libc::SIGUSR1 - 1);
     let mut environment: Vec<CString> = std::env::vars_os()
-        .filter(|(name, _)| name != ROLE && name != "LD_PRELOAD")
+        .filter(|(name, _)| {
+            ![ROLE, MASK, BOOTSTRAP, "LD_PRELOAD"].contains(&name.to_str().unwrap_or_default())
+        })
         .map(|(name, value)| text([name, value].join("=".as_ref())))
         .collect();
     environment.push(text(format!("{ROLE}=image {image}").into()));
+    environment.push(text(format!("{MASK}={mask:x}").into()));
+    let inode = std::fs::metadata(format!("/proc/self/fd/{bootstrap}")).unwrap();
+    environment.push(text(format!("{BOOTSTRAP}={}", inode.ino()).into()));
     let runtime = std::env::var(RUNTIME).unwrap();
     environment.push(text(format!("LD_PRELOAD={runtime}").into()));
     if case == "audit" {
@@ -179,7 +360,7 @@ fn execute(case: &str, image: &str) -> i32 {
     };
     let (arguments, environment) = (pointers(&arguments), pointers(&environment));
 
-    let all = u64::MAX;
+    let all = if case == "unmasked" { 0 } else { u64::MAX };
     // SAFETY: one live 8-byte mask, which the kernel copies.
     unsafe {
         libc::syscall(
@@ -190,8 +371,11 @@ fn execute(case: &str, image: &str) -> i32 {
             8,
         );
     }
-    if case == "filtered" {
-        admit_the_window_only_at_the_gate();
+    match case {
+        "filtered" => admit_the_window_only_at_the_gate(),
+        "trapped-call" => answer_the_gate_mapping(libc::SECCOMP_RET_TRAP),
+        "killed-call" => answer_the_gate_mapping(libc::SECCOMP_RET_KILL_PROCESS),
+        _ => {}
     }
     let mut stream = UnixStream::connect(std::env::var_os(SOCKET).unwrap()).unwrap();
     let flags = if case == "tsc" {
@@ -204,12 +388,15 @@ fn execute(case: &str, image: &str) -> i32 {
     };
     let request = ExecAttachRequest {
         flags,
-        mask: GUEST_MASK,
+        mask,
         bootstrap_fd: bootstrap,
         tid: crate::r#unsafe::current_tid(),
     }
     .encode();
     let (first, rest) = request.split_at(16);
+    if case.starts_with("pair-") {
+        meet(&READY);
+    }
     stream.write_all(first).unwrap();
     if case == "stops-asking" {
         // SAFETY: stops this process until SIGCONT.
@@ -226,6 +413,11 @@ fn execute(case: &str, image: &str) -> i32 {
         "replaced" => replace(file(&gate_page, &answer_page)),
         // SAFETY: this process's own descriptor.
         "closed" => assert_eq!(unsafe { libc::close(bootstrap) }, 0),
+        "pair-held" => meet(&HELD),
+        // SAFETY: stops this process until SIGCONT.
+        "stops-held" => unsafe {
+            libc::raise(libc::SIGSTOP);
+        },
         // One call more than a runtime may make before its exec.
         "strays" => (0..=MAX_WINDOW_SYSCALLS).for_each(|_| {
             // SAFETY: getppid reads and writes no memory.
@@ -252,39 +444,85 @@ fn record_in(path: &str) {
     lifecycle_table::claimed(root, std::process::id() as i32);
 }
 
+// Offsets in struct seccomp_data, and results (linux/seccomp.h).
+const NUMBER: u32 = 0;
+const IP: u32 = 8;
+const FIRST_ARGUMENT: u32 = 16;
+const SECOND_ARGUMENT: u32 = 24;
+const RET_ERRNO: u32 = 0x0005_0000;
+const RET_ALLOW: u32 = 0x7fff_0000;
+
+fn load(k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+/// Jumps over `jt` steps where the loaded word is `k`, else over `jf`.
+fn equal(k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+        jt,
+        jf,
+        k,
+    }
+}
+
+fn answer(k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn high(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+
+fn low(word: u64) -> u32 {
+    word as u32
+}
+
+/// Puts a filter on this thread and what it executes that answers a mapping of
+/// the gate page with `result`, wherever it is called, and allows all else.
+fn answer_the_gate_mapping(result: u32) {
+    install_filter(&mut [
+        load(NUMBER),
+        equal(libc::SYS_mmap as u32, 0, 5),
+        load(FIRST_ARGUMENT + 4),
+        equal(high(FIXED_GATE_BASE), 0, 3),
+        load(FIRST_ARGUMENT),
+        equal(low(FIXED_GATE_BASE), 0, 1),
+        answer(result),
+        answer(RET_ALLOW),
+    ]);
+}
+
+fn install_filter(program: &mut [libc::sock_filter]) {
+    let filter = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_mut_ptr(),
+    };
+    let mode = libc::SECCOMP_SET_MODE_FILTER;
+    // SAFETY: a live program, which the kernel copies, for this thread only.
+    let installed = unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        libc::syscall(libc::SYS_seccomp, mode, 0, &raw const filter)
+    };
+    assert_eq!(installed, 0, "{}", io::Error::last_os_error());
+}
+
 /// Puts a filter on this process and what it executes: the mapping of the gate
 /// page and the install of the window's action get EPERM unless they show the
 /// native gate's return address, as the production filter would trap them.
 /// Every other call is allowed.
 fn admit_the_window_only_at_the_gate() {
-    // Offsets in struct seccomp_data, and results (linux/seccomp.h).
-    const NUMBER: u32 = 0;
-    const IP: u32 = 8;
-    const FIRST_ARGUMENT: u32 = 16;
-    const SECOND_ARGUMENT: u32 = 24;
-    const RET_ERRNO: u32 = 0x0005_0000;
-    const RET_ALLOW: u32 = 0x7fff_0000;
-    let load = |k| libc::sock_filter {
-        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
-        jt: 0,
-        jf: 0,
-        k,
-    };
-    // Jumps over `jt` steps where the loaded word is `k`, else over `jf`.
-    let equal = |k, jt, jf| libc::sock_filter {
-        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-        jt,
-        jf,
-        k,
-    };
-    let answer = |k| libc::sock_filter {
-        code: (libc::BPF_RET | libc::BPF_K) as u16,
-        jt: 0,
-        jf: 0,
-        k,
-    };
-    let (high, low) = (|word: u64| (word >> 32) as u32, |word: u64| word as u32);
-    let mut program = [
+    install_filter(&mut [
         load(NUMBER),
         equal(libc::SYS_mmap as u32, 0, 4),
         load(FIRST_ARGUMENT + 4),
@@ -303,18 +541,7 @@ fn admit_the_window_only_at_the_gate() {
         equal(low(NATIVE_GATE_RETURN), 1, 0),
         answer(RET_ERRNO | libc::EPERM as u32),
         answer(RET_ALLOW),
-    ];
-    let filter = libc::sock_fprog {
-        len: program.len() as u16,
-        filter: program.as_mut_ptr(),
-    };
-    let mode = libc::SECCOMP_SET_MODE_FILTER;
-    // SAFETY: a live program, which the kernel copies, for this thread only.
-    let installed = unsafe {
-        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-        libc::syscall(libc::SYS_seccomp, mode, 0, &raw const filter)
-    };
-    assert_eq!(installed, 0, "{}", io::Error::last_os_error());
+    ]);
     // The filter bites: this call comes from libc.
     // SAFETY: maps nothing, since the filter refuses it.
     let mapped = unsafe {
@@ -354,8 +581,20 @@ fn start_as(image: &str) -> i32 {
     match image {
         // It never starts its runtime.
         "silent" => 0,
-        // Its loader never ends.
-        "hangs" => {
+        // Its loader never ends. A large one also takes a while to die, since
+        // Linux frees its pages one by one first.
+        "hangs" | "hangs-large" => {
+            if image == "hangs-large" {
+                let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+                let access = libc::PROT_READ | libc::PROT_WRITE;
+                // SAFETY: fills a new mapping of this size with zeroes.
+                unsafe {
+                    let pages = libc::mmap(core::ptr::null_mut(), LARGE, access, flags, -1, 0);
+                    assert_ne!(pages, libc::MAP_FAILED);
+                    assert_eq!(libc::madvise(pages, LARGE, libc::MADV_NOHUGEPAGE), 0);
+                    assert_eq!(libc::madvise(pages, LARGE, libc::MADV_POPULATE_WRITE), 0);
+                }
+            }
             std::thread::sleep(BOUND * 2);
             0
         }
@@ -398,8 +637,17 @@ fn found_prepared() -> i32 {
         return 41;
     }
     let mask = field("/proc/thread-self/status", "SigBlk:");
-    if u64::from_str_radix(&mask, 16) != Ok(GUEST_MASK) {
+    if u64::from_str_radix(&mask, 16) != u64::from_str_radix(&std::env::var(MASK).unwrap(), 16) {
         return 42;
+    }
+    // Its gate page is its own caller's bootstrap.
+    let inode = std::env::var(BOOTSTRAP).unwrap();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let gate = maps
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{FIXED_GATE_BASE:x}-")));
+    if gate.and_then(|line| line.split_ascii_whitespace().nth(4)) != Some(&inode) {
+        return 46;
     }
     let mut action = [0_u64; 4];
     // SAFETY: a query into one live 32-byte sigaction.
@@ -456,6 +704,7 @@ struct Served {
     run: Run,
     failures: Arc<Mutex<Vec<ExecAttachFailure>>>,
     directory: tempfile::TempDir,
+    _waiting: io::PipeWriter,
 }
 
 impl Served {
@@ -472,6 +721,7 @@ impl Served {
         let directory = tempfile::tempdir().unwrap();
         let failures = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&failures);
+        let (given_up, waiting) = io::pipe().unwrap();
         let mut service = ExecAttachService::bind(
             directory.path(),
             &runtime(),
@@ -486,6 +736,7 @@ impl Served {
                 }
                 recorded.lock().unwrap().push(failure)
             }),
+            given_up,
         )
         .unwrap();
         service.lifecycle = table.map(|(table, _)| table);
@@ -494,6 +745,7 @@ impl Served {
             run: Run::new(service, child, true).unwrap(),
             failures,
             directory,
+            _waiting: waiting,
         }
     }
 
@@ -541,15 +793,13 @@ impl Served {
             assert!(Instant::now() < give_up, "the exec socket is still open");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Shown where the test fails.
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         let failures = std::mem::take(&mut *self.failures.lock().unwrap());
         if !failures.is_empty() {
             return (None, failures);
         }
-        let code = output.status.code();
-        if code.is_none_or(|code| code > 100 || code == 101) {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        }
-        (code, failures)
+        (output.status.code(), failures)
     }
 
     /// Serves the one caller up to its stop number `point`, which it has then
@@ -721,6 +971,166 @@ fn a_kill_anywhere_in_the_window_is_the_callers_own_death() {
             point += 1;
         }
         assert_eq!(point, 11, "{moment}");
+    }
+}
+
+/// A fault's signal that another process sent is no fault of the injected calls:
+/// the caller dies of it, as it would without the service.
+#[test]
+fn a_sent_fault_signal_anywhere_in_the_window_is_the_callers_own_death() {
+    let mut point = 1;
+    loop {
+        let mut served = Served::start("leader unmasked adopted");
+        let Some(caller) = served.reach(point) else {
+            assert_eq!(served.end(), (Some(PREPARED), vec![]));
+            break;
+        };
+        // Of these signals, std handles SIGSEGV and SIGBUS in the caller.
+        kill(caller, libc::SIGILL);
+        // Sent at the last stop, it ends the image while that is loading.
+        let mut prepared = false;
+        served.until("the caller's end", |run| {
+            prepared |= !run.prepared.is_empty();
+            prepared || run.windows.is_empty()
+        });
+        let (code, failures) = served.end();
+        let killed = (!prepared).then_some(100 + libc::SIGILL);
+        assert_eq!(code, killed, "{point}: {failures:?}");
+        let kind = prepared.then_some(ExecAttachFailureKind::DiedBeforeRuntime);
+        assert_eq!(only_kind(&failures), kind, "{point}: {failures:?}");
+        point += 1;
+    }
+    assert_eq!(point, 11);
+}
+
+/// An injected call that faults, or for which a filter of the guest's own traps
+/// or ends the process, ends the run by name: without that call the image would
+/// have run.
+#[test]
+fn a_fault_of_an_injected_call_fails_the_run() {
+    for (case, reason) in [
+        (
+            "faulty-gate",
+            "call 13, which prepares the new image, raised a fault (signal: 4",
+        ),
+        (
+            "trapped-call",
+            "a seccomp filter of the guest's own stopped call 9",
+        ),
+        (
+            "killed-call",
+            "a seccomp filter of the guest's own stopped call 9",
+        ),
+    ] {
+        let (_, failures) = Served::start(&format!("leader {case} adopted")).end();
+        let kind = only_kind(&failures);
+        assert_eq!(kind, Some(ExecAttachFailureKind::ImageRefused), "{case}");
+        assert!(failures[0].reason.contains(reason), "{case}: {failures:?}");
+    }
+}
+
+/// Linux lets one of two threads that execute at once go on and ends the other,
+/// and the new image is prepared as the first of them asked. Each pair asks at
+/// the same time, and in half of them both are held before either executes.
+#[test]
+fn two_threads_that_execute_at_once_start_one_image() {
+    for who in ["leader", "others"] {
+        for case in ["pair-asks", "pair-held"] {
+            let role = format!("pairs {who} {case} 250");
+            let ended = Served::start(&role).end();
+            assert_eq!(ended, (Some(PREPARED), vec![]), "{role}");
+        }
+    }
+}
+
+/// A launch that can't serve its first process doesn't leave it running.
+#[test]
+fn a_first_process_that_cannot_be_served_is_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Served::spawn(&directory, "starved", None).wait_with_output();
+    let output = output.unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(PREPARED), "{said}");
+}
+
+/// A process this one may not signal is there. Only one that was reaped is not.
+#[test]
+fn a_process_is_gone_only_once_it_was_reaped() {
+    let first = crate::r#unsafe::open_pidfd(1).unwrap();
+    assert!(crate::r#unsafe::pidfd_unreaped(&first));
+    let mut child = Command::new("/bin/true").spawn().unwrap();
+    let pidfd = crate::r#unsafe::open_pidfd(child.id() as libc::pid_t).unwrap();
+    assert!(crate::r#unsafe::pidfd_unreaped(&pidfd));
+    child.wait().unwrap();
+    assert!(!crate::r#unsafe::pidfd_unreaped(&pidfd));
+}
+
+/// The Tool of a launched run. It reports a failure once the file at the path
+/// it was configured with is there, where that isn't empty.
+#[derive(Default)]
+struct Reporting;
+#[reverie::tool]
+impl Tool for Reporting {
+    type GlobalState = Reported;
+    type ThreadState = ();
+}
+
+#[derive(Default)]
+struct Reported(PathBuf);
+#[reverie::global_tool]
+impl GlobalTool for Reported {
+    type Config = PathBuf;
+    type Request = ();
+    type Response = ();
+    async fn init_global_state(path: &PathBuf) -> Self {
+        Self(path.clone())
+    }
+    async fn receive_rpc(&self, _: Pid, _: ()) {}
+    async fn wait_for_backend_failure(&self) {
+        while self.0.as_os_str().is_empty() || !self.0.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// A launch that fails returns once the processes its run held or waited for are
+/// dead, whether the service found the failure or the Tool reported one.
+#[tokio::test]
+async fn a_failed_launch_returns_after_what_it_ended_is_dead() {
+    for (failure, says) in [
+        ("service", "more than 16 syscalls"),
+        ("tool", "the coordinator's tool reported a backend failure"),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let started = scratch.path().join("started");
+        let mut command = reverie::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(test_arguments())
+            .env(ROLE, format!("launched {failure}"))
+            .env(RUNTIME, runtime())
+            .env(STARTED, &started);
+        let watched = if failure == "tool" {
+            started.clone()
+        } else {
+            PathBuf::new()
+        };
+        let run = super::super::PreloadBackend::run_with_output_and_preload_data::<Reporting>(
+            command,
+            watched,
+            runtime(),
+            Vec::new(),
+        );
+        let plan = super::super::RearmPlan::Preload;
+        let ended = super::super::PreloadBackend::with_exec_attach(plan, run).await;
+        let processes = std::fs::read_to_string(&started).unwrap();
+        let alive: Vec<String> = processes
+            .split(' ')
+            .filter_map(|process| std::fs::read_to_string(format!("/proc/{process}/stat")).ok())
+            .filter(|stat| zombie_status(stat).is_none())
+            .collect();
+        assert_eq!(alive, [""; 0], "{failure}: of {processes}");
+        let error = ended.err().unwrap().to_string();
+        assert!(error.contains(says), "{failure}: {error}");
     }
 }
 

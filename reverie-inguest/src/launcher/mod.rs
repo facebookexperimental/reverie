@@ -1612,6 +1612,11 @@ where
     let exec_failures = Arc::new(ExecAttachFailures::default());
     let served = match tool_data {
         Some(tool_data) => {
+            // Open for as long as this launch waits for a run that the exec
+            // service serves: closing it ends the run, also where the launch is
+            // dropped.
+            #[cfg_attr(not(target_arch = "x86_64"), expect(unused_mut))]
+            let mut waiting: Option<io::PipeWriter> = None;
             // Armed before the guest starts, so the route exists for every
             // process of the run.
             #[cfg(target_arch = "x86_64")]
@@ -1621,6 +1626,8 @@ where
                     // the global state past the run.
                     let global = Arc::downgrade(&global);
                     let failures = Arc::clone(&exec_failures);
+                    let (given_up, writer) = io::pipe()?;
+                    waiting = Some(writer);
                     Some(exec_attach::ExecAttachService::bind(
                         directory.path(),
                         &runtime,
@@ -1637,6 +1644,7 @@ where
                                 });
                             }
                         }),
+                        given_up,
                     )?)
                 }
                 Err(_) => None,
@@ -1670,7 +1678,7 @@ where
             }
             let mut child = child_command.spawn()?;
             drop(bootstrap);
-            let wait = tokio::task::spawn_blocking(move || {
+            let mut wait = tokio::task::spawn_blocking(move || {
                 // The exec service runs on this leader-wait thread.
                 #[cfg(target_arch = "x86_64")]
                 if let Some(service) = exec_service {
@@ -1682,17 +1690,31 @@ where
                     child.wait().map(ChildWait::Status)
                 }
             });
-            serve_rpc_until(
+            let mut ended = false;
+            let served = serve_rpc_until(
                 server,
                 stats_server,
                 connection_monitors,
-                async move {
-                    wait.await
-                        .map_err(|error| io::Error::other(error.to_string()))?
+                async {
+                    let wait = (&mut wait).await;
+                    ended = true;
+                    wait.map_err(|error| io::Error::other(error.to_string()))?
                 },
                 run_failure(&global, &exec_failures),
             )
-            .await
+            .await;
+            // A failure ends the serving at once, whoever found it. The exec
+            // service then ends the run, and this launch returns only once what
+            // it ended is dead. That takes no longer than the service's bound.
+            if let Some(waiting) = waiting
+                && !ended
+            {
+                drop(waiting);
+                if let Ok(Err(error)) = wait.await {
+                    tracing::warn!(%error, "the run could not be ended");
+                }
+            }
+            served
         }
         None => {
             let mut child_command = command.try_into_std()?;

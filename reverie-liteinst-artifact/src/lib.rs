@@ -2173,8 +2173,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/launcher/mod.rs",
-        171853,
-        "8cf5d49489cdf6a5966f5a3ba6ea218f8f35ee848b79ba653abb5cdb1246cb66",
+        172936,
+        "41b27ea36f33b083bb25de7d50f4cbef28ccabe3f79897d314fa79ffa1628020",
     ),
     (
         "reverie-inguest/src/lib.rs",
@@ -2203,8 +2203,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/unsafe.rs",
-        64922,
-        "522c87fa001197e7f285a87deb6d987081c54fe97bd8beaba180412c8e87d3a5",
+        65857,
+        "72bca7d4f4034f332cb7562ca7249a9cf46586305b25c7000807ab30cf9aeda7",
     ),
     (
         "reverie-liteinst-artifact/Cargo.toml",
@@ -45574,6 +45574,11 @@ mod tests {
             "8cf5d49489cdf6a5966f5a3ba6ea218f8f35ee848b79ba653abb5cdb1246cb66",
         ),
         (
+            "reverie-inguest/src/launcher/mod.rs",
+            172936,
+            "41b27ea36f33b083bb25de7d50f4cbef28ccabe3f79897d314fa79ffa1628020",
+        ),
+        (
             "reverie-inguest/src/lib.rs",
             13478,
             "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
@@ -45717,6 +45722,11 @@ mod tests {
             "reverie-inguest/src/unsafe.rs",
             64922,
             "522c87fa001197e7f285a87deb6d987081c54fe97bd8beaba180412c8e87d3a5",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            65857,
+            "72bca7d4f4034f332cb7562ca7249a9cf46586305b25c7000807ab30cf9aeda7",
         ),
         (
             "reverie-liteinst-artifact/Cargo.toml",
@@ -47312,6 +47322,12 @@ mod tests {
             "a02ecac09721e192d1b37b2fe21010962dadb392f260710625485bd4fe11fc35",
         ),
         (
+            "reverie-inguest/src/launcher/mod.rs",
+            172936,
+            "41b27ea36f33b083bb25de7d50f4cbef28ccabe3f79897d314fa79ffa1628020",
+            "3468f7719f66f105c79247ad9d69be8b8757adbb78bc644f07a1bc83cfe48f6e",
+        ),
+        (
             "reverie-inguest/src/lib.rs",
             13478,
             "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
@@ -47484,6 +47500,12 @@ mod tests {
             64922,
             "522c87fa001197e7f285a87deb6d987081c54fe97bd8beaba180412c8e87d3a5",
             "68106f75a94219d131440f4df90cd6b6eea6f9f44f8ee46882d0ea87b0b08151",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            65857,
+            "72bca7d4f4034f332cb7562ca7249a9cf46586305b25c7000807ab30cf9aeda7",
+            "2a1b4572342df5e2c152f3cbe2c71b9dae26846cb8731bde2e45b44b699173dc",
         ),
         (
             "reverie-liteinst-artifact/Cargo.toml",
@@ -50265,6 +50287,11 @@ mod tests {
             "8cf5d49489cdf6a5966f5a3ba6ea218f8f35ee848b79ba653abb5cdb1246cb66",
         ),
         (
+            "reverie-inguest/src/launcher/mod.rs",
+            172936,
+            "41b27ea36f33b083bb25de7d50f4cbef28ccabe3f79897d314fa79ffa1628020",
+        ),
+        (
             "reverie-inguest/src/lib.rs",
             25470,
             "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
@@ -50388,6 +50415,11 @@ mod tests {
             "reverie-inguest/src/unsafe.rs",
             64922,
             "522c87fa001197e7f285a87deb6d987081c54fe97bd8beaba180412c8e87d3a5",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            65857,
+            "72bca7d4f4034f332cb7562ca7249a9cf46586305b25c7000807ab30cf9aeda7",
         ),
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
@@ -52658,6 +52690,11 @@ mod tests {
                 "a1fec18680427748e43b62355bc531a84a793fdbf1b9588394888f037c3a30eb",
             ),
             (
+                "reverie-inguest/src/launcher/mod.rs",
+                171853,
+                "8cf5d49489cdf6a5966f5a3ba6ea218f8f35ee848b79ba653abb5cdb1246cb66",
+            ),
+            (
                 "reverie-inguest/src/lib.rs",
                 11792,
                 "2d3a8d6906a102cce3627d3b42ff87a334480807b44af14beaa4e60e7eeb78d4",
@@ -52796,6 +52833,11 @@ mod tests {
                 "reverie-inguest/src/unsafe.rs",
                 64572,
                 "c9687069fabe3fa421071396be875d44f97bc7dabc2382c998720af730ec09b0",
+            ),
+            (
+                "reverie-inguest/src/unsafe.rs",
+                64922,
+                "522c87fa001197e7f285a87deb6d987081c54fe97bd8beaba180412c8e87d3a5",
             ),
             (
                 "reverie-liteinst-artifact/Cargo.toml",
