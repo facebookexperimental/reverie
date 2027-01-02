@@ -1729,8 +1729,20 @@ impl RunEntry<'_> {
     /// afterwards is still counted, as every delivery is, and finds the vCPU
     /// already outside the guest, which is all a kick asks. An entry runs
     /// `KVM_RUN` once, so nothing needs the byte after this.
+    ///
+    /// A hosted vCPU runs its guest here as well, and its byte is taken back
+    /// the same way.
     pub fn run_vcpu<'f>(&mut self, vcpu: &'f mut Vcpu) -> crate::Result<kvm_ioctls::VcpuExit<'f>> {
-        let Vcpu::Kvm(fd) = vcpu;
+        let fd = match vcpu {
+            Vcpu::Kvm(fd) => fd,
+            Vcpu::Hosted(vcpu) => {
+                let exit = vcpu.run();
+                if let Some(control) = self.control.as_mut() {
+                    control.retract();
+                }
+                return exit;
+            }
+        };
         let raw = vcpu_run::kvm_run(fd);
         if let Some(control) = self.control.as_mut() {
             control.retract();

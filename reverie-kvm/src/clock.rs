@@ -517,6 +517,12 @@ impl CountedVcpu {
         if self.clock.tracking {
             return Ok(());
         }
+        // The counter counts only what runs inside a virtual machine, so for a
+        // hosted guest it would stay at zero. The clock of such a guest never
+        // starts, and every read of it fails.
+        if self.fd.kvm().is_none() {
+            return Ok(());
+        }
         if self.clock.ran_untracked {
             return Err(failure(
                 "cannot start a clock after untracked guest execution",

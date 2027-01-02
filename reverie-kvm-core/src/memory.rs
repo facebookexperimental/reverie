@@ -4540,6 +4540,22 @@ impl GuestMemory {
         self.mapping.base_address as u64
     }
 
+    /// Where `length` bytes of the boot area at `address` are in this process.
+    pub(crate) fn boot_area(&self, address: u64, length: usize) -> Result<*mut u8> {
+        let offset = self.checked_offset(address, length)?;
+        if address + length as u64 > crate::layout::BOOT_RESERVED_END {
+            return Err(Error::InvalidGuestAddress {
+                address,
+                length,
+                guest_base: self.mapping.guest_base,
+                guest_end: crate::layout::BOOT_RESERVED_END,
+            });
+        }
+        Ok(std::ptr::with_exposed_provenance_mut(
+            self.mapping.base_address + offset,
+        ))
+    }
+
     fn checked_offset(&self, guest_address: u64, length: usize) -> Result<usize> {
         let relative = guest_address.checked_sub(self.mapping.guest_base);
         let length_u64 = u64::try_from(length).expect("usize must fit in u64 on x86-64");

@@ -13,7 +13,8 @@
 //! - [`bootstrap`]: long-mode setup, descriptor tables and the syscall
 //!   trampoline.
 //! - [`syscall`]: the guest's syscall frame ([`SyscallRequest`]).
-//! - [`vcpu`]: a guest thread's processor.
+//! - [`vcpu`]: a guest thread's processor: KVM's vCPU, or a [`hosted`] one
+//!   without a virtual machine.
 //! - [`entry`]: the entry gate between vCPU entries and memory operations.
 //! - [`failure`]: run-failure ownership.
 //! - [`host_limits`]: the host resources the backend's own process can run
@@ -38,6 +39,7 @@ pub mod error_ext;
 pub mod failure;
 pub mod host_limits;
 pub mod host_signal;
+pub mod hosted;
 pub mod layout;
 pub mod memory;
 pub mod provider_memory;

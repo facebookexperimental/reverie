@@ -13,6 +13,8 @@ use std::io;
 use kvm_bindings::kvm_xsave;
 use kvm_ioctls::VcpuFd;
 
+use crate::GuestMemory;
+use crate::Result;
 use crate::vcpu::Vcpu;
 
 impl Vcpu {
@@ -90,4 +92,28 @@ pub(crate) fn current_handler(signal: libc::c_int) -> io::Result<usize> {
         }
         Ok(current.sa_sigaction)
     }
+}
+
+/// Reads the boot area ([`crate::layout`]) as the guest's ring 0 does, for a
+/// processor that stands in for it inside an entry ([`crate::hosted`]). An
+/// entry can't wait for the entry gate, which waits for the entry.
+pub(crate) fn read_boot_area(
+    memory: &GuestMemory,
+    address: u64,
+    destination: &mut [u8],
+) -> Result<()> {
+    let source = memory.boot_area(address, destination.len())?;
+    // SAFETY: the whole range is in the boot area, which is mapped here as
+    // long as `memory` lives and is never mapped anew. Each guest thread has
+    // a part of its own there, and only its processor uses it while it runs.
+    unsafe { std::ptr::copy_nonoverlapping(source, destination.as_mut_ptr(), destination.len()) };
+    Ok(())
+}
+
+/// Writes the boot area, as [`read_boot_area`] reads it.
+pub(crate) fn write_boot_area(memory: &GuestMemory, address: u64, source: &[u8]) -> Result<()> {
+    let destination = memory.boot_area(address, source.len())?;
+    // SAFETY: as in `read_boot_area`.
+    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len()) };
+    Ok(())
 }

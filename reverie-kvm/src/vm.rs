@@ -48,6 +48,10 @@ use reverie::Tool;
 pub use reverie_kvm_core::bootstrap::VMCALL_SYSCALL_TRANSPORT;
 use reverie_kvm_core::host_signal::Handler;
 use reverie_kvm_core::host_signal::install_handler;
+use reverie_kvm_core::hosted::HYPERCALL_INSTRUCTION;
+use reverie_kvm_core::hosted::HostedVcpu;
+use reverie_kvm_core::hosted::UserCpus;
+use reverie_kvm_core::memory::Placement;
 use reverie_kvm_core::vcpu::Vcpu;
 
 use crate::Error;
@@ -2166,9 +2170,11 @@ impl ProcessActionContinuation {
 pub struct KvmBackend {
     // Field order ensures the vCPU and VM are dropped before registered memory.
     pub(crate) vcpu: crate::clock::CountedVcpu,
-    vm: VmFd,
+    vm: Option<VirtualMachine>,
     pub(crate) memory: GuestMemory,
-    _kvm: Kvm,
+    /// What this backend's guest runs on, and every process and thread the
+    /// guest starts.
+    machine: Machine,
     hypercall_instruction: [u8; 3],
     syscall_trampoline_address: u64,
     pub(crate) syscall_frame_address: u64,
@@ -2303,6 +2309,7 @@ impl Drop for ChildToolPanicTransfer {
 }
 
 struct KvmProcessSnapshot {
+    machine: Machine,
     memory: GuestMemory,
     registers: kvm_regs,
     xsave: kvm_xsave,
@@ -2347,12 +2354,27 @@ impl KvmBackend {
     }
 }
 
+/// What runs a guest's code.
+#[derive(Clone, Default)]
+enum Machine {
+    /// A virtual machine for each guest process and thread.
+    #[default]
+    Kvm,
+    /// Processors another crate provides, in this process.
+    Hosted(Arc<dyn UserCpus>),
+}
+
+/// One virtual machine of KVM's, and the KVM it came from.
+struct VirtualMachine {
+    fd: VmFd,
+    _kvm: Kvm,
+}
+
 struct InitializedKvmResources {
     vcpu: Vcpu,
     /// KVM can copy general and special registers into `kvm_run` on exit.
     sync_regs: bool,
-    vm: VmFd,
-    kvm: Kvm,
+    vm: Option<VirtualMachine>,
     hypercall_instruction: [u8; 3],
     xss_outcome: crate::host_xss::Outcome,
     xsave_compacted: bool,
@@ -2513,11 +2535,66 @@ impl KvmBackend {
     /// Callers that initialize async runtimes before KVM should reserve stdin
     /// first so an originally closed descriptor cannot be reused internally.
     pub fn new_with_stdin(memory_size: usize, stdin: Option<File>) -> Result<Self> {
-        let memory = GuestMemory::new(0, memory_size)?;
+        Self::new_placed(memory_size, Placement::Machine, stdin)
+    }
+
+    /// As [`Self::new_with_stdin`], with the guests' user addresses laid out
+    /// as `placement` says. A guest then sees the addresses it would see on a
+    /// machine whose guests run elsewhere.
+    pub fn new_placed(
+        memory_size: usize,
+        placement: Placement,
+        stdin: Option<File>,
+    ) -> Result<Self> {
+        let memory = GuestMemory::placed(0, memory_size, placement)?;
         Self::new_with_memory(memory, stdin)
     }
 
-    fn initialize_resources(memory: &GuestMemory) -> Result<InitializedKvmResources> {
+    /// Creates a backend without a virtual machine: `cpus` runs the guests'
+    /// code in this process. Everything else is the same code as on KVM.
+    /// `placement` is where `cpus` runs its guests.
+    ///
+    /// A guest has no branch clock here, and every read of it fails. It has no
+    /// CPUID table and no XCR0 of its own either: unless a Tool answers CPUID,
+    /// it sees and uses all that the host's processor has.
+    pub fn new_hosted(
+        memory_size: usize,
+        placement: Placement,
+        stdin: Option<File>,
+        cpus: Arc<dyn UserCpus>,
+    ) -> Result<Self> {
+        let memory = GuestMemory::placed(0, memory_size, placement)?;
+        Self::new_with_owner(Machine::Hosted(cpus), VcpuMemory::Plain(memory), stdin)
+    }
+
+    fn initialize_resources(
+        machine: &Machine,
+        memory: &GuestMemory,
+    ) -> Result<InitializedKvmResources> {
+        match machine {
+            Machine::Kvm => Self::initialize_virtual_machine(memory),
+            Machine::Hosted(cpus) => {
+                // The processor's user half maps the guest's files itself, so
+                // it follows every change of theirs, as KVM's synchronous MMU
+                // does.
+                memory.record_kvm_sync_mmu(true)?;
+                Ok(InitializedKvmResources {
+                    vcpu: Vcpu::Hosted(Box::new(HostedVcpu::new(memory, cpus.as_ref())?)),
+                    sync_regs: false,
+                    vm: None,
+                    hypercall_instruction: HYPERCALL_INSTRUCTION,
+                    xss_outcome: crate::host_xss::Outcome::Kept(
+                        crate::host_xss::Keep::NoHostComponents,
+                    ),
+                    // The kernel writes every component out when it stops the
+                    // guest, also one in its initial state.
+                    xsave_compacted: false,
+                })
+            }
+        }
+    }
+
+    fn initialize_virtual_machine(memory: &GuestMemory) -> Result<InitializedKvmResources> {
         let kvm = Kvm::new()?;
         let vm = kvm.create_vm()?;
         if !vm.check_extension(Cap::ExitHypercall) {
@@ -2587,8 +2664,7 @@ impl KvmBackend {
             // are in the first kilobyte of its extended state.
             vcpu: unsafe { Vcpu::from_kvm(vcpu) },
             sync_regs,
-            vm,
-            kvm,
+            vm: Some(VirtualMachine { fd: vm, _kvm: kvm }),
             hypercall_instruction,
             xss_outcome,
             xsave_compacted,
@@ -2618,10 +2694,10 @@ impl KvmBackend {
     }
 
     fn new_with_memory(memory: GuestMemory, stdin: Option<File>) -> Result<Self> {
-        Self::new_with_owner(VcpuMemory::Plain(memory), stdin)
+        Self::new_with_owner(Machine::Kvm, VcpuMemory::Plain(memory), stdin)
     }
 
-    fn new_with_owner(owner: VcpuMemory, stdin: Option<File>) -> Result<Self> {
+    fn new_with_owner(machine: Machine, owner: VcpuMemory, stdin: Option<File>) -> Result<Self> {
         let memory = owner.memory().clone();
         install_worker_interrupt_handler()?;
         const INITIALIZATION_ATTEMPTS: usize = 3;
@@ -2630,13 +2706,12 @@ impl KvmBackend {
             vcpu,
             sync_regs,
             vm,
-            kvm,
             hypercall_instruction,
             xss_outcome,
             xsave_compacted,
         } = loop {
             attempts += 1;
-            match Self::initialize_resources(&memory) {
+            match Self::initialize_resources(&machine, &memory) {
                 Ok(resources) => break resources,
                 Err(Error::Kvm(error))
                     if error.errno() == libc::EINTR && attempts < INITIALIZATION_ATTEMPTS => {}
@@ -2647,7 +2722,7 @@ impl KvmBackend {
             vcpu: crate::clock::CountedVcpu::new(vcpu, owner, sync_regs)?,
             vm,
             memory,
-            _kvm: kvm,
+            machine,
             hypercall_instruction,
             syscall_trampoline_address: SYSCALL_TRAMPOLINE_ADDRESS,
             syscall_frame_address: SYSCALL_FRAME_ADDRESS,
@@ -3420,6 +3495,7 @@ impl KvmBackend {
         memory.set_operation_origin(self.memory.entry_origin().operation);
         hide_tool_scratch_pages(&memory)?;
         Ok(KvmProcessSnapshot {
+            machine: self.machine.clone(),
             memory,
             registers: self.vcpu.get_regs()?,
             xsave: self.vcpu.get_xsave()?,
@@ -3430,7 +3506,11 @@ impl KvmBackend {
     fn from_process_snapshot(snapshot: KvmProcessSnapshot) -> Result<Self> {
         #[cfg(test)]
         tests::entry_action_tests::observe("fork_backend");
-        let mut child = Self::new_with_memory(snapshot.memory, snapshot.stdin)?;
+        let mut child = Self::new_with_owner(
+            snapshot.machine,
+            VcpuMemory::Plain(snapshot.memory),
+            snapshot.stdin,
+        )?;
         configure_long_mode(
             &mut child.memory,
             &child.vcpu,
@@ -3455,10 +3535,18 @@ impl KvmBackend {
     ) -> Result<Self> {
         let transport = memory.reserve_transport_slot(child_tid)?;
         drop(memory);
-        Self::from_reserved_thread(transport, registers, xsave, stdin, thread_group)
+        Self::from_reserved_thread(
+            Machine::Kvm,
+            transport,
+            registers,
+            xsave,
+            stdin,
+            thread_group,
+        )
     }
 
     fn from_reserved_thread(
+        machine: Machine,
         transport: ThreadTransport,
         registers: kvm_regs,
         xsave: kvm_xsave,
@@ -3469,7 +3557,7 @@ impl KvmBackend {
         tests::entry_action_tests::observe("thread_backend");
         let syscall_trampoline_address = transport.trampoline();
         let syscall_frame_address = transport.frame();
-        let mut child = Self::new_with_owner(VcpuMemory::Indexed(transport), stdin)?;
+        let mut child = Self::new_with_owner(machine, VcpuMemory::Indexed(transport), stdin)?;
         child.thread_group = thread_group;
         child.is_guest_thread = true;
 
@@ -4416,6 +4504,7 @@ impl KvmBackend {
                 executor.record_staged_child(&mut child_executor);
                 let child_stdin = self.clone_reserved_stdin()?;
                 let mut child = Self::from_reserved_thread(
+                    self.machine.clone(),
                     transport,
                     child_registers,
                     parent_xsave,
@@ -5294,6 +5383,7 @@ impl KvmBackend {
                 executor.record_staged_child(&mut child_executor);
                 let child_stdin = self.clone_reserved_stdin()?;
                 let mut child = Self::from_reserved_thread(
+                    self.machine.clone(),
                     transport,
                     child_registers,
                     parent_xsave,
@@ -6124,6 +6214,24 @@ impl KvmBackend {
         Ok(())
     }
 
+    /// The signal of a page fault taken without a virtual machine. There a
+    /// guest's pages have exactly the access it gave them, and no page table
+    /// of this backend's has a say, so every page fault is the guest's own.
+    fn hosted_page_fault(&self, vector: u8, address: u64) -> Option<UserTrapSignal> {
+        const SEGV_ACCERR: i32 = 2;
+        if vector != 14 || matches!(self.machine, Machine::Kvm) {
+            return None;
+        }
+        Some(UserTrapSignal {
+            signal: libc::SIGSEGV,
+            code: match self.memory.user_access_at(address) {
+                Some(_) => SEGV_ACCERR,
+                None => crate::signal::SEGV_MAPERR,
+            },
+            address,
+        })
+    }
+
     pub(crate) fn capture_user_trap(&self, executor: &ElfExecutor) -> Result<Option<UserTrap>> {
         let halted_registers = self.vcpu.get_regs()?;
         let Some(vector) = exception_from_halt(halted_registers.rip) else {
@@ -6171,7 +6279,8 @@ impl KvmBackend {
             error_code,
             instruction_pointer,
             special_registers.cr2,
-        ) else {
+        )
+        .or_else(|| self.hosted_page_fault(vector, special_registers.cr2)) else {
             return Ok(None);
         };
         let mut registers = halted_registers;
@@ -7878,10 +7987,15 @@ impl KvmBackend {
     /// Exposes the VM fd for future backend setup without transferring
     /// ownership. A dropped run's guest threads may still be running, each on
     /// its own VM sharing this one's memory, so after one this fails until
-    /// the backend drops.
+    /// the backend drops. A backend without a virtual machine has none.
     pub fn vm_fd(&self) -> Result<&VmFd> {
         AbandonedRuns::admit(&self.abandoned_runs)?;
-        Ok(&self.vm)
+        match &self.vm {
+            Some(vm) => Ok(&vm.fd),
+            None => Err(Error::UnexpectedVcpuExit(
+                "a backend without a virtual machine has no VM descriptor".to_owned(),
+            )),
+        }
     }
 }
 
@@ -7930,7 +8044,8 @@ impl KvmBackend {
         let Some(sink) = self.teardown_sink.clone() else {
             return;
         };
-        let Some(vcpu) = self.vcpu.teardown_raw_fd() else {
+        // Without a virtual machine the field drops are all there is to do.
+        let (Some(vcpu), Some(vm)) = (self.vcpu.teardown_raw_fd(), &self.vm) else {
             return;
         };
         let vcpu = match crate::teardown::dup_cloexec(vcpu) {
@@ -7943,7 +8058,7 @@ impl KvmBackend {
                 return;
             }
         };
-        let vm = match crate::teardown::dup_cloexec(self.vm.as_raw_fd()) {
+        let vm = match crate::teardown::dup_cloexec(vm.fd.as_raw_fd()) {
             Ok(vm) => vm,
             Err(error) => {
                 tracing::warn!(
@@ -9233,6 +9348,7 @@ mod tests {
                     KvmBackend::from_thread_state(memory, registers, xsave, None, 2, group.clone())
                 } else {
                     KvmBackend::from_process_snapshot(KvmProcessSnapshot {
+                        machine: Machine::Kvm,
                         memory,
                         registers,
                         xsave,
@@ -15718,3 +15834,7 @@ mod group_exit_gap_tests;
 #[cfg(test)]
 #[path = "vm/initial_fpu_state_tests.rs"]
 mod initial_fpu_state_tests;
+
+#[cfg(test)]
+#[path = "vm/hosted_ring0_tests.rs"]
+mod hosted_ring0_tests;

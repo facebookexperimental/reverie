@@ -11,6 +11,19 @@ creates a VM and vCPU, provides bounded guest-physical memory access, turns a
 guest `vmcall`/`vmmcall` into a typed Reverie syscall event, and can run
 minimal static ELF executables in a bare long-mode process personality.
 
+`KvmBackend::new_hosted` makes a backend without a virtual machine. Another
+crate's processors (`UserCpus`) run the guests' user code in this process, and
+loading, system calls, signals, processes and Tools are the same code as on
+KVM. `reverie-window-core` has such processors. Three things differ. A hosted
+guest has no branch clock, so a Tool that reads it or asks for a timer gets an
+error. Its pages have the access it gave them, as on Linux, while KVM's guests
+can also read and write pages that they mapped with less access or have
+unmapped. And it runs on the host's processor as that is, without a CPUID table
+of its own. So a Tool should answer CPUID, because a guest that uses registers
+KVM's guests don't have, like those of AVX-512, can't fork or take a signal.
+`KvmBackend::new_placed` gives a KVM guest the addresses of a hosted one, to
+compare the two.
+
 The host must provide x86-64 KVM, procfs, `openat2` (Linux 5.6 or newer),
 and `utimensat(AT_EMPTY_PATH)` (Linux 5.8 or newer) for full filesystem
 metadata compatibility. Hosts before `fchmodat2` use a held-descriptor procfs

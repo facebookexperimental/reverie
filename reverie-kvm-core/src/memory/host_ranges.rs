@@ -14,6 +14,7 @@
 //! A process that runs the guest itself has no second translation, so it maps
 //! each range at the address the guest uses, with the access the guest has.
 
+use std::ffi::c_int;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
@@ -263,6 +264,20 @@ impl GuestMemory {
             version: state.host_ranges_version(),
             ranges,
         })
+    }
+
+    /// The access that the guest has given the page at user address `address`,
+    /// or nothing if it has none mapped there. To Linux a guard page isn't
+    /// mapped.
+    pub fn user_access_at(&self, address: u64) -> Option<c_int> {
+        let guard = self
+            .user_range_to_guest(address, 1)
+            .is_some_and(|page| self.is_guard_page(page));
+        if guard {
+            return None;
+        }
+        let found = self.user_mapping_runs_in(address, 1);
+        found.runs.first().map(protection)
     }
 }
 

@@ -8,8 +8,9 @@
 
 //! A guest thread's processor, as reverie-kvm's run loops know it.
 //!
-//! [`Vcpu`] has the calls of KVM's interface that the loops use, with KVM's own
-//! types and errors.
+//! [`Vcpu`] is KVM's vCPU, or a [`HostedVcpu`] whose guest code runs in the
+//! calling process. Both are used through the calls of KVM's interface, with
+//! KVM's own types and errors, so a run loop doesn't know which one it has.
 
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
@@ -29,6 +30,7 @@ use kvm_ioctls::VcpuFd;
 
 use crate::Error;
 use crate::Result;
+use crate::hosted::HostedVcpu;
 
 /// What a call of KVM's interface answers: its errno on a failure.
 type KvmResult<T> = std::result::Result<T, kvm_ioctls::Error>;
@@ -38,13 +40,17 @@ pub enum Vcpu {
     /// KVM's. Another crate makes it with [`Self::from_kvm`].
     #[non_exhaustive]
     Kvm(VcpuFd),
+    /// One without a virtual machine.
+    Hosted(Box<HostedVcpu>),
 }
 
 impl Vcpu {
-    /// KVM's descriptor, for what only KVM's interface offers.
+    /// KVM's descriptor, for what only KVM's interface offers. A hosted
+    /// processor has none.
     pub fn kvm(&self) -> Option<&VcpuFd> {
         match self {
             Self::Kvm(fd) => Some(fd),
+            Self::Hosted(_) => None,
         }
     }
 
@@ -52,6 +58,7 @@ impl Vcpu {
     pub fn kvm_mut(&mut self) -> Option<&mut VcpuFd> {
         match self {
             Self::Kvm(fd) => Some(fd),
+            Self::Hosted(_) => None,
         }
     }
 
@@ -64,6 +71,7 @@ impl Vcpu {
     pub fn get_regs(&self) -> KvmResult<kvm_regs> {
         match self {
             Self::Kvm(fd) => fd.get_regs(),
+            Self::Hosted(vcpu) => Ok(vcpu.registers()),
         }
     }
 
@@ -71,6 +79,10 @@ impl Vcpu {
     pub fn set_regs(&self, registers: &kvm_regs) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_regs(registers),
+            Self::Hosted(vcpu) => {
+                vcpu.set_registers(registers);
+                Ok(())
+            }
         }
     }
 
@@ -78,6 +90,7 @@ impl Vcpu {
     pub fn get_sregs(&self) -> KvmResult<kvm_sregs> {
         match self {
             Self::Kvm(fd) => fd.get_sregs(),
+            Self::Hosted(vcpu) => Ok(vcpu.special_registers()),
         }
     }
 
@@ -85,6 +98,10 @@ impl Vcpu {
     pub fn set_sregs(&self, special: &kvm_sregs) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_sregs(special),
+            Self::Hosted(vcpu) => {
+                vcpu.set_special_registers(special);
+                Ok(())
+            }
         }
     }
 
@@ -92,6 +109,7 @@ impl Vcpu {
     pub fn get_xcrs(&self) -> KvmResult<kvm_xcrs> {
         match self {
             Self::Kvm(fd) => fd.get_xcrs(),
+            Self::Hosted(vcpu) => Ok(vcpu.extended_controls()),
         }
     }
 
@@ -99,6 +117,7 @@ impl Vcpu {
     pub fn set_xcrs(&self, xcrs: &kvm_xcrs) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_xcrs(xcrs),
+            Self::Hosted(vcpu) => vcpu.set_extended_controls(xcrs),
         }
     }
 
@@ -106,6 +125,7 @@ impl Vcpu {
     pub fn set_fpu(&self, fpu: &kvm_fpu) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_fpu(fpu),
+            Self::Hosted(vcpu) => vcpu.set_fpu(fpu),
         }
     }
 
@@ -113,6 +133,7 @@ impl Vcpu {
     pub fn get_xsave(&self) -> Result<kvm_xsave> {
         match self {
             Self::Kvm(fd) => Ok(fd.get_xsave()?),
+            Self::Hosted(vcpu) => vcpu.extended_state(),
         }
     }
 
@@ -120,6 +141,7 @@ impl Vcpu {
     pub fn set_xsave(&self, state: &kvm_xsave) -> Result<()> {
         match self {
             Self::Kvm(fd) => Ok(crate::r#unsafe::set_xsave(fd, state)?),
+            Self::Hosted(vcpu) => vcpu.set_extended_state(state),
         }
     }
 
@@ -127,6 +149,7 @@ impl Vcpu {
     pub fn get_msrs(&self, msrs: &mut Msrs) -> KvmResult<usize> {
         match self {
             Self::Kvm(fd) => fd.get_msrs(msrs),
+            Self::Hosted(vcpu) => Ok(vcpu.read_msrs(msrs)),
         }
     }
 
@@ -134,6 +157,7 @@ impl Vcpu {
     pub fn set_msrs(&self, msrs: &Msrs) -> KvmResult<usize> {
         match self {
             Self::Kvm(fd) => fd.set_msrs(msrs),
+            Self::Hosted(vcpu) => Ok(vcpu.write_msrs(msrs)),
         }
     }
 
@@ -164,6 +188,7 @@ impl Vcpu {
                 }
                 Ok(Some(feature.as_slice()[0].data))
             }
+            Self::Hosted(vcpu) => Ok(vcpu.feature_msr(index)),
         }
     }
 
@@ -171,6 +196,8 @@ impl Vcpu {
     pub fn get_vcpu_events(&self) -> KvmResult<kvm_vcpu_events> {
         match self {
             Self::Kvm(fd) => fd.get_vcpu_events(),
+            // An exception is taken whole before a hosted processor stops.
+            Self::Hosted(_) => Ok(kvm_vcpu_events::default()),
         }
     }
 
@@ -178,6 +205,7 @@ impl Vcpu {
     pub fn set_guest_debug(&self, debug: &kvm_guest_debug) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_guest_debug(debug),
+            Self::Hosted(_) => Err(kvm_ioctls::Error::new(libc::EOPNOTSUPP)),
         }
     }
 
@@ -186,6 +214,7 @@ impl Vcpu {
     pub(crate) fn immediate_exit(&mut self) -> NonNull<u8> {
         match self {
             Self::Kvm(fd) => NonNull::from(&mut fd.get_kvm_run().immediate_exit),
+            Self::Hosted(vcpu) => vcpu.immediate_exit(),
         }
     }
 }

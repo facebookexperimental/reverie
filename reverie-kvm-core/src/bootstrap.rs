@@ -50,12 +50,12 @@ const THREAD_TSS_OFFSET: u64 = PAGE_SIZE / 2;
 
 const EXCEPTION_VECTOR_COUNT: usize = 32;
 const IDT_ENTRY_SIZE: usize = 16;
-const EXCEPTION_STUB_STRIDE: u64 = 16;
+pub(crate) const EXCEPTION_STUB_STRIDE: u64 = 16;
 
-const KERNEL_CODE_SELECTOR: u16 = 0x08;
-const KERNEL_DATA_SELECTOR: u16 = 0x10;
-const USER_DATA_SELECTOR: u16 = 0x1b;
-const USER_CODE_SELECTOR: u16 = 0x23;
+pub(crate) const KERNEL_CODE_SELECTOR: u16 = 0x08;
+pub(crate) const KERNEL_DATA_SELECTOR: u16 = 0x10;
+pub(crate) const USER_DATA_SELECTOR: u16 = 0x1b;
+pub(crate) const USER_CODE_SELECTOR: u16 = 0x23;
 const TSS_SELECTOR: u16 = 0x28;
 
 const CR0_PE: u64 = 1 << 0;
@@ -65,7 +65,7 @@ const CR0_TS: u64 = 1 << 3;
 const CR0_ET: u64 = 1 << 4;
 const CR0_NE: u64 = 1 << 5;
 const CR0_PG: u64 = 1 << 31;
-const CR4_TSD: u64 = 1 << 2;
+pub(crate) const CR4_TSD: u64 = 1 << 2;
 const CR4_PAE: u64 = 1 << 5;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
@@ -96,11 +96,11 @@ const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
 const EFER_NXE: u64 = 1 << 11;
 
-const MSR_STAR: u32 = 0xc000_0081;
-const MSR_LSTAR: u32 = 0xc000_0082;
-const MSR_CSTAR: u32 = 0xc000_0083;
-const MSR_SYSCALL_MASK: u32 = 0xc000_0084;
-const SYSCALL_MASK: u64 = (1 << 8) | (1 << 9) | (1 << 10);
+pub(crate) const MSR_STAR: u32 = 0xc000_0081;
+pub(crate) const MSR_LSTAR: u32 = 0xc000_0082;
+pub(crate) const MSR_CSTAR: u32 = 0xc000_0083;
+pub(crate) const MSR_SYSCALL_MASK: u32 = 0xc000_0084;
+pub(crate) const SYSCALL_MASK: u64 = (1 << 8) | (1 << 9) | (1 << 10);
 // SYSRET loads SS with STAR[63:48] + 8 and forces RPL 3 on Intel but not on
 // AMD, so the SYSRET base carries RPL 3 (as Linux's __USER32_CS does) to give
 // the guest the same SS on both vendors.
@@ -974,7 +974,7 @@ pub fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64> {
     Ok(u64::from_le_bytes(value))
 }
 
-fn code_segment(selector: u16, dpl: u8) -> kvm_segment {
+pub(crate) fn code_segment(selector: u16, dpl: u8) -> kvm_segment {
     kvm_segment {
         base: 0,
         limit: u32::MAX,
@@ -992,7 +992,7 @@ fn code_segment(selector: u16, dpl: u8) -> kvm_segment {
     }
 }
 
-fn data_segment(selector: u16, dpl: u8) -> kvm_segment {
+pub(crate) fn data_segment(selector: u16, dpl: u8) -> kvm_segment {
     kvm_segment {
         base: 0,
         limit: u32::MAX,
