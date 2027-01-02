@@ -18,6 +18,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reverie_asan)'] }
 [dependencies]
 kvm-bindings = "0.14.1"
 libc = "0.2.186"
+perf-event-open-sys = "5.0"
 reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
 reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core" }
 reverie-signal = { version = "0.5.8", path = "../reverie-signal" }

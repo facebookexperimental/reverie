@@ -15,6 +15,7 @@
 //! write over this process.
 
 pub(crate) mod addresses;
+mod breakpoint;
 pub(crate) mod clock;
 pub mod push;
 pub mod trap;

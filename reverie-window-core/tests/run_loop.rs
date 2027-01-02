@@ -42,6 +42,12 @@ use reverie::Tool;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie_kvm::KvmBackend;
+use reverie_kvm_core::GuestMemory;
+use reverie_kvm_core::hosted::Reach;
+use reverie_kvm_core::hosted::Stop;
+use reverie_kvm_core::hosted::Traps;
+use reverie_kvm_core::hosted::UserCpus;
+use reverie_kvm_core::hosted::UserState;
 use reverie_kvm_core::supervisor_thread::KVM_SUPERVISOR_THREAD_STACK_BYTES;
 use reverie_window_core::processor::Processors;
 use reverie_window_core::window::PLACEMENT;
@@ -74,6 +80,15 @@ std::arch::global_asm!(
     "mov eax, 231",
     "syscall",
     "guest_branches_end:",
+    // Counts down, and pushes its flags.
+    "guest_steps:",
+    "mov ecx, 2",
+    "1: dec ecx",
+    "jnz 1b",
+    "pushfq",
+    "pop rax",
+    "ud2",
+    "guest_steps_end:",
     // Sets the flag that says whether there is a CPUID instruction, reads two
     // of its leaves and the timestamp counter both ways, and writes all it
     // read and its flags.
@@ -586,6 +601,7 @@ macro_rules! guests {
 guests! {
     writes_and_exits: guest_write..guest_write_end;
     counts_branches: guest_branches..guest_branches_end;
+    counts_down: guest_steps..guest_steps_end;
     reads_its_processor: guest_processor..guest_processor_end;
     forks_and_waits: guest_fork..guest_fork_end;
     takes_a_signal: guest_signal..guest_signal_end;
@@ -1112,6 +1128,66 @@ fn a_second_guest_where_only_one_may_run() {
     assert_eq!(alone.stdout, b"hello\n");
     let error = run(&has_a_thread_that_computes()).expect_err("two guests at once");
     assert!(error.to_string().contains("one at a time"), "{error}");
+}
+
+/// This is how a run loop takes a guest to an exact instruction. It asks for it
+/// at the processor itself.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_that_runs_no_further_than_it_may() {
+    const PAGE: u64 = 0x40_0000;
+    const READ_WRITE_RUN: u8 = 7;
+    const INVALID_INSTRUCTION: u8 = 6;
+    const TRAP_AND_RESUME_FLAG: u64 = 1 << 8 | 1 << 16;
+    let _others = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+    let memory = GuestMemory::placed(0, MEMORY_BYTES, PLACEMENT).expect("make a memory");
+    memory.enable_user_access();
+    memory
+        .map_user_protection(PAGE, 0x1000, READ_WRITE_RUN)
+        .expect("map a page");
+    let program = counts_down();
+    memory.write_raw(PAGE, &program).expect("write the guest");
+    let end = PAGE + program.len() as u64;
+    // How far from the end of the code its instructions are.
+    let [dec, jnz, pushfq, pop, ud2] = [8, 6, 4, 3, 2];
+    let mut state = UserState::default();
+    state.registers.rip = end - 13;
+    state.registers.rsp = PAGE + 0x1000;
+    state.registers.rflags = 2;
+    on_a_guests_thread(|| {
+        let mut cpu = PROCESSORS
+            .user_cpu(&memory, Arc::default())
+            .expect("a processor");
+        for (reach, next) in [
+            (Reach::Step, dec),
+            (Reach::Step, jnz),
+            (Reach::Step, dec),
+            (Reach::To(end - pushfq), pushfq),
+            (Reach::To(end - pop), pop),
+            (Reach::Free, ud2),
+        ] {
+            let traps = Traps {
+                reach,
+                ..Traps::default()
+            };
+            let stop = cpu.run(&mut state, traps).expect("run the guest");
+            let expected = match reach {
+                Reach::Free => Stop::Exception {
+                    vector: INVALID_INSTRUCTION,
+                    error_code: 0,
+                    address: 0,
+                },
+                Reach::Step | Reach::To(_) => Stop::Reached,
+            };
+            assert_eq!((stop, state.registers.rip), (expected, end - next));
+        }
+    });
+    // It pushed its flags after all of that.
+    assert_ne!(state.registers.rax, 0);
+    assert_eq!(state.registers.rax & TRAP_AND_RESUME_FLAG, 0);
 }
 
 /// This part of the guest with two threads is compared with a native run,

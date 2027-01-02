@@ -47,6 +47,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use reverie_kvm_core::host_signal::Handler;
+use reverie_kvm_core::hosted::Reach;
 use reverie_kvm_core::hosted::Traps;
 use reverie_signal::altstack::GuestStack;
 use reverie_signal::frame::KernelSigset;
@@ -54,6 +55,8 @@ use reverie_signal::frame::UCONTEXT_SIZE;
 use reverie_signal::frame::Ucontext;
 
 use super::addresses::Addresses;
+use super::breakpoint::Breakpoint;
+use super::breakpoint::TRAP_PERF;
 use crate::Error;
 use crate::Result;
 use crate::cpu::CODE_SELECTOR;
@@ -102,6 +105,11 @@ const CALLER_FLAGS: u64 = 1 << 14 | 1 << 21;
 /// The flags of host code: interrupts on, and the bit that always reads as
 /// one.
 const HOST_FLAGS: u64 = 0x202;
+/// The trap flag. With it a program runs one instruction.
+const TRAP_FLAG: u64 = 1 << 8;
+/// The resume flag. With it a program passes the breakpoint it stands at. The
+/// kernel sets it when that breakpoint has stopped it.
+const RESUME_FLAG: u64 = 1 << 16;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -572,6 +580,19 @@ pub struct Fault {
     pub address: u64,
 }
 
+impl Fault {
+    /// Whether the guest has done nothing wrong, and only ran as far as `reach`
+    /// let it.
+    pub(crate) fn ends(&self, reach: Reach) -> bool {
+        let code = match reach {
+            Reach::Free => return false,
+            Reach::Step => libc::TRAP_TRACE,
+            Reach::To(_) => TRAP_PERF,
+        };
+        self.signal == libc::SIGTRAP && self.code == code
+    }
+}
+
 /// The blocks no thread has. There are none before [`reserve_blocks`].
 static UNUSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -770,7 +791,9 @@ impl SignalStack {
     /// signal mask `mask`, until a signal stops it. `traps` are on this
     /// thread only while the guest runs: nothing of the host's comes between
     /// them and the guest, not even a look at the clock, which reads the
-    /// timestamp counter.
+    /// timestamp counter. The flags that take the guest to the end of its
+    /// reach are never in `cpu`. So a guest with a trap flag of its own can't
+    /// be stepped.
     fn run(
         &self,
         cpu: &mut Cpu,
@@ -779,7 +802,17 @@ impl SignalStack {
         traps: Traps,
         perf_fd: i64,
     ) -> Result<Stopped> {
+        let step = match traps.reach {
+            Reach::Step => TRAP_FLAG,
+            Reach::Free | Reach::To(_) => 0,
+        };
+        let breakpoint = match traps.reach {
+            Reach::To(address) => Some(Breakpoint::at(address)?),
+            Reach::Free | Reach::Step => None,
+        };
+        cpu.registers.rflags |= step;
         let frame = Aligned(cpu.frame(self.block.stack(), mask));
+        cpu.registers.rflags &= !step;
         let lane = self.block.lane();
         // SAFETY: whoever has the guests' addresses has installed the way
         // back. The lane is this thread's, and the frame and the extended
@@ -795,10 +828,12 @@ impl SignalStack {
             let armed = Armed::new(traps)?;
             enter_guest(lane, &frame.0);
             drop(armed);
+            drop(breakpoint);
             let registers = Ucontext::decode(*(*lane).context).mcontext;
             let image: *const u8 = std::ptr::with_exposed_provenance(registers.fpstate as usize);
             let length = ExtendedState::image_size(&*image.cast());
             cpu.registers = registers;
+            cpu.registers.rflags &= !step;
             cpu.fs_base = (*lane).guest_fs;
             cpu.gs_base = (*lane).guest_gs;
             cpu.extended
@@ -806,6 +841,9 @@ impl SignalStack {
             ((*lane).signal as c_int, *(*lane).info)
         };
         let stopped = Stopped { signal, info };
+        if signal == libc::SIGTRAP && stopped.word(8) == TRAP_PERF {
+            cpu.registers.rflags &= !RESUME_FLAG;
+        }
         let takes_back = signal == PUSH || interrupt_handler(signal).is_some();
         if stopped.word(8) <= 0 && !takes_back {
             // SAFETY: both still lie on this thread's alternate stack.
@@ -1574,6 +1612,72 @@ mod tests {
     #[unsafe(naked)]
     unsafe extern "C" fn goes_to_32_bit_code() {
         naked_asm!("mov rsp, rdi", "push 0x23", "push 0x1000", "retfq")
+    }
+
+    /// Its instructions start 0, 5, 7, 9 and 11 bytes from here.
+    #[unsafe(naked)]
+    unsafe extern "C" fn counts_down() {
+        naked_asm!(
+            "mov ecx, 2",
+            "2: dec ecx",
+            "jnz 2b",
+            "mov [rdi], ecx",
+            "ud2",
+        )
+    }
+
+    /// Runs a guest as far as `reach` says, and returns where it is then.
+    #[track_caller]
+    fn reaches(thread: &Thread, cpu: &mut Cpu, reach: Reach) -> u64 {
+        let traps = Traps {
+            reach,
+            ..Traps::default()
+        };
+        let trap = run_with(thread, cpu, traps);
+        assert!(
+            matches!(&trap, Ok(Trap::Fault(fault)) if fault.ends(reach)),
+            "{reach:?}: {trap:?}"
+        );
+        assert_eq!(cpu.registers.rflags & (TRAP_FLAG | RESUME_FLAG), 0);
+        cpu.registers.rip
+    }
+
+    #[test]
+    fn a_guest_runs_one_instruction_at_a_time() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let mut left = 7_u32;
+        let mut cpu = guest(counts_down, (&raw mut left).addr() as u64);
+        let start = cpu.registers.rip;
+        let steps = [0; 6].map(|_| reaches(&thread, &mut cpu, Reach::Step) - start);
+        assert_eq!(steps, [5, 7, 5, 7, 9, 11]);
+        assert_eq!(left, 0);
+        // A fault of the instruction is the guest's own.
+        let traps = Traps {
+            reach: Reach::Step,
+            ..Traps::default()
+        };
+        let trap = run_with(&thread, &mut cpu, traps);
+        assert!(ended(&trap), "{trap:?}");
+        assert_eq!(cpu.registers.rflags & TRAP_FLAG, 0);
+    }
+
+    /// What it pushes and pops on the way has no trace of that either.
+    #[test]
+    fn a_guest_stops_before_the_instruction_it_may_run_to() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let mut stack = [0_u64; 16];
+        let mut cpu = guest(reads_flags, stack.as_mut_ptr_range().end as u64);
+        let pop = cpu.registers.rip + 4;
+        // The second time it's there already.
+        for _ in 0..2 {
+            assert_eq!(reaches(&thread, &mut cpu, Reach::To(pop)), pop);
+            assert_eq!(cpu.registers.rax, 0);
+        }
+        run_to_the_end(&thread, &mut cpu);
+        assert_eq!(cpu.registers.rax & (TRAP_FLAG | RESUME_FLAG), 0);
+        assert_ne!(cpu.registers.rax, 0);
     }
 
     #[test]

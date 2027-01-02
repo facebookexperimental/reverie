@@ -1407,6 +1407,7 @@ rust_library(
     deps = [
         "fbsource//third-party/rust:kvm-bindings",
         "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:perf-event-open-sys",
         ":reverie-kvm-core",
         "//hermetic_infra/reverie/reverie-signal:reverie-signal",
     ],

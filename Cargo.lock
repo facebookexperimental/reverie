@@ -1798,6 +1798,7 @@ dependencies = [
  "futures 0.3.34",
  "kvm-bindings",
  "libc",
+ "perf-event-open-sys",
  "reverie-core",
  "reverie-kvm",
  "reverie-kvm-core",

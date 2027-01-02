@@ -240,6 +240,7 @@ impl UserCpu for Processor {
         Ok(match trap {
             Trap::Pushed => Stop::Interrupted,
             Trap::Call(_) => Stop::Syscall,
+            Trap::Fault(fault) if fault.ends(traps.reach) => Stop::Reached,
             Trap::Fault(fault) => exception(&cpu.registers, fault)?,
         })
     }

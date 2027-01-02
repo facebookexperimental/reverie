@@ -23,8 +23,13 @@ use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+use kvm_bindings::KVM_GUESTDBG_ENABLE;
+use kvm_bindings::KVM_GUESTDBG_SINGLESTEP;
+use kvm_bindings::KVM_GUESTDBG_USE_HW_BP;
 use kvm_bindings::Msrs;
+use kvm_bindings::kvm_debug_exit_arch;
 use kvm_bindings::kvm_fpu;
+use kvm_bindings::kvm_guest_debug;
 use kvm_bindings::kvm_regs;
 use kvm_bindings::kvm_sregs;
 use kvm_bindings::kvm_xcrs;
@@ -79,6 +84,16 @@ const MSR_MISC_FEATURES_ENABLES: u32 = 0x140;
 const CPUID_FAULT_OFFERED: u64 = 1 << 31;
 const CPUID_FAULT_ENABLED: u64 = 1 << 0;
 
+/// What KVM_SET_GUEST_DEBUG asks for to run a single instruction.
+const SINGLE_STEP: u32 = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_SINGLESTEP;
+/// The same to run up to an address.
+const BREAKPOINT: u32 = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP;
+/// The debug register DR7 when the only breakpoint is for running the
+/// instruction at DR0. Its bit 10 always reads as one.
+const FIRST_BREAKPOINT: u64 = 1 << 10 | 1;
+/// The vector of a debug exception.
+const DEBUG_EXCEPTION: u32 = 1;
+
 /// The `hlt` that a parked thread's system call returns into.
 const HLT: u8 = 0xf4;
 /// The flags SYSRET takes from R11. RF and VM are always clear after it.
@@ -108,13 +123,27 @@ pub struct UserState {
     pub gs_base: u64,
 }
 
-/// Which instructions stop a guest, beside system calls and faults.
+/// What stops a guest, beside system calls and faults.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Traps {
     /// CPUID.
     pub cpuid: bool,
     /// RDTSC and RDTSCP.
     pub timestamp: bool,
+    /// How far it may run.
+    pub reach: Reach,
+}
+
+/// How far a guest may run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Reach {
+    /// As far as it goes.
+    #[default]
+    Free,
+    /// One instruction.
+    Step,
+    /// Up to the instruction at this address, which doesn't run.
+    To(u64),
 }
 
 /// Why a guest's user code stopped.
@@ -143,6 +172,9 @@ pub enum Stop {
     /// The host wanted the thread back. The state is that of an instruction
     /// boundary, and the guest goes on from it.
     Interrupted,
+    /// It has run as far as [`Traps::reach`] lets it. RIP is that of its next
+    /// instruction.
+    Reached,
 }
 
 /// Runs one guest thread's user code.
@@ -214,6 +246,8 @@ struct Processor {
     platform_info: u64,
     misc_features: u64,
     traps_cpuid: bool,
+    /// How far the guest may run in an entry.
+    reach: Reach,
     user: Box<dyn UserCpu>,
     nothing_behind: Option<u64>,
 }
@@ -240,6 +274,7 @@ impl HostedVcpu {
                 platform_info: 0,
                 misc_features: 0,
                 traps_cpuid: cpus.traps_cpuid(),
+                reach: Reach::Free,
                 user: cpus.user_cpu(memory, immediate_exit.clone())?,
                 nothing_behind: None,
             }),
@@ -334,6 +369,7 @@ impl HostedVcpu {
                 Ok(VcpuExit::Hlt)
             }
             Stop::Interrupted => Err(Error::Kvm(kvm_ioctls::Error::new(libc::EINTR))),
+            Stop::Reached => Ok(VcpuExit::Debug(processor.debug_exit())),
         }
     }
 
@@ -365,6 +401,22 @@ impl HostedVcpu {
 
     pub(crate) fn set_special_registers(&self, special: &kvm_sregs) {
         self.processor().special = *special;
+    }
+
+    /// Takes the three things that a run loop asks for on its way to an exact
+    /// point of the guest: a single step, one breakpoint, or neither.
+    pub(crate) fn set_guest_debug(
+        &self,
+        debug: &kvm_guest_debug,
+    ) -> std::result::Result<(), kvm_ioctls::Error> {
+        let [address, .., enabled] = debug.arch.debugreg;
+        self.processor().reach = match debug.control {
+            0 => Reach::Free,
+            SINGLE_STEP => Reach::Step,
+            BREAKPOINT if enabled == FIRST_BREAKPOINT => Reach::To(address),
+            _ => return Err(kvm_ioctls::Error::new(libc::EINVAL)),
+        };
+        Ok(())
     }
 
     pub(crate) fn extended_controls(&self) -> kvm_xcrs {
@@ -479,12 +531,29 @@ impl Processor {
         let traps = Traps {
             cpuid: self.misc_features & CPUID_FAULT_ENABLED != 0,
             timestamp: self.special.cr4 & CR4_TSD != 0,
+            reach: self.reach,
         };
         let stop = self.user.run(&mut state, traps)?;
         self.registers = state.registers;
         self.special.fs.base = state.fs_base;
         self.special.gs.base = state.gs_base;
         Ok(stop)
+    }
+
+    /// What KVM's exit says once the guest has run as far as it may. The debug
+    /// status register DR6 names a single step or the first breakpoint.
+    fn debug_exit(&self) -> kvm_debug_exit_arch {
+        let (dr6, dr7) = match self.reach {
+            Reach::To(_) => (1, FIRST_BREAKPOINT),
+            Reach::Free | Reach::Step => (1 << 14, 1 << 10),
+        };
+        kvm_debug_exit_arch {
+            exception: DEBUG_EXCEPTION,
+            pad: 0,
+            pc: self.registers.rip,
+            dr6,
+            dr7,
+        }
     }
 
     /// The frame of this thread's system calls, which is on the page after
@@ -654,12 +723,12 @@ mod tests {
     use super::*;
     use crate::bootstrap::SYSCALL_TRAMPOLINE_ADDRESS;
 
-    /// A guest that must not run.
-    struct Forbidden;
+    /// A guest whose user code is a function of this test.
+    struct Code(fn(&mut UserState, Traps) -> Stop);
 
-    impl UserCpu for Forbidden {
-        fn run(&mut self, _: &mut UserState, _: Traps) -> Result<Stop> {
-            panic!("the guest ran");
+    impl UserCpu for Code {
+        fn run(&mut self, state: &mut UserState, traps: Traps) -> Result<Stop> {
+            Ok(self.0(state, traps))
         }
 
         fn extended_state(&self) -> Result<kvm_xsave> {
@@ -673,9 +742,9 @@ mod tests {
         fn reset_extended_state(&mut self) {}
     }
 
-    impl UserCpus for Forbidden {
+    impl UserCpus for Code {
         fn user_cpu(&self, _: &GuestMemory, _: Arc<AtomicU8>) -> Result<Box<dyn UserCpu>> {
-            Ok(Box::new(Self))
+            Ok(Box::new(Self(self.0)))
         }
 
         fn traps_cpuid(&self) -> bool {
@@ -683,10 +752,13 @@ mod tests {
         }
     }
 
+    /// It must not run.
+    const FORBIDDEN: Code = Code(|_, _| panic!("the guest ran"));
+
     #[test]
     fn an_interrupt_set_before_an_entry_keeps_the_guest_from_running() {
         let memory = GuestMemory::new(0, 0x10000).unwrap();
-        let mut vcpu = HostedVcpu::new(&memory, &Forbidden).unwrap();
+        let mut vcpu = HostedVcpu::new(&memory, &FORBIDDEN).unwrap();
         vcpu.processor.get_mut().unwrap().special.cs = code_segment(USER_CODE_SELECTOR, 3);
         vcpu.immediate_exit.store(1, Ordering::Relaxed);
         assert!(matches!(
@@ -713,7 +785,7 @@ mod tests {
                 .unwrap();
         }
         memory.set_user_guards(guard, PAGE_SIZE, true);
-        let mut vcpu = HostedVcpu::new(&memory, &Forbidden).unwrap();
+        let mut vcpu = HostedVcpu::new(&memory, &FORBIDDEN).unwrap();
         let processor = vcpu.processor.get_mut().unwrap();
         processor.special.tr.base = TASK_STATE;
         write_boot_area(&memory, TASK_STATE + 4, &STACK_TOP.to_le_bytes()).unwrap();
@@ -737,7 +809,7 @@ mod tests {
     #[test]
     fn a_write_of_an_unknown_msr_isnt_counted() {
         let memory = GuestMemory::new(0, 0x10000).unwrap();
-        let vcpu = HostedVcpu::new(&memory, &Forbidden).unwrap();
+        let vcpu = HostedVcpu::new(&memory, &FORBIDDEN).unwrap();
         let write = |indices: &[u32]| {
             let entries: Vec<_> = indices
                 .iter()
@@ -756,43 +828,19 @@ mod tests {
         assert_eq!(write(&[MSR_LSTAR, KERNEL_GS_BASE, MSR_STAR]), 1);
     }
 
-    /// A guest that makes one system call after another, each with the result
-    /// of the one before as its first argument.
-    struct Calls;
-
-    impl UserCpu for Calls {
-        fn run(&mut self, state: &mut UserState, _: Traps) -> Result<Stop> {
-            state.registers.rdi = state.registers.rax;
-            Ok(Stop::Syscall)
-        }
-
-        fn extended_state(&self) -> Result<kvm_xsave> {
-            Ok(kvm_xsave::default())
-        }
-
-        fn set_extended_state(&mut self, _: &kvm_xsave) -> Result<()> {
-            Ok(())
-        }
-
-        fn reset_extended_state(&mut self) {}
-    }
-
-    impl UserCpus for Calls {
-        fn user_cpu(&self, _: &GuestMemory, _: Arc<AtomicU8>) -> Result<Box<dyn UserCpu>> {
-            Ok(Box::new(Self))
-        }
-
-        fn traps_cpuid(&self) -> bool {
-            false
-        }
-    }
+    /// It makes one system call after another, each with the result of the one
+    /// before as its first argument.
+    const CALLS: Code = Code(|state, _| {
+        state.registers.rdi = state.registers.rax;
+        Stop::Syscall
+    });
 
     /// A run loop can still change what the guest gets from its system call
     /// when an interrupt keeps the guest from going on.
     #[test]
     fn an_interrupt_leaves_a_system_call_unfinished() {
         let memory = GuestMemory::new(0, 0x10000).unwrap();
-        let mut vcpu = HostedVcpu::new(&memory, &Calls).unwrap();
+        let mut vcpu = HostedVcpu::new(&memory, &CALLS).unwrap();
         let processor = vcpu.processor.get_mut().unwrap();
         processor.special.cs = code_segment(USER_CODE_SELECTOR, 3);
         processor.syscall_entry = SYSCALL_TRAMPOLINE_ADDRESS;
@@ -813,5 +861,56 @@ mod tests {
         let mut argument = [0; WORD];
         read_boot_area(&memory, frame_word_address_u64(frame, 1), &mut argument).unwrap();
         assert_eq!(u64::from_le_bytes(argument), 2);
+    }
+
+    /// A single step and a breakpoint end as they do on KVM. The rest of its
+    /// guest debugging is refused, and changes nothing.
+    #[test]
+    fn a_guest_runs_as_far_as_kvms_guest_debugging_lets_it() {
+        const ADDRESS: u64 = 0x1234;
+        let memory = GuestMemory::new(0, 0x10000).unwrap();
+        let code = Code(|state, traps| {
+            state.registers.rip = match traps.reach {
+                Reach::Free => 0,
+                Reach::Step => 1,
+                Reach::To(address) => address,
+            };
+            Stop::Reached
+        });
+        let mut vcpu = HostedVcpu::new(&memory, &code).unwrap();
+        vcpu.processor.get_mut().unwrap().special.cs = code_segment(USER_CODE_SELECTOR, 3);
+        let debug = |control, enabled| {
+            let mut debug = kvm_guest_debug {
+                control,
+                ..Default::default()
+            };
+            debug.arch.debugreg[0] = ADDRESS;
+            debug.arch.debugreg[7] = enabled;
+            debug
+        };
+        let writes = FIRST_BREAKPOINT | 1 << 16;
+        for (control, enabled, stopped) in [
+            (SINGLE_STEP, 0, Some((1, 1 << 14))),
+            (BREAKPOINT, FIRST_BREAKPOINT, Some((ADDRESS, 1))),
+            (BREAKPOINT, writes, None),
+            (SINGLE_STEP | BREAKPOINT, FIRST_BREAKPOINT, None),
+            (KVM_GUESTDBG_ENABLE, 0, None),
+        ] {
+            let before = vcpu.processor().reach;
+            let asked = vcpu.set_guest_debug(&debug(control, enabled));
+            let Some(stopped) = stopped else {
+                assert_eq!(asked.unwrap_err().errno(), libc::EINVAL);
+                assert_eq!(vcpu.processor().reach, before);
+                continue;
+            };
+            asked.unwrap();
+            let exit = vcpu.run();
+            assert!(
+                matches!(exit, Ok(VcpuExit::Debug(exit)) if (exit.pc, exit.dr6) == stopped),
+                "{control:#x}: {exit:?}"
+            );
+        }
+        vcpu.set_guest_debug(&kvm_guest_debug::default()).unwrap();
+        assert_eq!(vcpu.processor().reach, Reach::Free);
     }
 }

@@ -236,7 +236,7 @@ impl Vcpu {
     pub fn set_guest_debug(&self, debug: &kvm_guest_debug) -> KvmResult<()> {
         match self {
             Self::Kvm(fd) => fd.set_guest_debug(debug),
-            Self::Hosted(_) => Err(kvm_ioctls::Error::new(libc::EOPNOTSUPP)),
+            Self::Hosted(vcpu) => vcpu.set_guest_debug(debug),
         }
     }
 
