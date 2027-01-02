@@ -4850,8 +4850,11 @@ mod tests {
 
     #[test]
     fn proc_rights_in_flight_are_bounded_until_received() {
+        super::super::with_tracked_rights_bound(300, proc_rights_bounded_case);
+    }
+    fn proc_rights_bounded_case() {
         const SCM_MAX_FD: usize = 253;
-        let limit = super::super::PROC_TRANSFER_LIMIT;
+        let limit = 300;
         let root = outside_init_root();
         let mut child = root.fork_child(6, false, false).unwrap();
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
@@ -4951,12 +4954,15 @@ mod tests {
                     file: host.try_clone_to_owned().unwrap().into(),
                 })
                 .into();
+            let receiving =
+                super::super::host_object(super::super::host_fd(&child.state, sockets[1]).unwrap());
             super::super::install_received_rights(
                 &mut child.state,
                 &mut [0; 8],
                 rights,
                 false,
                 peek,
+                receiving,
             )
         };
         // A failed peek leaves every right queued.

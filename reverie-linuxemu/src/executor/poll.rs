@@ -213,7 +213,7 @@ impl Drop for EpollHold {
 /// unseen never goes: with the receiving socket closed while the message is
 /// unread. Its record then keeps the epoll, with its pidfd registrations and
 /// their host descriptors, for the rest of the run, and after
-/// [`PROC_TRANSFER_LIMIT`] such rights every later send of an epoll fails
+/// that many such rights every later send of an epoll fails
 /// with ETOOMANYREFS, where Linux's would succeed. Procfs rights have the
 /// same bound, for the same reason.
 ///
@@ -293,7 +293,7 @@ pub(super) fn register_epoll_transfer(
         *route = Some(RouteReliance::take(state, &mut table, key));
     }
     prune_epoll_transfers(&mut table);
-    if epoll_rights_in_flight_in(&table) >= PROC_TRANSFER_LIMIT {
+    if tracked_rights_in_flight_in(&table) >= tracked_rights_bound() {
         return Err(negative_errno(libc::ETOOMANYREFS));
     }
     {
@@ -347,7 +347,7 @@ pub(super) fn epoll_rights_in_flight_in(table: &crate::elf::GuestFileIdentityTab
 /// pin, or the error that left the supervisor without one: past its soft
 /// descriptor limit, it is made under its hard limit
 /// (`with_hard_nofile_limit`).
-fn duplicate_epoll(fd: RawFd) -> std::io::Result<std::fs::File> {
+pub(super) fn duplicate_epoll(fd: RawFd) -> std::io::Result<std::fs::File> {
     let duplicate = || {
         // SAFETY: fd is the caller's live host descriptor of the epoll;
         // F_DUPFD_CLOEXEC returns a new one above the standard descriptors.
@@ -619,6 +619,11 @@ impl Drop for PeekWindow {
             .partition(|(newest, _)| oldest.is_none_or(|oldest| *newest < oldest));
         table.peek_window_holds = kept;
         _released = released;
+        // A description record whose last right went while a window
+        // was open goes now, not at the next rights activity.
+        let _pruned = prune_description_transfers(&mut table);
+        drop(table);
+        drop(_pruned);
     }
 }
 

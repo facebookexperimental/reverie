@@ -893,4 +893,477 @@ mod fd_authority_tests {
             "publication resurrected the retired binding"
         );
     }
+
+    /// Aliases in one message group into one description, as the sender
+    /// had them, even though no table holds it while the message is
+    /// queued: the sender closes both aliases before the receive.
+    #[test]
+    fn rights_in_flight_carry_one_description_past_the_senders_close() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (state, fd) = state_with_file(&root, "sent");
+        let mut executor = ElfExecutor::new(state, false);
+        let dup = call(&mut executor, &memory, libc::SYS_dup, [fd as u64, 0, 0, 0, 0, 0]);
+        assert!(dup > i64::from(fd), "dup: {dup}");
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_lseek, [fd as u64, 4, libc::SEEK_SET as u64, 0, 0, 0]),
+            4
+        );
+        let description = executor.file_table.lock().unwrap().description(fd).unwrap();
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd, dup as i32]),
+            1,
+            "send of two aliases"
+        );
+        for closing in [i64::from(fd), dup] {
+            super::pidfd_test_close(&mut executor, &memory, closing);
+        }
+        let (result, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!((result, rights.len()), (1, 2), "receive: {result} {rights:?}");
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_lseek, [rights[0] as u64, 0, libc::SEEK_CUR as u64, 0, 0, 0]),
+            4,
+            "the offset is still the description's"
+        );
+        let table = executor.file_table.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(&table.description(rights[0]).unwrap(), &table.description(rights[1]).unwrap()),
+            "one message's aliases should group"
+        );
+        assert!(
+            !Arc::ptr_eq(&description, &table.description(rights[0]).unwrap()),
+            "an ordinary right goes unrecorded, so it gets a fresh identity"
+        );
+    }
+
+    /// A peek leaves an ordinary right queued for the consuming receive.
+    #[test]
+    fn a_peek_of_an_ordinary_right_leaves_its_description_in_flight() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (state, fd) = state_with_file(&root, "peeked");
+        let mut executor = ElfExecutor::new(state, false);
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]), 1);
+        let (result, peeked, _) = super::pidfd_test_receive_rights(
+            &mut executor, &memory, receiver, libc::MSG_PEEK, super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!((result, peeked.len()), (1, 1), "peek: {result} {peeked:?}");
+        let (result, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!((result, rights.len()), (1, 1), "receive: {result} {rights:?}");
+        assert_ne!(peeked[0], rights[0], "the peek left the right queued");
+    }
+
+    /// Linux drops a descriptor whose receiver closes without
+    /// reading it, so a pipe reader gets end of file. Native Linux
+    /// answers 0 for stream, seqpacket and datagram pairs alike.
+    #[test]
+    fn an_unseen_discard_gives_a_pipe_reader_end_of_file() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_pipe2,
+                 [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]),
+            0
+        );
+        let mut ends = [0_u8; 8];
+        memory.read_raw(super::PIDFD_TEST_PAIR, &mut ends).unwrap();
+        let reader = i32::from_ne_bytes(ends[..4].try_into().unwrap());
+        let writer = i32::from_ne_bytes(ends[4..].try_into().unwrap());
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[writer]), 1);
+        for closing in [i64::from(writer), receiver, sender] {
+            super::pidfd_test_close(&mut executor, &memory, closing);
+        }
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_read,
+                 [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]),
+            0,
+            "every writer is gone, so the reader should see end of file"
+        );
+    }
+
+
+    /// The same discard releases a lock and shows a hangup, as
+    /// native Linux does: nothing here may keep the descriptor open
+    /// once its queue is gone. The guest's own flock stays refused,
+    /// so the lock is a host one on its file.
+    #[test]
+    fn an_unseen_discard_releases_a_lock_and_shows_a_hangup() {
+        use std::os::unix::io::AsRawFd as _;
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (state, fd) = state_with_file(&root, "locked");
+        let mut executor = ElfExecutor::new(state, false);
+        let host = host_fd(&executor.state, fd).unwrap();
+        assert_eq!(unsafe { libc::flock(host, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]), 1);
+        for closing in [i64::from(fd), receiver, sender] {
+            super::pidfd_test_close(&mut executor, &memory, closing);
+        }
+        let probe = std::fs::File::open(root.0.join("locked")).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "an unseen discard kept the lock held"
+        );
+        // A socket end sent unseen leaves its peer hung up.
+        let (kept, sent) = super::pidfd_test_socket_pair(
+            &mut executor,
+            &memory,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+        );
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[sent as i32]),
+            1
+        );
+        for closing in [sent, receiver, sender] {
+            super::pidfd_test_close(&mut executor, &memory, closing);
+        }
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_read,
+                 [kept as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]),
+            0,
+            "the peer should see the hangup as end of file"
+        );
+    }
+
+    /// Ordinary sends have no bound here, as they didn't on main:
+    /// even with the tracked bound exhausted by an epoll right, an
+    /// ordinary send still goes through.
+    #[test]
+    fn ordinary_rights_have_no_bound() {
+        with_tracked_rights_bound(1, || {
+            let root = TestDir::new();
+            let memory = super::pidfd_test_memory();
+            let (state, fd) = state_with_file(&root, "unbounded");
+            let mut executor = ElfExecutor::new(state, false);
+            let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
+            let (sender, _receiver) =
+                super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+            assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32]), 1);
+            for _ in 0..4 {
+                assert_eq!(
+                    super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd, fd]),
+                    1,
+                    "an ordinary send hit a bound Linux doesn't give it"
+                );
+            }
+        });
+    }
+
+    /// An unrelated export forgets every recorded pair, but a right
+    /// already queued on one still comes back inside the run, so its
+    /// pin has to go with it: Linux gives the pipe's reader end of
+    /// file once the received writer closes.
+    #[test]
+    fn a_right_received_after_an_unrelated_export_releases_its_pin() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut state = test_state(&root.0);
+        let (_outside, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+        state.insert_file(40, std::fs::File::from(std::os::fd::OwnedFd::from(inside)));
+        let mut executor = ElfExecutor::new(state, false);
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_pipe2,
+                [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let mut ends = [0_u8; 8];
+        memory.read_raw(super::PIDFD_TEST_PAIR, &mut ends).unwrap();
+        let reader = i32::from_ne_bytes(ends[..4].try_into().unwrap());
+        let writer = i32::from_ne_bytes(ends[4..].try_into().unwrap());
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        let (unrelated, _peer) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[writer]),
+            1
+        );
+        super::pidfd_test_close(&mut executor, &memory, i64::from(writer));
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, 40, &[unrelated as i32]),
+            1,
+            "an unrelated socket leaves the run"
+        );
+        let (result, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!((result, rights.len()), (1, 1));
+        super::pidfd_test_close(&mut executor, &memory, i64::from(rights[0]));
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
+            0,
+            "every writer is closed, so the reader should see end of file"
+        );
+    }
+
+    /// An end of a pair that crosses the run while no guest holds it comes
+    /// back with a new identity and the same queue, so a right sent to it
+    /// before or after it moved still releases its pin: Linux gives the
+    /// pipe's reader end of file once the received writer closes.
+    #[test]
+    fn a_right_sent_to_an_end_that_moved_unheld_releases_its_pin() {
+        for sent_before in [true, false] {
+            let root = TestDir::new();
+            let memory = super::pidfd_test_memory();
+            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            assert_eq!(
+                call(
+                    &mut executor,
+                    &memory,
+                    libc::SYS_pipe2,
+                    [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]
+                ),
+                0
+            );
+            let mut ends = [0_u8; 8];
+            memory.read_raw(super::PIDFD_TEST_PAIR, &mut ends).unwrap();
+            let reader = i32::from_ne_bytes(ends[..4].try_into().unwrap());
+            let writer = i32::from_ne_bytes(ends[4..].try_into().unwrap());
+            let (kept, crossing) =
+                super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+            let (carrier_sender, carrier) =
+                super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+            let send_writer = |executor: &mut ElfExecutor| {
+                assert_eq!(
+                    super::pidfd_test_send_rights(executor, &memory, kept, &[writer]),
+                    1
+                );
+                super::pidfd_test_close(executor, &memory, i64::from(writer));
+            };
+            if sent_before {
+                send_writer(&mut executor);
+            }
+            assert_eq!(
+                super::pidfd_test_send_rights(
+                    &mut executor,
+                    &memory,
+                    carrier_sender,
+                    &[crossing as i32],
+                ),
+                1
+            );
+            super::pidfd_test_close(&mut executor, &memory, crossing);
+            let (result, rights, _) = super::pidfd_test_receive_rights(
+                &mut executor,
+                &memory,
+                carrier,
+                0,
+                super::RIGHTS_CONTROL_CAPACITY,
+            );
+            assert_eq!((result, rights.len()), (1, 1));
+            let crossed = i64::from(rights[0]);
+            if !sent_before {
+                send_writer(&mut executor);
+            }
+            let (result, rights, _) = super::pidfd_test_receive_rights(
+                &mut executor,
+                &memory,
+                crossed,
+                0,
+                super::RIGHTS_CONTROL_CAPACITY,
+            );
+            assert_eq!((result, rights.len()), (1, 1));
+            super::pidfd_test_close(&mut executor, &memory, i64::from(rights[0]));
+            assert_eq!(
+                call(
+                    &mut executor,
+                    &memory,
+                    libc::SYS_read,
+                    [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+                ),
+                0,
+                "every writer is closed (sent before the move: {sent_before})"
+            );
+        }
+    }
+
+    /// A send that may leave the run pins nothing, since no receive
+    /// here could ever release the pin.
+    #[test]
+    fn a_right_that_may_leave_the_run_is_not_pinned() {
+        let root = TestDir::new();
+        let (state, fd) = state_with_file(&root, "exported");
+        let executor = ElfExecutor::new(state, false);
+        let (outside, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = host_fd(&executor.state, fd).unwrap();
+        let mut route = None;
+        assert!(matches!(
+            register_description_transfer(
+                &executor.state,
+                fd,
+                host,
+                std::os::unix::io::AsRawFd::as_raw_fd(&outside),
+                &mut route,
+            ),
+            Ok(DescriptionRight::Unrecorded)
+        ));
+        assert_eq!(
+            description_rights_in_flight_in(
+                &executor.state.file_identity_table.lock().unwrap()
+            ),
+            0
+        );
+    }
+
+    /// The tracked bound still covers the kinds with facts: a
+    /// second epoll right past it fails, while ordinary rights in
+    /// the same messages don't count.
+    #[test]
+    fn fact_rights_still_share_one_bound() {
+        with_tracked_rights_bound(1, || {
+            let root = TestDir::new();
+            let memory = super::pidfd_test_memory();
+            let (state, fd) = state_with_file(&root, "mixed");
+            let mut executor = ElfExecutor::new(state, false);
+            let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
+            let (sender, _receiver) =
+                super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+            assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32, fd]), 1);
+            assert_eq!(
+                super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32]),
+                negative_errno(libc::ETOOMANYREFS)
+            );
+        });
+    }
+
+    /// Two aliases of one epoll come back with one description, not
+    /// one epoll identity and two ids.
+    #[test]
+    fn epoll_aliases_in_flight_keep_one_description() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]) as i32;
+        let dup = call(&mut executor, &memory, libc::SYS_dup, [epoll as u64,0,0,0,0,0]) as i32;
+        let description = executor.file_table.lock().unwrap().description(epoll).unwrap();
+        let (sender, receiver) = super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll, dup]), 1);
+        let (result, rights, _) = super::pidfd_test_receive_rights(&mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY);
+        assert_eq!((result, rights.len()), (1, 2));
+        let table = executor.file_table.lock().unwrap();
+        for right in rights {
+            assert!(Arc::ptr_eq(&description, &table.description(right).unwrap()));
+        }
+    }
+
+    /// A pin whose last right went under an open peek window goes
+    /// when the window closes, so a pipe reaches end of file.
+    #[test]
+    fn a_peek_window_releases_the_pin_it_kept() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        assert_eq!(call(&mut executor, &memory, libc::SYS_pipe2, [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64,0,0,0,0]), 0);
+        let mut ends=[0_u8;8]; memory.read_raw(super::PIDFD_TEST_PAIR,&mut ends).unwrap();
+        let reader=i32::from_ne_bytes(ends[..4].try_into().unwrap());
+        let writer=i32::from_ne_bytes(ends[4..].try_into().unwrap());
+        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[writer]),1);
+        let window = PeekWindow::open(&executor.state);
+        let (_, rights, _)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
+        for closing in [i64::from(writer), i64::from(rights[0]), receiver, sender] {
+            super::pidfd_test_close(&mut executor,&memory,closing);
+        }
+        drop(window);
+        assert_eq!(call(&mut executor,&memory,libc::SYS_read,[reader as u64,super::PIDFD_TEST_BYTE,1,0,0,0]),0,
+            "every right was accounted, so the pipe ends");
+    }
+
+    /// A truncated ordinary right leaves nothing behind, and a host
+    /// that can't compare descriptions still sends one.
+    #[test]
+    fn truncated_and_incomparable_rights_answer_honestly() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (state, fd) = state_with_file(&root, "truncated");
+        let mut executor = ElfExecutor::new(state, false);
+        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
+        let (result, rights, flags)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,0);
+        assert_eq!((result, rights.len()),(1,0)); assert_ne!(flags & libc::MSG_CTRUNC,0);
+        assert!(executor.state.file_identity_table.lock().unwrap().description_transfers.is_empty());
+        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h|h.set(true));
+        let sent=super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]);
+        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h|h.set(false));
+        assert_eq!(sent, 1, "an ordinary send needs no comparison");
+        assert_eq!(executor.take_unsupported_refusal(), None);
+    }
+
+    /// An outside copy has no credit to take,
+    /// and two outside aliases in one message are one description.
+    #[test]
+    fn outside_copies_group_without_stealing_credit() {
+        use std::os::unix::io::AsRawFd as _;
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let (mut state, fd) = state_with_file(&root, "outside");
+        let (outside, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+        state.insert_file(40, std::fs::File::from(std::os::fd::OwnedFd::from(inside)));
+        let mut executor = ElfExecutor::new(state, false);
+        let description = executor.file_table.lock().unwrap().description(fd).unwrap();
+        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
+        // The same description arrives from outside first, twice.
+        let host = host_fd(&executor.state, fd).unwrap();
+        super::pidfd_test_native_send_rights(outside.as_raw_fd(), &[host, host]);
+        let (_, imported, _)=super::pidfd_test_receive_rights(&mut executor,&memory,40,0,super::RIGHTS_CONTROL_CAPACITY);
+        assert_eq!(imported.len(),2);
+        {
+            let table=executor.file_table.lock().unwrap();
+            assert!(Arc::ptr_eq(&table.description(imported[0]).unwrap(),&table.description(imported[1]).unwrap()),
+                "one message's aliases group");
+            assert!(!Arc::ptr_eq(&description,&table.description(imported[0]).unwrap()));
+        }
+        let (_, rights, _)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
+        assert!(!Arc::ptr_eq(&description,&executor.file_table.lock().unwrap().description(rights[0]).unwrap()),
+            "an ordinary in-run right is unrecorded too");
+    }
+
+    /// Proc aliases keep one description beside their facts.
+    #[test]
+    fn proc_aliases_in_flight_keep_one_description() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        memory.write_raw(0x800, b"/proc/self/status\0").unwrap();
+        let fd = call(&mut executor,&memory,libc::SYS_openat,[libc::AT_FDCWD as u64,0x800,libc::O_RDONLY as u64,0,0,0]) as i32;
+        assert!(fd>=0,"open status: {fd}");
+        let dup=call(&mut executor,&memory,libc::SYS_dup,[fd as u64,0,0,0,0,0]) as i32;
+        let description=executor.file_table.lock().unwrap().description(fd).unwrap();
+        let (sender,receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
+        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd,dup]),1);
+        let (_,rights,_)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
+        assert_eq!(rights.len(),2);
+        let table=executor.file_table.lock().unwrap();
+        for right in rights { assert!(Arc::ptr_eq(&description,&table.description(right).unwrap())); }
+    }
 }

@@ -5159,13 +5159,14 @@ fn an_epoll_right_that_a_receive_drops_leaves_flight() {
     // SAFETY: raw is the parent's live host descriptor of the epoll;
     // F_DUPFD_CLOEXEC returns a new one, which this frame owns.
     let dropped = unsafe { std::fs::File::from_raw_fd(libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3)) };
-    release_dropped_rights(&parent.state, [&dropped], true);
+    let receiving = host_object(host_fd(&parent.state, receiver as libc::c_int).unwrap());
+    release_dropped_rights(&parent.state, [&dropped], true, receiving);
     assert_eq!(
         epoll_rights_in_flight(&parent.state),
         1,
         "a peek's drop leaves the right queued"
     );
-    release_dropped_rights(&parent.state, [&dropped], false);
+    release_dropped_rights(&parent.state, [&dropped], false, receiving);
     assert_eq!(epoll_rights_in_flight(&parent.state), 0);
     drop(dropped);
     pidfd_test_close(&mut parent, &memory, epoll);
@@ -5227,17 +5228,20 @@ fn an_epoll_right_sent_to_a_socket_closed_unread_stays_in_flight() {
 }
 
 /// The bound itself (`EpollTransfer`): each right that the host discards
-/// unreceived stays in flight, so after `PROC_TRANSFER_LIMIT` of them every
+/// unreceived stays in flight, so after `8` of them every
 /// later send of an epoll fails with ETOOMANYREFS, where Linux's succeeds. A
 /// right this backend does not track still goes.
 #[test]
 fn after_the_bound_of_epoll_rights_discarded_unreceived_a_send_of_an_epoll_fails() {
+    with_tracked_rights_bound(8, epoll_bound_case);
+}
+fn epoll_bound_case() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
     let mut parent = ElfExecutor::new(test_state(&root.0), false);
     let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
     assert!(epoll >= 0);
-    for _ in 0..PROC_TRANSFER_LIMIT {
+    for _ in 0..8 {
         let (sender, receiver) = pidfd_test_socket_pair(&mut parent, &memory, libc::SOCK_STREAM);
         assert_eq!(
             pidfd_test_send_rights(&mut parent, &memory, sender, &[epoll as libc::c_int]),
@@ -5247,7 +5251,7 @@ fn after_the_bound_of_epoll_rights_discarded_unreceived_a_send_of_an_epoll_fails
             pidfd_test_close(&mut parent, &memory, closing);
         }
     }
-    assert_eq!(epoll_rights_in_flight(&parent.state), PROC_TRANSFER_LIMIT);
+    assert_eq!(epoll_rights_in_flight(&parent.state), 8);
     let (sender, receiver) = pidfd_test_socket_pair(&mut parent, &memory, libc::SOCK_STREAM);
     assert_eq!(
         pidfd_test_send_rights(&mut parent, &memory, sender, &[epoll as libc::c_int]),
@@ -5263,10 +5267,9 @@ fn after_the_bound_of_epoll_rights_discarded_unreceived_a_send_of_an_epoll_fails
         0
     );
     let [read_end, write_end]: [libc::c_int; 2] = read_struct(&memory, PIDFD_TEST_PAIR);
-    assert_eq!(
-        pidfd_test_send_rights(&mut parent, &memory, sender, &[read_end]),
-        1
-    );
+    // The bound is the tracked kinds' alone: a right this backend
+    // doesn't track still goes.
+    assert_eq!(pidfd_test_send_rights(&mut parent, &memory, sender, &[read_end]), 1);
     for closing in [
         i64::from(read_end),
         i64::from(write_end),
@@ -7634,8 +7637,16 @@ fn reviewer_peek_keeps_an_epoll_sent_after_its_transfer_snapshot() {
     // returns until after the binding is installed. Keep A's normal peek
     // holds until this point as recvmsg does, even though this sample was
     // empty; never manufacture another hold to hide the missing ownership.
+    let receiving = host_object(receiver_raw);
     let installed =
-        install_received_rights(&mut peeker.state, &mut control_bytes, rights, false, true)
+        install_received_rights(
+            &mut peeker.state,
+            &mut control_bytes,
+            rights,
+            false,
+            true,
+            receiving,
+        )
             .unwrap();
     assert_eq!(installed.len(), 1);
     let peeked = i64::from(installed[0]);

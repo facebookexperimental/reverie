@@ -155,6 +155,7 @@ mod pidfd;
 pub(crate) use pidfd::GuestPidfd;
 use pidfd::*;
 mod socket;
+pub(crate) use socket::DescriptionTransfer;
 use socket::*;
 mod ioctl;
 use ioctl::*;
@@ -879,6 +880,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             objects: std::collections::BTreeMap::new(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
+            description_transfers: Vec::new(),
             next_peek_window: 0,
             open_peek_windows: std::collections::BTreeSet::new(),
             peek_window_holds: Vec::new(),
@@ -1488,6 +1490,7 @@ mod tests {
                 ],
                 true,
                 false,
+                None,
             );
             assert_eq!(result, Err(negative_errno(libc::EACCES)), "{path}");
             assert!(state.files.is_empty());
@@ -1504,6 +1507,7 @@ mod tests {
                 }],
                 false,
                 false,
+                None,
             )
             .unwrap();
             assert_eq!(installed, vec![3]);
@@ -1533,6 +1537,7 @@ mod tests {
             ],
             true,
             false,
+            None,
         );
         assert!(result.is_err());
         assert!(state.files.is_empty());
@@ -21913,6 +21918,7 @@ mod tests {
             }],
             false,
             false,
+            None,
         )
         .unwrap_err();
         assert_eq!(error, negative_errno(libc::EINVAL));
@@ -27542,7 +27548,7 @@ mod tests {
 
     /// In a run that reports host metadata timestamps, sends a `/proc`
     /// snapshot's right and lets Linux discard it, more than
-    /// [`PROC_TRANSFER_LIMIT`] times. A discarded right must leave nothing
+    /// the old flat 1024 times. A discarded right must leave nothing
     /// counted against the limit, so a snapshot and a process /proc
     /// description can both still be sent and received afterwards.
     fn assert_discarded_snapshot_rights_hold_nothing(discard: RightDiscard) {
@@ -27587,7 +27593,7 @@ mod tests {
         assert!(carrier >= 0, "carrier open failed: {carrier}");
         let carrier = carrier as libc::c_int;
 
-        for cycle in 0..PROC_TRANSFER_LIMIT + 2 {
+        for cycle in 0..1026 {
             let [sender, receiver] = guest_datagram_pair(&mut memory, &mut state);
             assert_eq!(
                 send_guest_rights(&mut memory, &mut state, sender, &[carrier]),

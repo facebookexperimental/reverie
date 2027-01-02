@@ -21,12 +21,6 @@ pub(super) fn host_file_key(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), i64
     Ok((stat.st_dev, stat.st_ino))
 }
 
-/// Bounds the process proc rights in flight across the namespace. Linux bounds
-/// a user's in-flight rights by RLIMIT_NOFILE and fails the send with
-/// ETOOMANYREFS; here each tracked description also pins a host descriptor, and
-/// a right the host discards unreceived is never released, so the bound is small.
-pub(super) const PROC_TRANSFER_LIMIT: usize = 1024;
-
 /// Records one in-flight right for the process proc description at `guest_fd`.
 pub(super) fn register_proc_transfer(
     state: &LoadedStaticElf,
@@ -43,7 +37,7 @@ pub(super) fn register_proc_transfer(
         .file_identity_table
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if proc_rights_in_flight_in(&table) >= PROC_TRANSFER_LIMIT {
+    if tracked_rights_in_flight_in(&table) >= tracked_rights_bound() {
         return Err(negative_errno(libc::ETOOMANYREFS));
     }
     match table.proc_transfers.entry(key) {

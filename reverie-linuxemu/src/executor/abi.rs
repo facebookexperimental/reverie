@@ -43,6 +43,38 @@ pub(super) fn guest_nofile_limit() -> libc::c_int {
 /// the guest's limit is read (`guest_nofile_limit`), so that no guest
 /// allocation sees the raised value. Nothing is taken while it is held.
 pub(super) static NOFILE_LIMIT_ADJUSTMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The one bound on tracked rights in flight, across every kind: the
+/// guest `RLIMIT_NOFILE`, as Linux counts a user's in-flight rights
+/// together. A case injects a small one, since a shared test process
+/// can't lower its limit.
+pub(super) fn tracked_rights_bound() -> usize {
+    #[cfg(test)]
+    if let Some(bound) = TRACKED_RIGHTS_BOUND_TEST_HOOK.with(std::cell::Cell::get) {
+        return bound;
+    }
+    usize::try_from(guest_nofile_limit()).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TRACKED_RIGHTS_BOUND_TEST_HOOK: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets the injected rights bound for a case, and clears it after.
+#[cfg(test)]
+pub(super) fn with_tracked_rights_bound<T>(bound: usize, run: impl FnOnce() -> T) -> T {
+    TRACKED_RIGHTS_BOUND_TEST_HOOK.with(|hook| hook.set(Some(bound)));
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            TRACKED_RIGHTS_BOUND_TEST_HOOK.with(|hook| hook.set(None));
+        }
+    }
+    let _clear = Clear;
+    run()
+}
+
 pub(super) const ROBUST_LIST_HEAD_SIZE: u64 = 3 * std::mem::size_of::<u64>() as u64;
 // prctl(2) PR_CAPBSET_READ and PR_CAPBSET_DROP options.
 pub(super) const PR_CAPBSET_READ: u64 = 23;

@@ -303,6 +303,20 @@ impl GuestFileIdentityEntry {
     }
 }
 
+/// What names a host object while it lives: its device and inode numbers.
+pub(crate) type HostObject = (libc::dev_t, libc::ino_t);
+
+/// One end of a Unix socket pair the run made: its own identity, its
+/// peer's, and its peer's host object. The host object still names the peer
+/// once no guest holds it, when its identity has ended
+/// (`crate::executor::DescriptionTransfer`).
+#[derive(Debug)]
+pub(crate) struct SocketPairEnd {
+    pub(crate) own: std::sync::Weak<GuestFileIdentity>,
+    pub(crate) peer: std::sync::Weak<GuestFileIdentity>,
+    pub(crate) peer_object: HostObject,
+}
+
 // TODO-HUMAN-REVIEW(PR-136): Review the shared identity table API.
 #[derive(Debug)]
 pub struct GuestFileIdentityTable {
@@ -317,6 +331,9 @@ pub struct GuestFileIdentityTable {
     /// Epolls that a receive can get: those sent with SCM_RIGHTS, and those
     /// received from outside the run (`crate::executor::EpollTransfer`).
     pub(crate) epoll_transfers: Vec<crate::executor::EpollTransfer>,
+    /// Ordinary open descriptions that `SCM_RIGHTS` messages in the run
+    /// carry (`crate::executor::DescriptionTransfer`).
+    pub(crate) description_transfers: Vec<crate::executor::DescriptionTransfer>,
     /// The number of the next peek window to open
     /// (`crate::executor::PeekWindow`).
     pub(crate) next_peek_window: u64,
@@ -328,15 +345,8 @@ pub struct GuestFileIdentityTable {
     /// no window that old or older is open.
     pub(crate) peek_window_holds: Vec<(u64, crate::executor::EpollHold)>,
     /// The ends of the Unix socket pairs the run made, each by its host
-    /// object, with its own identity and its peer's
-    /// (`crate::executor::sends_into_the_run`).
-    pub(crate) socket_peers: std::collections::BTreeMap<
-        (libc::dev_t, libc::ino_t),
-        (
-            std::sync::Weak<GuestFileIdentity>,
-            std::sync::Weak<GuestFileIdentity>,
-        ),
-    >,
+    /// object (`crate::executor::sends_into_the_run`).
+    pub(crate) socket_peers: std::collections::BTreeMap<HostObject, SocketPairEnd>,
     /// How many sends from each socket, by its host object, rely on its
     /// socket pair's route, between their check and their host send
     /// (`crate::executor::RouteReliance`).
@@ -3206,6 +3216,7 @@ fn load_executable(
             objects: std::collections::BTreeMap::new(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
+            description_transfers: Vec::new(),
             next_peek_window: 0,
             open_peek_windows: std::collections::BTreeSet::new(),
             peek_window_holds: Vec::new(),

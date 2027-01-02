@@ -765,17 +765,24 @@ fn record_socket_pair(state: &LoadedStaticElf, ends: [(libc::dev_t, libc::ino_t)
     };
     table
         .socket_peers
-        .retain(|_, (own, _)| own.strong_count() != 0);
+        .retain(|_, end| end.own.strong_count() != 0);
+    let end = |own, peer, peer_object| crate::elf::SocketPairEnd {
+        own: Arc::downgrade(own),
+        peer: Arc::downgrade(peer),
+        peer_object,
+    };
     table
         .socket_peers
-        .insert(ends[0], (Arc::downgrade(&first), Arc::downgrade(&second)));
+        .insert(ends[0], end(&first, &second, ends[1]));
     table
         .socket_peers
-        .insert(ends[1], (Arc::downgrade(&second), Arc::downgrade(&first)));
+        .insert(ends[1], end(&second, &first, ends[0]));
 }
 
-/// The host object of host descriptor `fd`, if it can be read.
-fn host_object(fd: RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+/// The host object of host descriptor `fd`, if it can be read. For the
+/// socket a receive is on, sampled before the host receive, it names the
+/// end that description records were queued on (`DescriptionTransfer`).
+pub(super) fn host_object(fd: RawFd) -> Option<crate::elf::HostObject> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: stat is writable; fstat checks the descriptor.
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -809,7 +816,7 @@ pub(super) fn sends_into_the_run(
     let Some(key) = sender else {
         return false;
     };
-    let Some((own, _)) = table.socket_peers.get(&key) else {
+    let Some(end) = table.socket_peers.get(&key) else {
         return false;
     };
     // The record is this socket's, not an earlier one's at the same host
@@ -818,7 +825,7 @@ pub(super) fn sends_into_the_run(
         .objects
         .get(&key)
         .and_then(GuestFileIdentityEntry::identity)
-        .is_some_and(|identity| std::ptr::eq(Arc::as_ptr(&identity), own.as_ptr()))
+        .is_some_and(|identity| std::ptr::eq(Arc::as_ptr(&identity), end.own.as_ptr()))
 }
 
 /// A send's reliance on its socket pair's route, from the check that its
@@ -903,10 +910,10 @@ fn forget_pair_before_connect(state: &mut LoadedStaticElf, fd: RawFd) -> Result<
         state.pidfd_refusal = Some(CONNECT_REFUSAL);
         return Err(negative_errno(libc::ENOSYS));
     }
-    if let Some((_, peer)) = table.socket_peers.remove(&key) {
+    if let Some(end) = table.socket_peers.remove(&key) {
         table
             .socket_peers
-            .retain(|_, (own, _)| !std::ptr::eq(own.as_ptr(), peer.as_ptr()));
+            .retain(|_, other| !std::ptr::eq(other.own.as_ptr(), end.peer.as_ptr()));
     }
     Ok(())
 }
@@ -1358,6 +1365,262 @@ pub(super) fn is_socket_timestamp_cmsg(message: ControlMessage) -> bool {
         )
 }
 
+/// The description of a right with facts to restore, as
+/// [`EpollTransfer`] is an epoll: the description itself, held strongly
+/// because no table may hold it while the message is queued, a pin a
+/// receive compares its host descriptor with by open file description,
+/// and how many rights are in flight. Procfs and epoll rights keep
+/// their own fact registries, so this record carries identity alone;
+/// a received descriptor's pipe or poll records still don't come back,
+/// which is the limit this slice names rather than hides.
+///
+/// Only a send on a recorded pair is recorded
+/// (`sends_into_the_run`): a connect/accept pair, an inherited pair,
+/// a named datagram destination and a pair recorded before an
+/// unrelated export all send unrecorded, even inside the run. Pinning a
+/// right the host takes outside could only leak, since no receive here
+/// would ever release it, so an exported descriptor, and one received
+/// from outside, mints a fresh description as before.
+///
+/// Only a right with facts to restore gets one of these. Its pin
+/// can still outlive an unseen discard, which the fact record it
+/// sits beside already did.
+#[derive(Debug)]
+pub(crate) struct DescriptionTransfer {
+    description: Arc<crate::elf::OpenDescription>,
+    /// The end of the pair the right was queued on, by its host object.
+    /// Only a receive on that end may take this record, so forgetting
+    /// the pair list can't strand the pin and an outside copy can't
+    /// claim it. Not its identity, which ends when no guest holds the
+    /// end: one that crosses the run in a message comes back with a new
+    /// identity and the same queue.
+    receiver: crate::elf::HostObject,
+    pin: std::fs::File,
+    in_flight: usize,
+}
+
+/// One registered right, named exactly enough for a failed send to
+/// take back its own record rather than another receiver's.
+#[derive(Clone, Debug)]
+pub(super) struct RecordedDescription {
+    description: Arc<crate::elf::OpenDescription>,
+    receiver: crate::elf::HostObject,
+}
+
+/// What [`register_description_transfer`] did with a right.
+pub(super) enum DescriptionRight {
+    Recorded(RecordedDescription),
+    /// The message may leave the run, or the descriptor has no entry
+    /// a guest route made, so nothing is pinned.
+    Unrecorded,
+    /// This host can't compare open file descriptions, so the right
+    /// keeps its facts and loses only identity.
+    Incomparable,
+}
+
+/// How many description records are in flight, for cases.
+#[cfg(test)]
+pub(super) fn description_rights_in_flight_in(table: &crate::elf::GuestFileIdentityTable) -> usize {
+    table
+        .description_transfers
+        .iter()
+        .map(|transfer| transfer.in_flight)
+        .sum()
+}
+
+/// Every tracked right in flight, across kinds, for the one bound.
+pub(super) fn tracked_rights_in_flight_in(table: &crate::elf::GuestFileIdentityTable) -> usize {
+    proc_rights_in_flight_in(table) + epoll_rights_in_flight_in(table)
+}
+
+/// Forgets records no peek window keeps any more, returning them for
+/// the caller to drop with no lock held: dropping one closes its pin.
+pub(super) fn prune_description_transfers(
+    table: &mut crate::elf::GuestFileIdentityTable,
+) -> Vec<DescriptionTransfer> {
+    if !table.open_peek_windows.is_empty() {
+        return Vec::new();
+    }
+    let (kept, pruned) = std::mem::take(&mut table.description_transfers)
+        .into_iter()
+        .partition(|transfer| transfer.in_flight != 0);
+    table.description_transfers = kept;
+    pruned
+}
+
+/// Records the description of one right with facts to restore. The
+/// route check and the record are one critical section, and the send
+/// relies on the route until its host send ends, exactly as an epoll
+/// right does.
+pub(super) fn register_description_transfer(
+    state: &LoadedStaticElf,
+    guest_fd: libc::c_int,
+    host_fd: RawFd,
+    socket: RawFd,
+    route: &mut Option<RouteReliance>,
+) -> Result<DescriptionRight, i64> {
+    let Some(description) = state
+        .fd_entry_ids
+        .get(&guest_fd)
+        .map(|entry| entry.description.clone())
+    else {
+        // Entries are unconditional, so this is a broken invariant
+        // rather than a route: refuse instead of minting quietly.
+        return Err(negative_errno(libc::ENOSYS));
+    };
+    let _pruned: Vec<_>;
+    let mut table = state
+        .file_identity_table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sender = host_object(socket);
+    let Some(key) = sender.filter(|_| sends_into_the_run(&table, sender)) else {
+        return Ok(DescriptionRight::Unrecorded);
+    };
+    let Some(receiver) = table.socket_peers.get(&key).map(|end| end.peer_object) else {
+        return Ok(DescriptionRight::Unrecorded);
+    };
+    if !super::mapping_list::descriptions_comparable() {
+        return Ok(DescriptionRight::Incomparable);
+    }
+    if route.is_none() {
+        *route = Some(RouteReliance::take(state, &mut table, key));
+    }
+    _pruned = prune_description_transfers(&mut table);
+    match table.description_transfers.iter_mut().find(|transfer| {
+        Arc::ptr_eq(&transfer.description, &description) && transfer.receiver == receiver
+    }) {
+        Some(transfer) => transfer.in_flight += 1,
+        None => {
+            let pin = duplicate_epoll(host_fd).map_err(io_error)?;
+            table.description_transfers.push(DescriptionTransfer {
+                description: description.clone(),
+                receiver,
+                pin,
+                in_flight: 1,
+            });
+        }
+    }
+    Ok(DescriptionRight::Recorded(RecordedDescription {
+        description,
+        receiver,
+    }))
+}
+
+/// The record naming the description whose host descriptor is `file`.
+/// The probe found a way to compare, so a comparison of two live
+/// descriptors that fails both ways breaks this backend's invariant:
+/// it panics rather than give one description a second identity.
+fn match_description_transfer(
+    table: &crate::elf::GuestFileIdentityTable,
+    file: &std::fs::File,
+    receiver: crate::elf::HostObject,
+) -> Option<usize> {
+    table.description_transfers.iter().position(|transfer| {
+        transfer.receiver == receiver
+            && super::mapping_list::compare_descriptions(transfer.pin.as_raw_fd(), file.as_raw_fd())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "neither kcmp nor F_DUPFD_QUERY compared host descriptor {} (a \
+                     description's pin) with host descriptor {} (a received descriptor), \
+                     though the probe found {:?}",
+                        transfer.pin.as_raw_fd(),
+                        file.as_raw_fd(),
+                        super::mapping_list::comparison_probe(),
+                    )
+                })
+    })
+}
+
+/// Takes one right of the record at `index`. A record whose last
+/// right goes while a peek window is open stays, with none in flight,
+/// until no window is open (`prune_description_transfers`): the peek
+/// may have got the descriptor, and it owns the description only
+/// once it has looked the record up.
+fn take_description_transfer(
+    table: &mut crate::elf::GuestFileIdentityTable,
+    index: usize,
+) -> Option<DescriptionTransfer> {
+    let transfer = &mut table.description_transfers[index];
+    if transfer.in_flight == 0 {
+        return None;
+    }
+    transfer.in_flight -= 1;
+    (transfer.in_flight == 0 && table.open_peek_windows.is_empty())
+        .then(|| table.description_transfers.remove(index))
+}
+
+/// The description a received host descriptor names, if a send in
+/// the run recorded it. A peek leaves the right queued, so only a
+/// consuming receive takes it.
+pub(super) fn received_description(
+    state: &LoadedStaticElf,
+    file: &std::fs::File,
+    peek: bool,
+    receiver: crate::elf::HostObject,
+) -> Option<Arc<crate::elf::OpenDescription>> {
+    if !super::mapping_list::descriptions_comparable() {
+        return None;
+    }
+    let mut _released = Vec::new();
+    let mut table = state
+        .file_identity_table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    _released.extend(prune_description_transfers(&mut table));
+    let index = match_description_transfer(&table, file, receiver)?;
+    let description = table.description_transfers[index].description.clone();
+    if !peek {
+        _released.extend(take_description_transfer(&mut table, index));
+    }
+    Some(description)
+}
+
+/// Takes back one right of each description in `descriptions`, whose
+/// send queued nothing.
+pub(super) fn release_description_transfers(
+    state: &LoadedStaticElf,
+    descriptions: &[RecordedDescription],
+) {
+    let mut _released = Vec::new();
+    let mut table = state
+        .file_identity_table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for recorded in descriptions {
+        if let Some(index) = table.description_transfers.iter().position(|transfer| {
+            Arc::ptr_eq(&transfer.description, &recorded.description)
+                && transfer.receiver == recorded.receiver
+        }) {
+            _released.extend(take_description_transfer(&mut table, index));
+        }
+    }
+}
+
+/// Takes back the recorded rights among `files`, which a receive got
+/// from the host and drops. A peek leaves them queued.
+pub(super) fn release_dropped_description_transfers(
+    state: &LoadedStaticElf,
+    files: &[&std::fs::File],
+    peek: bool,
+    receiver: crate::elf::HostObject,
+) {
+    if peek || !super::mapping_list::descriptions_comparable() {
+        return;
+    }
+    let mut _released = Vec::new();
+    let mut table = state
+        .file_identity_table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    _released.extend(prune_description_transfers(&mut table));
+    for file in files {
+        if let Some(index) = match_description_transfer(&table, file, receiver) {
+            _released.extend(take_description_transfer(&mut table, index));
+        }
+    }
+}
+
 /// The rights in flight that a send registered: process proc descriptions,
 /// by their pinned memfds, and epolls ([`EpollTransfer`]), with the send's
 /// reliance on its socket pair's route, if it took one ([`RouteReliance`]),
@@ -1366,6 +1629,7 @@ pub(super) fn is_socket_timestamp_cmsg(message: ControlMessage) -> bool {
 pub(super) struct RightTransfers {
     proc: Vec<(libc::dev_t, libc::ino_t)>,
     epolls: Vec<Arc<EpollIdentity>>,
+    descriptions: Vec<RecordedDescription>,
     route: Option<RouteReliance>,
 }
 
@@ -1376,18 +1640,23 @@ impl PartialEq for RightTransfers {
         self.proc == other.proc
             && self.epolls.len() == other.epolls.len()
             && std::iter::zip(&self.epolls, &other.epolls).all(|(a, b)| Arc::ptr_eq(a, b))
+            && self.descriptions.len() == other.descriptions.len()
+            && std::iter::zip(&self.descriptions, &other.descriptions).all(|(a, b)| {
+                Arc::ptr_eq(&a.description, &b.description) && a.receiver == b.receiver
+            })
     }
 }
 
 impl RightTransfers {
     fn is_empty(&self) -> bool {
-        self.proc.is_empty() && self.epolls.is_empty()
+        self.proc.is_empty() && self.epolls.is_empty() && self.descriptions.is_empty()
     }
 
     /// Takes the rights back, as the host queued none of them.
     pub(super) fn release(&self, state: &LoadedStaticElf) {
         release_proc_transfers(state, &self.proc);
         release_epoll_transfers(state, &self.epolls);
+        release_description_transfers(state, &self.descriptions);
     }
 }
 
@@ -1453,6 +1722,24 @@ impl From<i64> for OutgoingRightRefusal {
     }
 }
 
+/// Records a right's description beside any fact record its kind
+/// keeps. On a host that can't compare, the right keeps its facts
+/// and loses only identity.
+fn record_description(
+    state: &LoadedStaticElf,
+    guest_fd: libc::c_int,
+    host_fd: RawFd,
+    socket: RawFd,
+    transfers: &mut RightTransfers,
+) -> Result<(), OutgoingRightRefusal> {
+    match register_description_transfer(state, guest_fd, host_fd, socket, &mut transfers.route)? {
+        DescriptionRight::Recorded(description) => transfers.descriptions.push(description),
+        DescriptionRight::Unrecorded => {}
+        DescriptionRight::Incomparable => {}
+    }
+    Ok(())
+}
+
 /// Checks the rights of `control`, which host socket `socket` sends, in
 /// order, and puts each right's host descriptor in place of its guest
 /// descriptor. Each guest descriptor that passed its own checks goes in
@@ -1510,6 +1797,7 @@ fn check_outgoing_rights(
                 transfers
                     .proc
                     .push(register_proc_transfer(state, guest_fd, host_fd)?);
+                record_description(state, guest_fd, host_fd, socket, transfers)?;
             } else if let Some(NativePollDescription::Epoll(epoll)) =
                 native_poll_description(state, guest_fd)
             {
@@ -1522,7 +1810,10 @@ fn check_outgoing_rights(
                 // epoll, and holds none.
                 match register_epoll_transfer(state, &epoll, host_fd, sender, &mut transfers.route)?
                 {
-                    EpollRight::Recorded => transfers.epolls.push(epoll),
+                    EpollRight::Recorded => {
+                        transfers.epolls.push(epoll);
+                        record_description(state, guest_fd, host_fd, socket, transfers)?;
+                    }
                     EpollRight::Unrecorded => {}
                     EpollRight::MayLeave => {
                         return Err(OutgoingRightRefusal::Pidfd(EPOLL_EXPORT_REFUSAL));
@@ -1536,6 +1827,13 @@ fn check_outgoing_rights(
                 // descriptors.
                 return Err(negative_errno(libc::ENOSYS).into());
             }
+            // An ordinary descriptor goes unrecorded, as it did before
+            // descriptions had identities. A record needs a pin, and a
+            // pin nothing releases keeps a pipe from end of file, a
+            // lock held and a peer from its hangup; no production code
+            // reads the identity yet, so that buys nothing. Aliases in
+            // one message still group at the receive, which needs no
+            // pin.
             carries_unix_socket |= is_unix_socket(host_fd);
             write_control_fd(control, offset, host_fd)?;
         }
@@ -2013,9 +2311,15 @@ pub(super) fn take_run_failure() -> Option<crate::Error> {
 /// than Linux gives it. The rights the receive did get, in `control`, are
 /// released and closed (`release_dropped_rights`). Returns what
 /// `end_run_for_descriptors` returns.
-fn end_run_for_lost_rights(state: &LoadedStaticElf, fd: RawFd, control: &[u8], peek: bool) -> i64 {
+fn end_run_for_lost_rights(
+    state: &LoadedStaticElf,
+    fd: RawFd,
+    control: &[u8],
+    peek: bool,
+    recorded: Option<crate::elf::HostObject>,
+) -> i64 {
     let rights = received_descriptors(control);
-    release_dropped_rights(state, &rights, peek);
+    release_dropped_rights(state, &rights, peek, recorded);
     drop(rights);
     end_run_for_descriptors(format!(
         "KVM receive: a host receive from a Unix socket (host descriptor {fd}) could not \
@@ -2139,6 +2443,7 @@ pub(super) fn receive_discarding_rights(
     unwritable: bool,
 ) -> std::io::Result<usize> {
     let peek = flags & libc::MSG_PEEK != 0;
+    let recorded = host_object(fd);
     let at_risk = unwritable && !peek;
     if host_receive_room(false) == ReceiveRoom::Short {
         return Err(std::io::Error::from_raw_os_error(
@@ -2174,11 +2479,11 @@ pub(super) fn receive_discarding_rights(
     }
     let used = header.msg_controllen.min(control.len());
     if header.msg_flags & libc::MSG_CTRUNC != 0 && !peek {
-        let ended = end_run_for_lost_rights(state, fd, &control[..used], peek);
+        let ended = end_run_for_lost_rights(state, fd, &control[..used], peek, recorded);
         return Err(std::io::Error::from_raw_os_error(-ended as i32));
     }
     let rights = received_descriptors(&control[..used]);
-    release_dropped_rights(state, &rights, peek);
+    release_dropped_rights(state, &rights, peek, recorded);
     Ok(result as usize)
 }
 
@@ -2189,9 +2494,13 @@ pub(super) fn release_dropped_rights<'a>(
     state: &LoadedStaticElf,
     files: impl IntoIterator<Item = &'a std::fs::File>,
     peek: bool,
+    recorded: Option<crate::elf::HostObject>,
 ) {
     let files: Vec<_> = files.into_iter().collect();
     release_dropped_proc_transfers(state, files.iter().copied(), peek);
+    if let Some(receiver) = recorded {
+        release_dropped_description_transfers(state, &files, peek, receiver);
+    }
     release_dropped_epoll_transfers(state, files, peek);
 }
 
@@ -2230,6 +2539,7 @@ pub(super) fn install_received_rights(
     rights: Vec<PendingReceivedRight>,
     close_on_exec: bool,
     peek: bool,
+    recorded: Option<crate::elf::HostObject>,
 ) -> Result<Vec<libc::c_int>, i64> {
     let mut rights: Vec<_> = rights
         .into_iter()
@@ -2242,7 +2552,12 @@ pub(super) fn install_received_rights(
         .collect();
     let guest_fds = available_guest_fds_up_to(state, rights.len(), guest_nofile_limit());
     let excess = rights.split_off(guest_fds.len().min(rights.len()));
-    release_dropped_rights(state, excess.iter().map(|(_, file)| file.as_file()), peek);
+    release_dropped_rights(
+        state,
+        excess.iter().map(|(_, file)| file.as_file()),
+        peek,
+        recorded,
+    );
     let mut installed = Vec::with_capacity(rights.len());
     let mut pending = rights.into_iter().zip(guest_fds);
 
@@ -2266,6 +2581,7 @@ pub(super) fn install_received_rights(
                         .chain(&rest)
                         .map(|file| file.as_file()),
                     peek,
+                    recorded,
                 );
                 return Err(error);
             }
@@ -2285,11 +2601,34 @@ pub(super) fn install_received_rights(
                         .chain(&rest)
                         .map(|file| file.as_file()),
                     peek,
+                    recorded,
                 );
                 return Err(error);
             }
         };
+        // Looked up only once the receive can't fail on this right, so
+        // a dropped right is released once rather than taken twice.
+        let description = recorded
+            .and_then(|receiver| received_description(state, file.as_file(), peek, receiver))
+            .or_else(|| {
+                // Aliases in one message are one description, recorded
+                // or not: comparing them needs no retained pin.
+                installed.iter().find_map(|&installed_fd| {
+                    let previous = state.files.get(&installed_fd)?;
+                    (super::mapping_list::compare_descriptions(
+                        previous.as_raw_fd(),
+                        file.as_file().as_raw_fd(),
+                    ) == Some(true))
+                    .then(|| state.fd_entry_ids[&installed_fd].description.clone())
+                })
+            });
         let retired = state.insert_file(guest_fd, file.into_file());
+        if let Some(description) = description {
+            state.fd_entry_ids.insert(
+                guest_fd,
+                Arc::new(crate::elf::FdEntry::sharing(description)),
+            );
+        }
         state.file_retirement.retire(retired);
         if let Some((identity, _taken)) = epoll {
             install_native_poll_description(
@@ -2321,7 +2660,12 @@ pub(super) fn install_received_rights(
             installed.push(guest_fd);
             rollback_received_rights(state, &installed);
             let rest: Vec<_> = pending.map(|((_, file), _)| file).collect();
-            release_dropped_rights(state, rest.iter().map(|file| file.as_file()), peek);
+            release_dropped_rights(
+                state,
+                rest.iter().map(|file| file.as_file()),
+                peek,
+                recorded,
+            );
             return Err(error);
         }
         installed.push(guest_fd);
@@ -2704,6 +3048,7 @@ pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
     }
     // A peek keeps the epolls whose last right a consuming receive takes
     // meanwhile until it has looked up what it got (`PeekWindow`).
+    let recorded = host_object(host_fd);
     let _peek_window = (full_control && peek).then(|| PeekWindow::open(state));
     #[cfg(test)]
     run_one_shot_test_hook(&RECEIVE_BEGUN_TEST_HOOK);
@@ -2758,12 +3103,12 @@ pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
 
     let used_control = host_header.msg_controllen.min(control.len());
     if full_control && host_header.msg_flags & libc::MSG_CTRUNC != 0 {
-        return end_run_for_lost_rights(state, host_fd, &control[..used_control], peek);
+        return end_run_for_lost_rights(state, host_fd, &control[..used_control], peek, recorded);
     }
     let (received_control, truncated) = if full_control {
         match truncate_received_control(&control[..used_control], control_capacity) {
             Ok((bytes, dropped, truncated)) => {
-                release_dropped_rights(state, &dropped, flags & libc::MSG_PEEK != 0);
+                release_dropped_rights(state, &dropped, flags & libc::MSG_PEEK != 0, recorded);
                 (std::borrow::Cow::Owned(bytes), truncated)
             }
             Err(error) => return error,
@@ -2790,7 +3135,7 @@ pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
                 .is_err()
         {
             let dropped = rights.iter().map(|right| &right.file);
-            release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0);
+            release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0, recorded);
             // The prefix was accessible when the receive began.
             return if full_control {
                 end_run_for_late_receive_fault("recvmsg", vector.guest.base)
@@ -2812,7 +3157,7 @@ pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
             .is_err()
     {
         let dropped = rights.iter().map(|right| &right.file);
-        release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0);
+        release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0, recorded);
         return negative_errno(libc::EFAULT);
     }
 
@@ -2826,6 +3171,7 @@ pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
         rights,
         flags & libc::MSG_CMSG_CLOEXEC != 0,
         flags & libc::MSG_PEEK != 0,
+        recorded,
     ) {
         Ok(installed) => installed,
         Err(error) => return error,
@@ -3136,6 +3482,7 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
             };
         }
         // As for recvmsg (`PeekWindow`).
+        let recorded = host_object(host_fd);
         let _peek_window =
             (full_control && flags & libc::MSG_PEEK != 0).then(|| PeekWindow::open(state));
         #[cfg(test)]
@@ -3172,12 +3519,13 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
                 host_fd,
                 &control[..used_control],
                 flags & libc::MSG_PEEK != 0,
+                recorded,
             );
         }
         let (received_control, truncated) = if full_control {
             match truncate_received_control(&control[..used_control], control_capacity) {
                 Ok((bytes, dropped, truncated)) => {
-                    release_dropped_rights(state, &dropped, flags & libc::MSG_PEEK != 0);
+                    release_dropped_rights(state, &dropped, flags & libc::MSG_PEEK != 0, recorded);
                     (std::borrow::Cow::Owned(bytes), truncated)
                 }
                 Err(error) => {
@@ -3219,7 +3567,7 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
                     .is_err()
             {
                 let dropped = rights.iter().map(|right| &right.file);
-                release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0);
+                release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0, recorded);
                 // The buffer was accessible when the receive began.
                 if full_control {
                     return end_run_for_late_receive_fault(
@@ -3244,7 +3592,7 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
                 .is_err()
         {
             let dropped = rights.iter().map(|right| &right.file);
-            release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0);
+            release_dropped_rights(state, dropped, flags & libc::MSG_PEEK != 0, recorded);
             return if delivered == 0 {
                 negative_errno(libc::EFAULT)
             } else {
@@ -3261,6 +3609,7 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
             rights,
             flags & libc::MSG_CMSG_CLOEXEC != 0,
             flags & libc::MSG_PEEK != 0,
+            recorded,
         ) {
             Ok(installed) => installed,
             Err(error) => {

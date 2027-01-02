@@ -312,6 +312,7 @@ fn syncfs_transfer_after_sender_close(
         }],
         false,
         false,
+        None,
     )
     .unwrap();
     assert_eq!(installed.len(), 1);
