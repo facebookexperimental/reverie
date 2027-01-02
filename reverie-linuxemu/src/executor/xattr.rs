@@ -19,9 +19,12 @@ use super::*;
 // host values (SELinux labels, capabilities, ACLs) describe the host rather
 // than the guest. Linux still validates the target and attribute name before
 // either answer; preserve those observable path/fd/memory errors.
-fn validate_xattr_target_and_name<M: GuestMemoryAccess<Error = crate::Error>>(
+fn validate_xattr_target_and_name<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> Result<XattrTarget, i64> {
@@ -147,9 +150,12 @@ impl XattrTarget {
 
 pub(super) const XATTR_SIZE_MAX: usize = 65_536;
 
-pub(super) fn getxattr<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn getxattr<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> i64 {
@@ -179,9 +185,12 @@ pub(super) fn getxattr<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
-pub(super) fn setxattr<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn setxattr<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> i64 {
@@ -253,9 +262,12 @@ pub(super) fn setxattr<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
-pub(super) fn removexattr<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn removexattr<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> i64 {

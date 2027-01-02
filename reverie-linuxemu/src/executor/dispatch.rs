@@ -45,9 +45,9 @@ pub(super) const VFORK_CHILD_BREAK_REASON: &str = concat!(
 /// go on. The copy's other mapping changes are checked when its window ends
 /// (`GuestMemory::return_vfork_changes`), so a mapping the child creates and
 /// removes in between, as a tool's scratch page is, goes on.
-pub(super) fn vfork_child_moves_break(
+pub(super) fn vfork_child_moves_break<S: reverie::provider::AddressSpaceOwner>(
     owner: &GuestMemory,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> bool {
@@ -118,18 +118,18 @@ pub(crate) fn is_thread_clone_request(request: &SyscallRequest, memory: &GuestMe
 }
 
 #[cfg(test)]
-pub(crate) fn execute_basic_syscall(
+pub(crate) fn execute_basic_syscall<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
 ) -> SyscallAction {
     execute_basic_syscall_with_output(memory, state, request, None, None)
 }
 
 #[cfg(test)]
-pub(super) fn execute_basic_syscall_with_output(
+pub(super) fn execute_basic_syscall_with_output<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
     output: Option<&mut CapturedOutput>,
@@ -144,9 +144,9 @@ pub(super) fn execute_basic_syscall_with_output(
     )
 }
 
-pub(super) fn execute_basic_syscall_with_read_context(
+pub(super) fn execute_basic_syscall_with_read_context<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
     output: Option<&mut CapturedOutput>,
@@ -263,9 +263,9 @@ pub(super) fn layout_edit_boundaries(
     })
 }
 
-fn execute_basic_syscall_dispatch(
+fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
     output: Option<&mut CapturedOutput>,
@@ -307,10 +307,10 @@ fn execute_basic_syscall_dispatch(
     )
 }
 
-fn execute_basic_syscall_inner(
+fn execute_basic_syscall_inner<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
     edit: Option<&crate::memory::AllocationGuard<'_>>,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
     output: Option<&mut CapturedOutput>,

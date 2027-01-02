@@ -25,7 +25,7 @@ pub(super) fn wait4_options_supported(raw: u64) -> bool {
     options & !(libc::WNOHANG | libc::WUNTRACED) == 0
 }
 
-pub(super) fn wait_group_exit_status(state: &LoadedStaticElf) -> Option<ExitStatus> {
+pub(super) fn wait_group_exit_status<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Option<ExitStatus> {
     let identity = state.children.task_identity().ok()?;
     if identity.tid.as_raw() != state.tid || identity.process.tgid.as_raw() != state.pid {
         return None;
@@ -37,7 +37,7 @@ pub(super) fn wait_group_exit_status(state: &LoadedStaticElf) -> Option<ExitStat
         .live_task_group_exit_status(identity)
 }
 
-fn parent_terminated_wait(state: &LoadedStaticElf) -> crate::Result<i64> {
+fn parent_terminated_wait<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> crate::Result<i64> {
     Err(match wait_group_exit_status(state) {
         Some(status) => crate::Error::ChildWaitGroupExit { status },
         None => crate::Error::RunAborted,
@@ -99,8 +99,8 @@ fn rusage_bytes(total: (u64, u64)) -> [u8; std::mem::size_of::<libc::rusage>()] 
     bytes
 }
 
-fn child_total(
-    state: &LoadedStaticElf,
+fn child_total<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     selected: &crate::executor::process_signal_publication::child_wait::SelectedChildWait,
 ) -> (u64, u64) {
     state
@@ -110,8 +110,8 @@ fn child_total(
         .exited_total((selected.child.tgid.as_raw(), selected.child.generation))
 }
 
-fn release_reaped_capabilities(
-    state: &LoadedStaticElf,
+fn release_reaped_capabilities<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     selected: &crate::executor::process_signal_publication::child_wait::SelectedChildWait,
 ) {
     if selected.receipt.is_some() {
@@ -131,9 +131,9 @@ fn release_reaped_capabilities(
     }
 }
 
-pub(super) fn wait4_result<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn wait4_result<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> crate::Result<i64> {
     // Linux pid_t is signed low32. Retain the existing raw backend's single
@@ -186,7 +186,7 @@ pub(super) fn wait4_result<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 #[cfg(test)]
-pub(super) fn wait4(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn wait4<S: reverie::provider::AddressSpaceOwner>(memory: &mut GuestMemory, state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     wait4_result(&ProviderMemory(memory), state, args)
         .expect("raw wait4 fixture has a coherent family ledger")
 }
@@ -282,8 +282,8 @@ pub(super) fn finish_waitid_with_usage<M: GuestMemoryAccess<Error = crate::Error
 /// (ECHILD); so does the stand-in alone that a task outside any process
 /// family gets for its own process.
 // TODO-HUMAN-REVIEW(https://github.com/rrnewton/reverie/pull/1410): Review waitid(P_PIDFD).
-pub(super) fn pidfd_wait_target(
-    state: &LoadedStaticElf,
+pub(super) fn pidfd_wait_target<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     raw: u64,
 ) -> Result<(i32, bool), libc::c_int> {
     // The descriptor is the syscall's pid_t argument: Linux reads the
@@ -314,9 +314,9 @@ pub(super) fn pidfd_wait_target(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review serialized-child waitid ABI emulation.
-pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> crate::Result<i64> {
     if !waitid_options_supported(args[3]) {
@@ -427,9 +427,9 @@ pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 #[cfg(test)]
-pub(super) fn waitid(
+pub(super) fn waitid<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     waitid_result(&ProviderMemory(memory), state, args)

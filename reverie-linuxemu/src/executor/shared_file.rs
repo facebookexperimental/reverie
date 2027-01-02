@@ -35,8 +35,8 @@ fn on_hugetlbfs(file: &std::fs::File) -> crate::Result<bool> {
 
 /// A reserved name only denies an unsupported private object; it never proves
 /// that an object is an authenticated carrier or an ordinary filesystem file.
-fn classify_shared_mmap_file(
-    state: &LoadedStaticElf,
+fn classify_shared_mmap_file<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
     file: &std::fs::File,
     capture_output: bool,
@@ -75,9 +75,9 @@ fn classify_shared_mmap_file(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-911): Review ordinary-file publication.
 // https://github.com/rrnewton/reverie/issues/891
-pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &'a M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
     capture_output: bool,
     allocation: M::Edit<'a>,
@@ -405,9 +405,9 @@ pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + Add
 
 /// Preserve legacy invalid-argument precedence before a valid file history
 /// reaches the explicit unsupported remap boundary. No read or copy occurs.
-pub(super) fn remap_requires_shared_capability<M: Mappings + AddressSpace>(
+pub(super) fn remap_requires_shared_capability<M: Mappings + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    _state: &LoadedStaticElf,
+    _state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     contains: fn(&M, u64, usize) -> bool,
 ) -> bool {
@@ -487,9 +487,9 @@ mod tests {
         (memory, state)
     }
 
-    fn call(
+    fn call<S: reverie::provider::AddressSpaceOwner>(
         memory: &mut GuestMemory,
-        state: &mut LoadedStaticElf,
+        state: &mut LoadedStaticElf<S>,
         args: [u64; 6],
         capture: bool,
     ) -> crate::Result<i64> {

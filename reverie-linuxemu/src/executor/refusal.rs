@@ -876,8 +876,8 @@ pub(crate) const PIDFD_IMPORTED_EPOLL_REFUSAL: &str = "KVM does not add a pidfd 
 /// refusal (`epoll_ctl`): of an epoll that came from outside the run where
 /// open file descriptions can be compared, and of every epoll where they
 /// cannot. Every other result carries none.
-pub(super) fn pidfd_epoll_refusal(
-    state: &LoadedStaticElf,
+pub(super) fn pidfd_epoll_refusal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     request: &SyscallRequest,
     result: i64,
 ) -> Option<reverie::UnsupportedRefusal> {
@@ -1001,8 +1001,8 @@ pub(crate) const CAPSET_CAPABILITY_REFUSAL: &str = "KVM could not check access w
 /// as `state.capability_refusal` (the syscall boundary turns it into the typed
 /// refusal `UnsupportedOperation::CapabilitySets`), and returns the call's
 /// answer, ENOSYS: one diagnostic for each `GuestCapabilitiesError`.
-pub(super) fn refuse_capability_check(
-    state: &mut LoadedStaticElf,
+pub(super) fn refuse_capability_check<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     error: crate::credentials::GuestCapabilitiesError,
 ) -> i64 {
     use crate::credentials::GuestCapabilitiesError;
@@ -1050,8 +1050,8 @@ pub(crate) const SIGNALFD_FORK_REFUSAL: &str =
 /// epoll_ctl never fail with ENOSYS, so an ENOSYS answer naming a signalfd
 /// descriptor is this backend's own refusal; every other result carries none.
 /// Process creation records its refusal where it decides it (`prepare_fork`).
-pub(super) fn signalfd_refusal(
-    state: &LoadedStaticElf,
+pub(super) fn signalfd_refusal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     request: &SyscallRequest,
     result: i64,
 ) -> Option<reverie::UnsupportedRefusal> {

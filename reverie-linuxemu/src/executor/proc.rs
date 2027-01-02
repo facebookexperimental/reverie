@@ -22,8 +22,8 @@ pub(super) fn host_file_key(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), i64
 }
 
 /// Records one in-flight right for the process proc description at `guest_fd`.
-pub(super) fn register_proc_transfer(
-    state: &LoadedStaticElf,
+pub(super) fn register_proc_transfer<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     host_fd: RawFd,
 ) -> Result<(libc::dev_t, libc::ino_t), i64> {
@@ -80,8 +80,8 @@ pub(super) fn proc_rights_in_flight_in(table: &crate::elf::GuestFileIdentityTabl
 
 /// Finds the process proc description sent with a received backing memfd. A
 /// peek leaves the right queued, so only a consuming receive takes it.
-pub(super) fn received_proc_transfer(
-    state: &LoadedStaticElf,
+pub(super) fn received_proc_transfer<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
     peek: bool,
 ) -> Result<Option<(Arc<FdinfoDescription>, u64, bool)>, i64> {
@@ -103,7 +103,7 @@ pub(super) fn received_proc_transfer(
 }
 
 /// Undoes registrations whose rights the host never queued.
-pub(super) fn release_proc_transfers(state: &LoadedStaticElf, keys: &[(libc::dev_t, libc::ino_t)]) {
+pub(super) fn release_proc_transfers<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, keys: &[(libc::dev_t, libc::ino_t)]) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -115,8 +115,8 @@ pub(super) fn release_proc_transfers(state: &LoadedStaticElf, keys: &[(libc::dev
 
 /// Undoes registrations whose rights the host dequeued but the guest will never
 /// receive. A peek left them queued, so they stay in flight.
-pub(super) fn release_dropped_proc_transfers<'a>(
-    state: &LoadedStaticElf,
+pub(super) fn release_dropped_proc_transfers<'a, S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     files: impl IntoIterator<Item = &'a std::fs::File>,
     peek: bool,
 ) {
@@ -192,7 +192,7 @@ pub(super) struct ProcessProcView {
 }
 
 impl ProcessProcView {
-    pub(super) fn of(state: &LoadedStaticElf) -> Self {
+    pub(super) fn of<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Self {
         Self {
             pid: state.pid,
             ppid: state.ppid,
@@ -350,8 +350,8 @@ impl FdinfoDescription {
     }
 }
 
-pub(super) fn fdinfo_private_carrier_error(
-    state: &LoadedStaticElf,
+pub(super) fn fdinfo_private_carrier_error<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> Option<i64> {
@@ -372,8 +372,8 @@ pub(super) fn fdinfo_private_carrier_error(
 
 /// Open `/proc/<pid>/status` as a seq description over this
 /// process's live cells. Access and flag checks precede this call.
-pub(super) fn open_process_proc(
-    state: &mut LoadedStaticElf,
+pub(super) fn open_process_proc<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     normalized_path: &[u8],
     file: ProcessProcFile,
     flags: u64,
@@ -528,7 +528,7 @@ pub(super) const SYNTHETIC_GUEST_FD_DEV_MINOR: u32 = 0xff02;
 #[cfg(test)]
 pub(super) const SYNTHETIC_REGULAR_PROC_PATHS: &[&[u8]] = &[b"/proc/self/status"];
 
-pub(super) fn live_thread_in_process(state: &LoadedStaticElf, tid: i32) -> bool {
+pub(super) fn live_thread_in_process<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, tid: i32) -> bool {
     state
         .task_lifecycle
         .lock()
@@ -546,7 +546,7 @@ pub(super) fn live_thread_in_process(state: &LoadedStaticElf, tid: i32) -> bool 
 /// spelling since the hoist routed production callers through
 /// [`synthetic_proc_served`] and [`synthetic_proc_stat_size`].
 #[cfg(test)]
-pub(super) fn synthetic_proc_content(state: &LoadedStaticElf, path: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn synthetic_proc_content<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> Option<Vec<u8>> {
     let normalized = crate::proc_mechanics::normalize_self_path(path, state.pid)?;
     synthetic_proc_content_normalized(state, &normalized)
 }
@@ -556,8 +556,8 @@ pub(super) fn synthetic_proc_content(state: &LoadedStaticElf, path: &[u8]) -> Op
 /// (hoisted in S2-R4): the readable status seq description is core
 /// mechanics, not an extension claim, and must not depend on a
 /// composition registering anything.
-pub(super) fn synthetic_proc_content_normalized(
-    state: &LoadedStaticElf,
+pub(super) fn synthetic_proc_content_normalized<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     normalized: &[u8],
 ) -> Option<Vec<u8>> {
     state.extension_proc_content(normalized)
@@ -567,7 +567,7 @@ pub(super) fn synthetic_proc_content_normalized(
 /// process file (readable status seq, always served) or a path an
 /// installed extension claims. Existence/metadata gates use this so
 /// the core status surface never depends on a composition.
-pub(super) fn synthetic_proc_served(state: &LoadedStaticElf, path: &[u8]) -> bool {
+pub(super) fn synthetic_proc_served<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> bool {
     let Some(normalized) = crate::proc_mechanics::normalize_self_path(path, state.pid) else {
         return false;
     };
@@ -579,8 +579,8 @@ pub(super) fn synthetic_proc_served(state: &LoadedStaticElf, path: &[u8]) -> boo
 /// process files report size 0 (read-time seq files); extension
 /// content reports its rendered length unless the path is a process
 /// file (see [`synthetic_proc_path_size`]).
-pub(super) fn synthetic_proc_stat_size(
-    state: &LoadedStaticElf,
+pub(super) fn synthetic_proc_stat_size<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: &[u8],
 ) -> Option<(Vec<u8>, usize)> {
     let normalized = crate::proc_mechanics::normalize_self_path(path, state.pid)?;
@@ -594,7 +594,7 @@ pub(super) fn synthetic_proc_stat_size(
 
 /// The thread-group leader's `comm`, without its terminating NUL byte.
 #[cfg(test)]
-pub(super) fn proc_comm(state: &LoadedStaticElf) -> Vec<u8> {
+pub(super) fn proc_comm<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Vec<u8> {
     ProcessProcView::of(state).comm()
 }
 
@@ -616,7 +616,7 @@ pub(super) fn synthetic_proc_path_size(normalized: &[u8], content: &[u8]) -> usi
 }
 
 #[cfg(test)]
-pub(super) fn proc_self_status_content(state: &LoadedStaticElf) -> Vec<u8> {
+pub(super) fn proc_self_status_content<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Vec<u8> {
     // Test oracle for the seq status description below; the guest
     // synthetic content path renders through the extension claim.
     ProcessProcView::of(state).status()
@@ -629,8 +629,8 @@ pub(super) fn supported_synthetic_proc_seals(seals: libc::c_int) -> bool {
 
 /// Back a synthesized /proc file with a memfd holding `content` and record it in
 /// `proc_files` so `fstat`/`statx` report deterministic metadata.
-pub(super) fn open_synthetic_proc(
-    state: &mut LoadedStaticElf,
+pub(super) fn open_synthetic_proc<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     normalized_path: &[u8],
     content: &[u8],
     close_on_exec: bool,
@@ -738,8 +738,8 @@ pub(super) fn synthetic_guest_fd_inode(guest_fd: libc::c_int, symlink: bool) -> 
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review deterministic open-file object grouping.
-pub(super) fn guest_fd_object_identity(
-    state: &LoadedStaticElf,
+pub(super) fn guest_fd_object_identity<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
 ) -> Arc<GuestFileIdentity> {
     state.object_inode(guest_fd).unwrap_or_else(|| {
@@ -751,8 +751,8 @@ pub(super) fn guest_fd_object_identity(
 }
 
 #[cfg(test)]
-pub(super) fn synthetic_guest_fd_object_inode(
-    state: &LoadedStaticElf,
+pub(super) fn synthetic_guest_fd_object_inode<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
 ) -> u64 {
     guest_fd_object_identity(state, guest_fd).inode
@@ -762,7 +762,7 @@ pub(super) fn synthetic_guest_fd_object_inode(
 /// a process that isn't dumpable back to root there, which is a rule
 /// about `/proc` rather than about the process, so captured output
 /// never comes through here.
-pub(super) fn proc_owner(state: &LoadedStaticElf) -> (u32, u32) {
+pub(super) fn proc_owner<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> (u32, u32) {
     if process_dumpable(state) {
         state.identity_ids()
     } else {
@@ -770,8 +770,8 @@ pub(super) fn proc_owner(state: &LoadedStaticElf) -> (u32, u32) {
     }
 }
 
-pub(super) fn sanitize_guest_fd_stat(
-    state: &LoadedStaticElf,
+pub(super) fn sanitize_guest_fd_stat<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     stat: &mut libc::stat,
 ) {
@@ -793,8 +793,8 @@ pub(super) fn sanitize_guest_fd_stat(
     }
 }
 
-pub(super) fn sanitize_guest_fd_statx(
-    state: &LoadedStaticElf,
+pub(super) fn sanitize_guest_fd_statx<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     stat: &mut libc::statx,
 ) {
@@ -833,8 +833,8 @@ pub(super) fn sanitize_guest_fd_statx(
 /// is a real kernel object with real kernel timestamps, and reports them
 /// like any other host object: what a guest finally sees is the Tool's
 /// decision, as on a backend whose objects the kernel makes directly.
-fn synthetic_descriptor_seconds(
-    state: &LoadedStaticElf,
+fn synthetic_descriptor_seconds<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
 ) -> Option<libc::time_t> {
     if !state.host_metadata_timestamps {

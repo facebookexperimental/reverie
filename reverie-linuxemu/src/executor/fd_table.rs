@@ -307,7 +307,7 @@ impl FileTableState {
     /// inserted into `files` alone leaves openness and identity
     /// disagreeing, which is the state the slot exists to prevent.
     #[cfg(test)]
-    pub(super) fn insert_fixture(&mut self, state: &LoadedStaticElf, fd: i32, file: std::fs::File) {
+    pub(super) fn insert_fixture<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>, fd: i32, file: std::fs::File) {
         assert!(
             !self.files.contains_key(&fd),
             "a fixture at an occupied number would keep the old entry"
@@ -523,7 +523,7 @@ impl FileTableState {
     /// Whether `install` would leave `state`'s descriptor fields exactly as
     /// they are: the same entries by identity (so every host fd is kept) and
     /// the same descriptor facts. Reads only; allocates nothing.
-    pub(super) fn installed_matches(&self, state: &LoadedStaticElf) -> bool {
+    pub(super) fn installed_matches<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> bool {
         fn same<T>(table: Option<&Arc<T>>, task: Option<&Arc<T>>) -> bool {
             match (table, task) {
                 (Some(table), Some(task)) => Arc::ptr_eq(table, task),
@@ -583,7 +583,7 @@ impl FileTableState {
     }
 
     // TODO-HUMAN-REVIEW(PR-235): Review stable host-fd preservation during table sync.
-    pub(super) fn install(&mut self, state: &mut LoadedStaticElf) -> std::io::Result<()> {
+    pub(super) fn install<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &mut LoadedStaticElf<S>) -> std::io::Result<()> {
         // Every guest syscall installs the shared table, and it almost never
         // changed. Installing over an equal state rebuilds every collection
         // to the same contents, keeps every host fd, and retires no file; its
@@ -2008,7 +2008,7 @@ pub(crate) enum OutputAlias {
     Stderr,
 }
 
-pub(super) fn output_alias(state: &LoadedStaticElf, fd: libc::c_int) -> Option<OutputAlias> {
+pub(super) fn output_alias<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> Option<OutputAlias> {
     match state.slot(fd).map(|s| &s.carrier) {
         Some(Carrier::Output(alias)) => Some(*alias),
         Some(_) => None,
@@ -2022,8 +2022,8 @@ pub(super) fn output_alias(state: &LoadedStaticElf, fd: libc::c_int) -> Option<O
     }
 }
 
-pub(super) fn set_output_alias(
-    state: &mut LoadedStaticElf,
+pub(super) fn set_output_alias<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     fd: libc::c_int,
     alias: Option<OutputAlias>,
 ) {
@@ -2042,7 +2042,7 @@ pub(super) fn set_output_alias(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review shared descriptor-object identity allocation.
-pub(super) fn cleanup_fd_object_inodes(state: &LoadedStaticElf) {
+pub(super) fn cleanup_fd_object_inodes<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -2061,7 +2061,7 @@ pub(super) fn file_identity_stat(file: &std::fs::File) -> Option<libc::stat> {
     Some(unsafe { stat.assume_init() })
 }
 
-pub(super) fn downgrade_file_identity(state: &LoadedStaticElf, key: (libc::dev_t, libc::ino_t)) {
+pub(super) fn downgrade_file_identity<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, key: (libc::dev_t, libc::ino_t)) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -2080,8 +2080,8 @@ pub(super) fn downgrade_file_identity(state: &LoadedStaticElf, key: (libc::dev_t
 
 /// Finds or allocates the identity of a host object the backend just made or
 /// opened. `timestamps` classifies a new identity.
-fn allocate_fd_object_inode(
-    state: &LoadedStaticElf,
+fn allocate_fd_object_inode<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
     timestamps: IdentityTimestamps,
 ) -> Result<Arc<GuestFileIdentity>, i64> {
@@ -2095,16 +2095,16 @@ fn allocate_fd_object_inode(
 /// message. A live identity is the sender's and is shared as is, so every alias
 /// keeps reporting the same timestamps. `timestamps`, recognized from the
 /// carrier itself, classifies a new identity.
-pub(super) fn allocate_received_fd_object_inode(
-    state: &LoadedStaticElf,
+pub(super) fn allocate_received_fd_object_inode<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
     timestamps: IdentityTimestamps,
 ) -> Result<Arc<GuestFileIdentity>, i64> {
     allocate_fd_object_identity(state, file, timestamps, true)
 }
 
-fn allocate_fd_object_identity(
-    state: &LoadedStaticElf,
+fn allocate_fd_object_identity<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
     timestamps: IdentityTimestamps,
     received: bool,
@@ -2170,8 +2170,8 @@ fn allocate_fd_object_identity(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review descriptor insertion and identity allocation.
-pub(super) fn insert_file_with_flags(
-    state: &mut LoadedStaticElf,
+pub(super) fn insert_file_with_flags<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     file: std::fs::File,
     close_on_exec: bool,
     output_alias: Option<OutputAlias>,
@@ -2185,8 +2185,8 @@ pub(super) fn insert_file_with_flags(
     )
 }
 
-pub(super) fn insert_file_with_identity(
-    state: &mut LoadedStaticElf,
+pub(super) fn insert_file_with_identity<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     file: std::fs::File,
     close_on_exec: bool,
     output_alias: Option<OutputAlias>,
@@ -2283,8 +2283,8 @@ pub(super) struct DuplicateFdSource {
 /// backs a virtual signalfd. Linux signalfd descriptions are read-only.
 /// Undispatched transfer syscalls remain ENOSYS without touching any host fd;
 /// broad interception here would change their pointer and zero-work ordering.
-pub(super) fn virtual_signalfd_write_error(
-    state: &LoadedStaticElf,
+pub(super) fn virtual_signalfd_write_error<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> Option<i64> {
@@ -2315,8 +2315,8 @@ pub(super) fn virtual_signalfd_write_error(
 
 /// The readiness keeper of signalfd `fd`, which also holds its open file
 /// description's guest-visible blocking mode.
-pub(super) fn signalfd_carrier(
-    state: &LoadedStaticElf,
+pub(super) fn signalfd_carrier<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
 ) -> Option<crate::signal::SignalFdCarrier> {
     state
@@ -2331,8 +2331,8 @@ pub(super) fn signalfd_carrier(
 /// A signalfd's mask and readiness keeper together, under one hold of
 /// the process signal state: a capture gets the pair its source had at
 /// one instant, never a mask its keeper has already gone from.
-pub(super) fn signalfd_record(
-    state: &LoadedStaticElf,
+pub(super) fn signalfd_record<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
 ) -> (
     Option<SharedSignalFdMask>,
@@ -2348,8 +2348,8 @@ pub(super) fn signalfd_record(
     )
 }
 
-pub(super) fn signalfd_mask(
-    state: &LoadedStaticElf,
+pub(super) fn signalfd_mask<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
 ) -> Option<SharedSignalFdMask> {
     state
@@ -2365,8 +2365,8 @@ pub(super) fn signalfd_mask(
 /// Returns true when a mask was installed that no other descriptor in
 /// the maps represented: its keeper was absent while signals may have
 /// been published, so its readiness needs a refresh by the caller.
-pub(super) fn replace_signalfd_mask(
-    state: &LoadedStaticElf,
+pub(super) fn replace_signalfd_mask<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
     mask: Option<SharedSignalFdMask>,
     carrier: Option<crate::signal::SignalFdCarrier>,
@@ -2408,8 +2408,8 @@ pub(super) fn replace_signalfd_mask(
     }
 }
 
-pub(super) fn duplicate_fd_at_or_above(
-    state: &mut LoadedStaticElf,
+pub(super) fn duplicate_fd_at_or_above<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     old_host_fd: RawFd,
     raw_minimum: u64,
     close_on_exec: bool,
@@ -2507,8 +2507,8 @@ pub(super) fn duplicate_fd_at_or_above(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review dup object-identity propagation.
-pub(super) fn duplicate_fd(
-    state: &mut LoadedStaticElf,
+pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     raw_old_fd: u64,
     raw_new_fd: Option<u64>,
     raw_flags: u64,
@@ -2706,9 +2706,9 @@ pub(super) fn duplicate_fd(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#54): Confirm guest-fd ownership and pipe2 flag boundaries.
 // TODO-HUMAN-REVIEW(PR-136): Review pipe object-identity allocation and cleanup.
-pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     address: u64,
     raw_flags: u64,
 ) -> i64 {
@@ -2741,9 +2741,9 @@ pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-205): Review paired guest-descriptor rollback and identity cleanup.
-pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     address: u64,
     files: [std::fs::File; 2],
     close_on_exec: bool,
@@ -2787,7 +2787,7 @@ pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
     0
 }
 
-fn remove_inserted_file(state: &mut LoadedStaticElf, fd: libc::c_int) {
+fn remove_inserted_file<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: libc::c_int) {
     let retired = state.remove_file(fd);
     state.file_retirement.retire(retired);
     cleanup_fd_object_inodes(state);

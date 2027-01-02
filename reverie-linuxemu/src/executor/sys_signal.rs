@@ -2762,9 +2762,9 @@ impl ElfExecutor {
     }
 }
 
-pub(super) fn rt_sigaction<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn rt_sigaction<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let transaction = state.signal_transaction.clone();
@@ -2880,9 +2880,9 @@ fn prospective_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
     Ok(Some(next))
 }
 
-pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let transaction = state.signal_transaction.clone();
@@ -2900,9 +2900,9 @@ pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-543): Review shared/thread pending masks and bounded copyout.
-pub(super) fn rt_sigpending<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn rt_sigpending<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if args[1] > KERNEL_SIGSET_SIZE as u64 {
@@ -2961,8 +2961,8 @@ pub enum SignalDisposition {
 /// Tool permits takes it. Same-process thread-directed signals use the named
 /// receiver's private queue and return boundary.
 // TODO-HUMAN-REVIEW(#95): Review self-signal termination and the default-disposition table.
-pub(super) fn kill_signal(
-    state: &mut LoadedStaticElf,
+pub(super) fn kill_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> SyscallAction {
@@ -3014,7 +3014,7 @@ impl SignalRefusal {
 /// Whether the Tool selects the thread that takes a signal a guest sends to
 /// another process, or to its own process while that has another thread
 /// (`ProcessSignalRegistry::cross_process_signals`).
-fn cross_process_signals(state: &LoadedStaticElf) -> bool {
+fn cross_process_signals<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
     state
         .children
         .registry()
@@ -3114,9 +3114,9 @@ fn copy_siginfo_from_user<M: GuestMemoryAccess<Error = crate::Error>>(
 /// (`EPERM`). Every delivery `kill_signal` refuses (real-time queues,
 /// `SIGCHLD`, stop signals, and another process unless the Tool asked for it)
 /// stays refused.
-pub(super) fn sigqueueinfo<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn sigqueueinfo<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> SyscallAction {
@@ -3215,9 +3215,9 @@ enum PidfdTarget {
 }
 
 /// The caller's own process, which its live task names.
-fn own_process(
+fn own_process<S: reverie::provider::AddressSpaceOwner>(
     lifecycle: &crate::elf::TaskLifecycleTable,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
 ) -> Option<reverie::SignalProcessId> {
     let task = lifecycle.get(state.tid)?;
     Some(reverie::SignalProcessId {
@@ -3269,9 +3269,9 @@ pub(super) fn host_pidfd(fd: RawFd) -> bool {
 ///    been reaped drops the signal and answers 0. A live target takes the
 ///    send `kill` (thread-group scope) or `tgkill` (thread scope) makes, with
 ///    its refusals, signal 0 included.
-pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> SyscallAction {
     let mut refusal = None;
@@ -3280,9 +3280,9 @@ pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>>(
     action
 }
 
-fn pidfd_send<M: GuestMemoryAccess<Error = crate::Error>>(
+fn pidfd_send<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
     refusal: &mut Option<&'static str>,
 ) -> SyscallAction {
@@ -3435,8 +3435,8 @@ fn pidfd_send<M: GuestMemoryAccess<Error = crate::Error>>(
 
 /// `kill_signal`, delivering `info` when given instead of the record `kill`
 /// or `tgkill` builds.
-fn send_signal(
-    state: &mut LoadedStaticElf,
+fn send_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
     info: Option<[u8; SIGINFO_SIZE]>,
@@ -3718,8 +3718,8 @@ fn finish_send(decided: DecidedSend, refusal: &mut Option<&'static str>) -> Sysc
 /// `destination`. Its siginfo is the caller's (`info`), or the one Linux's
 /// `prepare_kill_siginfo` builds: `SI_USER` for the process, `SI_TKILL` for
 /// one of its threads, with the sender's thread group id and the run's fixed uid.
-fn decide_other_process_signal(
-    state: &LoadedStaticElf,
+fn decide_other_process_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     destination: SignalDestination,
     signal: libc::c_int,
     info: Option<[u8; SIGINFO_SIZE]>,
@@ -3764,8 +3764,8 @@ fn decide_other_process_signal(
 /// [`decide_thread_signal`] and [`finish_send`], for a caller that holds no
 /// transaction.
 #[cfg(test)]
-pub(super) fn send_thread_signal(
-    state: &LoadedStaticElf,
+pub(super) fn send_thread_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     tgid: Option<libc::pid_t>,
     target: libc::pid_t,
     signal: libc::c_int,
@@ -3780,8 +3780,8 @@ pub(super) fn send_thread_signal(
 /// queue. The lifecycle lock binds publication to the live task incarnation;
 /// process dispositions and the receiver mask are then inspected in that order.
 /// A receiver in another process is left for [`finish_send`].
-fn decide_thread_signal(
-    state: &LoadedStaticElf,
+fn decide_thread_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     tgid: Option<libc::pid_t>,
     target: libc::pid_t,
     signal: libc::c_int,
@@ -3997,7 +3997,7 @@ pub(crate) fn flush_for_generation(
 /// [`flush_for_generation`] for a signal the caller sends to its own process,
 /// then the refresh of the signalfd keepers it changed. The caller holds its
 /// process's transaction.
-fn flush_for_own_process(state: &LoadedStaticElf, signal: libc::c_int) -> Result<(), i64> {
+fn flush_for_own_process<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, signal: libc::c_int) -> Result<(), i64> {
     let flushed = {
         let lifecycle = state
             .task_lifecycle
@@ -4022,14 +4022,14 @@ fn flush_for_own_process(state: &LoadedStaticElf, signal: libc::c_int) -> Result
 /// Refreshes the keepers of the caller's process's signalfds that cover a
 /// signal in `changed`, which left its shared queue. The caller holds its
 /// process's transaction and none of its signal locks.
-fn refresh_signalfd_keepers(state: &LoadedStaticElf, changed: &[libc::c_int]) -> Result<(), i64> {
+fn refresh_signalfd_keepers<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, changed: &[libc::c_int]) -> Result<(), i64> {
     for &signal in changed {
         refresh_signalfd_readiness_from_carriers_locked(state, Some(signal))?;
     }
     Ok(())
 }
 
-pub(super) fn process_dumpable(state: &LoadedStaticElf) -> bool {
+pub(super) fn process_dumpable<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
     state
         .task_lifecycle
         .lock()
@@ -4040,8 +4040,8 @@ pub(super) fn process_dumpable(state: &LoadedStaticElf) -> bool {
 
 /// The status of a death by `signal`, whose core flag says whether Linux
 /// would write a core for it (`crate::core_dump::guest_writes_core`).
-pub(super) fn terminating_signal_status_for(
-    state: &LoadedStaticElf,
+pub(super) fn terminating_signal_status_for<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     signal: libc::c_int,
     dumpable: bool,
 ) -> Option<ExitStatus> {
@@ -4078,8 +4078,8 @@ pub(super) fn installed_signal_action<S: reverie::provider::AddressSpaceOwner>(
         .copied()
 }
 
-pub(super) fn signal_disposition(
-    state: &LoadedStaticElf,
+pub(super) fn signal_disposition<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     signal: libc::c_int,
 ) -> SignalDisposition {
     signal_disposition_with_action(installed_signal_action(state, signal), signal)
@@ -4121,13 +4121,13 @@ pub(super) fn default_signal_disposition(signal: libc::c_int) -> SignalDispositi
 }
 
 /// Reports whether `signal` is currently blocked by the guest's signal mask.
-fn signal_is_blocked(state: &LoadedStaticElf, signal: libc::c_int) -> bool {
+fn signal_is_blocked<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, signal: libc::c_int) -> bool {
     state.thread_signals.lock().blocked.contains(signal)
 }
 
-pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     current_user_stack_pointer: Option<u64>,
     args: &[u64; 6],
 ) -> i64 {
@@ -4182,9 +4182,9 @@ pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>>(
 /// `EAGAIN` for an empty zero-timeout wait). Selection within each pending
 /// domain is deterministic.
 // TODO-HUMAN-REVIEW(rrnewton/reverie#315): Review virtual rt_sigtimedwait dequeue semantics.
-pub(super) fn rt_sigtimedwait<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn rt_sigtimedwait<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let transaction = state.signal_transaction.clone();
@@ -4250,8 +4250,8 @@ pub(super) enum TemporaryMaskSignal {
 /// Classifies the pending signals eligible under `mask` without dequeuing
 /// any. The caller holds `signal_transaction`. Lock order is process before
 /// thread, as at the ordinary return-to-user boundary.
-pub(super) fn temporary_mask_signal(
-    state: &LoadedStaticElf,
+pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     mask: KernelSigset,
 ) -> TemporaryMaskSignal {
     let mut eligible = {
@@ -4289,7 +4289,7 @@ pub(super) fn temporary_mask_signal(
 /// Installs `mask` as the thread's mask for a delivery at the coming return
 /// boundary and saves the thread's own mask for the signal frame (Linux's
 /// `set_restore_sigmask`). The caller holds `signal_transaction`.
-pub(super) fn install_temporary_mask_for_delivery(state: &LoadedStaticElf, mut mask: KernelSigset) {
+pub(super) fn install_temporary_mask_for_delivery<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, mut mask: KernelSigset) {
     mask.clear_unmaskable();
     let mut thread_signals = state.thread_signals.lock();
     if thread_signals.saved_sigmask.is_none() {
@@ -4315,9 +4315,9 @@ pub(super) fn install_temporary_mask_for_delivery(state: &LoadedStaticElf, mut m
 /// so that form stays refused (ENOSYS) rather than parking the vCPU outside
 /// the schedule.
 // TODO-HUMAN-REVIEW(PR-1014)
-pub(super) fn rt_sigsuspend<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn rt_sigsuspend<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if args[1] != KERNEL_SIGSET_SIZE as u64 {

@@ -96,8 +96,8 @@ pub(super) fn refuse_blocking_inotify_read(
 /// descriptors that are no inotify instance. An anonymous inode is the only
 /// kind that can be one, so other descriptors pay only the file type the
 /// entry already records.
-pub(super) fn blocking_inotify_vectored_read(
-    state: &LoadedStaticElf,
+pub(super) fn blocking_inotify_vectored_read<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> Option<crate::Error> {
@@ -154,7 +154,7 @@ pub(super) fn inotify_fionread<M: GuestMemoryAccess<Error = crate::Error>>(
     0
 }
 
-pub(super) fn inotify_init1(state: &mut LoadedStaticElf, raw_flags: u64) -> i64 {
+pub(super) fn inotify_init1<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, raw_flags: u64) -> i64 {
     // SYSCALL_DEFINE1(inotify_init1, int, flags) consumes the low int word.
     let flags = raw_flags as libc::c_int;
     if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
@@ -193,9 +193,9 @@ fn inotify_add_watch_preflight(host_fd: RawFd, mask: u32, valid: libc::c_int) ->
     }
 }
 
-pub(super) fn inotify_add_watch<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn inotify_add_watch<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let guest_fd = args[0] as libc::c_int;
@@ -247,7 +247,7 @@ pub(super) fn inotify_add_watch<M: GuestMemoryAccess<Error = crate::Error>>(
     }
 }
 
-pub(super) fn inotify_rm_watch(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn inotify_rm_watch<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };

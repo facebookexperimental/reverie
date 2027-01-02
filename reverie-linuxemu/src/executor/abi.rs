@@ -42,7 +42,7 @@ pub(super) fn guest_nofile_limit() -> libc::c_int {
 /// seeded from the launcher's and changed by its own calls, so a
 /// lowered NOFILE really stops allocations. With a tool above it the
 /// host's limit stays the bound, exactly as before.
-pub(super) fn state_nofile_limit(state: &LoadedStaticElf) -> libc::c_int {
+pub(super) fn state_nofile_limit<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> libc::c_int {
     if state.extension_table.identity().is_none() {
         return guest_nofile_limit();
     }

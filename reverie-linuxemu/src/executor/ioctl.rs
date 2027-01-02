@@ -11,9 +11,12 @@
 use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn ioctl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
     output: Option<&CapturedOutput>,
 ) -> i64 {
@@ -263,8 +266,8 @@ pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
     }
 }
 
-fn ficlone(
-    state: &LoadedStaticElf,
+fn ficlone<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     dest_host: RawFd,
     argument: u64,
@@ -286,9 +289,9 @@ fn ficlone(
     zero_or_errno(crate::r#unsafe::host_ficlone(dest_host, source_host))
 }
 
-fn fionbio<M: GuestMemoryAccess<Error = crate::Error>>(
+fn fionbio<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     host_fd: RawFd,
     address: u64,
@@ -366,9 +369,9 @@ const KERNEL_TERMIOS2_SIZE: usize = 44;
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-332): Review forwarding fixed-size terminal-query
 // ioctls to the real host descriptor.
-fn forward_terminal_ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
+fn forward_terminal_ioctl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_fd: i32,
     request: libc::c_ulong,
     out_addr: u64,
@@ -452,7 +455,7 @@ pub(super) fn terminal_device(mode: libc::mode_t, rdev: libc::dev_t) -> bool {
 
 /// Whether the guest descriptor is one of our own ptys. An inherited
 /// terminal gets the named refusal, and anything else gets ENOTTY.
-fn own_pty(state: &LoadedStaticElf, guest_fd: i32) -> Result<(), i64> {
+fn own_pty<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, guest_fd: i32) -> Result<(), i64> {
     if state.host_ptys.contains_key(&guest_fd) {
         return Ok(());
     }
@@ -472,9 +475,9 @@ fn own_pty(state: &LoadedStaticElf, guest_fd: i32) -> Result<(), i64> {
 /// kernel's errno ahead of any fault in the guest's buffer. Within
 /// terminals only the master check is kept ahead of the copy, as the pty
 /// ioctl itself does it; other command-specific orders aren't claimed.
-fn forward_terminal_input<M: GuestMemoryAccess<Error = crate::Error>>(
+fn forward_terminal_input<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_fd: i32,
     request: libc::c_ulong,
     in_addr: u64,
@@ -511,7 +514,7 @@ fn forward_terminal_input<M: GuestMemoryAccess<Error = crate::Error>>(
 /// refused by name before the kernel is asked. Silently adding the flag
 /// would instead lie to a guest that can observe the difference. A slave
 /// answers EIO, as the kernel does.
-fn open_pty_peer(state: &mut LoadedStaticElf, guest_fd: i32, flags: u64) -> i64 {
+fn open_pty_peer<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, guest_fd: i32, flags: u64) -> i64 {
     if let Err(error) = own_pty(state, guest_fd) {
         return error;
     }

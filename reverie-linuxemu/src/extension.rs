@@ -558,9 +558,9 @@ pub struct ExtensionCtx<'a> {
 }
 
 impl<'a> ExtensionCtx<'a> {
-    pub(crate) fn new(
+    pub(crate) fn new<S: reverie::provider::AddressSpaceOwner>(
         memory: &'a GuestMemory,
-        state: &'a mut LoadedStaticElf,
+        state: &'a mut LoadedStaticElf<S>,
         slot: ExtensionSlotId,
         number: u64,
         args: [u64; 6],
@@ -886,9 +886,9 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 /// Answers `number` from `state`'s extension table, or `None` when
 /// no extension registered it. Called only from the core dispatch's
 /// default arm, so a core arm always wins over an extension.
-pub(crate) fn execute_extension_syscall(
+pub(crate) fn execute_extension_syscall<S: reverie::provider::AddressSpaceOwner>(
     memory: &GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
 ) -> Option<ExtensionOutcome> {
@@ -1015,7 +1015,7 @@ mod tests {
         Arc::new(builder.build())
     }
 
-    fn slot_value(state: &LoadedStaticElf) -> i64 {
+    fn slot_value<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> i64 {
         state.extensions[0]
             .as_deref()
             .expect("slot is populated")
@@ -1025,7 +1025,7 @@ mod tests {
             .value
     }
 
-    fn set_slot_value(state: &mut LoadedStaticElf, value: i64) {
+    fn set_slot_value<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, value: i64) {
         state.extensions[0]
             .as_deref_mut()
             .expect("slot is populated")

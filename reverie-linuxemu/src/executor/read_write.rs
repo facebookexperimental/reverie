@@ -177,8 +177,8 @@ pub(super) struct ResolvedExecutable {
 /// load names it by that path); a program open for writing is not refused
 /// with ETXTBSY (the image is read, not executed by the host); and the
 /// execute check is this process's (`check_executable_regular_file`).
-pub(super) fn read_executable_file(
-    state: &LoadedStaticElf,
+pub(super) fn read_executable_file<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: &std::path::Path,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
 ) -> Result<ResolvedExecutable, i64> {
@@ -189,8 +189,8 @@ pub(super) fn read_executable_file(
 }
 
 /// [`read_executable_file`] for a `path` whose lookup is already known.
-fn read_executable_lookup(
-    state: &LoadedStaticElf,
+fn read_executable_lookup<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: &std::path::Path,
     lookup: ExecLookup,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
@@ -229,7 +229,7 @@ enum ExecBase {
 impl ExecBase {
     /// The descriptor a lookup below this base starts from; `None` for the
     /// root, which a lookup reaches by an absolute path.
-    fn host_dirfd(&self, state: &LoadedStaticElf) -> Option<RawFd> {
+    fn host_dirfd<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> Option<RawFd> {
         match self {
             Self::Root => None,
             Self::Cwd => Some(state.fs_context.cwd_fd.as_raw_fd()),
@@ -283,7 +283,7 @@ struct ExecLookup {
 /// follow_dotdot). That holds while the guest's root is this process's root;
 /// an emulated chroot or pivot_root would have to make these lookups with
 /// RESOLVE_IN_ROOT from the guest's root.
-fn exec_lookup(state: &LoadedStaticElf, path: &[u8]) -> Result<ExecLookup, i64> {
+fn exec_lookup<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> Result<ExecLookup, i64> {
     let (mut base, mut rest) = if path.starts_with(b"/") {
         (ExecBase::Root, exec_strip_leading_slashes(path).to_vec())
     } else {
@@ -403,7 +403,7 @@ fn exec_join(base_path: &[u8], rest: &[u8]) -> Vec<u8> {
 /// `None` for one that has been removed, or whose path is too long to read
 /// (ENAMETOOLONG). Neither can spell an fd link or the exe link, so a segment
 /// below either is only looked up physically.
-fn exec_base_path(state: &LoadedStaticElf, base: &ExecBase) -> Result<Option<Vec<u8>>, i64> {
+fn exec_base_path<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, base: &ExecBase) -> Result<Option<Vec<u8>>, i64> {
     let Some(host_dirfd) = base.host_dirfd(state) else {
         return Ok(Some(b"/".to_vec()));
     };
@@ -421,8 +421,8 @@ fn exec_base_path(state: &LoadedStaticElf, base: &ExecBase) -> Result<Option<Vec
 
 /// An O_PATH handle on `path` below `base`, looked up without following a
 /// magic link and checked as every guest lookup is (`open_host_metadata_path`).
-fn open_exec_component(
-    state: &LoadedStaticElf,
+fn open_exec_component<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     base: &ExecBase,
     path: &[u8],
 ) -> Result<std::fs::File, i64> {
@@ -437,8 +437,8 @@ fn open_exec_component(
 
 /// Opens `path` for an exec in the guest's view, as [`read_executable_file`]
 /// describes, and returns the O_PATH handle that pins the file found.
-fn open_exec_path(
-    state: &LoadedStaticElf,
+fn open_exec_path<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: &std::path::Path,
     opening: &str,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
@@ -450,8 +450,8 @@ fn open_exec_path(
 
 /// Opens the file `lookup` names for an exec ([`open_exec_path`]), once:
 /// the handle returned is the file the exec checks and reads.
-fn open_exec_lookup(
-    state: &LoadedStaticElf,
+fn open_exec_lookup<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     lookup: ExecLookup,
     opening: &str,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
@@ -591,8 +591,8 @@ fn read_opened_exec_file(
 /// through a descriptor opened for reading); a spelling through a descriptor
 /// link, `/proc/self/exe`, `/proc/self/root` or `/proc/self/cwd` that this
 /// resolution does not recognize is refused (ELOOP, ENOENT or EACCES).
-pub(super) fn read_exec_interpreter(
-    state: &LoadedStaticElf,
+pub(super) fn read_exec_interpreter<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: &str,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
 ) -> Result<crate::elf::ExecInterpreter, i64> {
@@ -619,8 +619,8 @@ pub(super) fn read_exec_interpreter(
 /// a host resource this process ran out of. An exec of the caller's own
 /// `/proc/self/exe` runs the image the caller was loaded from, which this
 /// copies into a buffer allocated fallibly: it is as large as that image.
-pub(super) fn resolve_guest_exec_image(
-    state: &LoadedStaticElf,
+pub(super) fn resolve_guest_exec_image<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     path: Vec<u8>,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
 ) -> Result<ResolvedExecutable, i64> {
@@ -779,9 +779,9 @@ fn read_capability_probe(file: &std::fs::File) -> Result<(), i64> {
     }
 }
 
-pub(super) fn write<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn write<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
     output: Option<&mut CapturedOutput>,
 ) -> i64 {
@@ -964,8 +964,8 @@ fn stage_guest_write<M: GuestMemoryAccess<Error = crate::Error>>(
 /// pipe is still private to the guest: neither end exported, nor reopened
 /// through /proc/self/fd. Once one has been, a host fasync owner can make a
 /// complete write raise SIGPIPE.
-pub(super) fn private_pipe_owner(
-    state: &LoadedStaticElf,
+pub(super) fn private_pipe_owner<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
 ) -> Option<&Arc<pipe_owner::PipeOwner>> {
     state
@@ -981,14 +981,14 @@ pub(super) fn private_pipe_owner(
 /// write `suppress_host_sigpipe_reporting` contained; this queues the guest's
 /// copy for its next return to user, then returns the write's result.
 // TODO-HUMAN-REVIEW(PR-1018): Review guest SIGPIPE synthesis.
-fn with_guest_sigpipe(state: &LoadedStaticElf, result: i64, sigpipe: bool) -> i64 {
+fn with_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, result: i64, sigpipe: bool) -> i64 {
     if sigpipe && let Err(error) = raise_guest_sigpipe(state) {
         return error;
     }
     result
 }
 
-pub(super) fn raise_guest_sigpipe(state: &LoadedStaticElf) -> Result<(), i64> {
+pub(super) fn raise_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Result<(), i64> {
     let signal = libc::SIGPIPE;
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -1455,9 +1455,9 @@ pub(super) fn host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpac
 /// (`receive_discarding_rights`), whatever is in flight when it starts: a
 /// read can wait for a message that another process sends meanwhile
 /// (`is_unix_socket`).
-fn guest_host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+fn guest_host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     fd: RawFd,
     address: u64,
     length: usize,
@@ -1543,9 +1543,9 @@ impl Drop for ReadEndpoint<'_> {
     }
 }
 
-pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     terminal_read: Option<(
         &mut crate::terminal_read::ReadContext,
@@ -1700,9 +1700,9 @@ pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
     ))
 }
 
-pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if (args[3] as libc::off_t) < 0 {
@@ -1785,9 +1785,9 @@ pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
     }
 }
 
-pub(super) fn pwrite64<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn pwrite64<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if (args[3] as libc::off_t) < 0 {
@@ -2364,8 +2364,8 @@ fn invoke_vectored_write_reporting(
     })
 }
 
-fn invoke_vectored_read(
-    state: &LoadedStaticElf,
+fn invoke_vectored_read<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     number: libc::c_long,
     host_fd: RawFd,
     host_iovecs: &mut [libc::iovec],
@@ -2466,9 +2466,9 @@ fn capture_vectored_write<M: GuestMemoryAccess<Error = crate::Error>>(
 // mediation, including aggregate host calls, bounded staging, virtual signalfd
 // routing, direct-I/O alignment, partial guest-memory faults, captured output,
 // and SIGPIPE containment.
-pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
     number: libc::c_long,
     output: Option<&mut CapturedOutput>,
@@ -2653,9 +2653,9 @@ pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>>(
     staged_vectored_transfer(memory, state, number, host_fd, &guest_iovecs, args, reading)
 }
 
-fn staged_vectored_transfer<M: GuestMemoryAccess<Error = crate::Error>>(
+fn staged_vectored_transfer<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     number: libc::c_long,
     host_fd: RawFd,
     guest_iovecs: &[GuestIoVec],
@@ -2884,8 +2884,8 @@ fn is_regular_host_file(file: &std::fs::File) -> Result<bool, i64> {
     Ok(file_mode(file)? & libc::S_IFMT == libc::S_IFREG)
 }
 
-fn resolve_sendfile_input(
-    state: &LoadedStaticElf,
+fn resolve_sendfile_input<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     in_fd: libc::c_int,
 ) -> Result<&std::fs::File, i64> {
     // A live unsupported endpoint takes the mediated fallback. A descriptor
@@ -2935,8 +2935,8 @@ fn validate_sendfile_range(offset: libc::off_t, count: u64) -> Result<(), i64> {
 // An unusable output still follows input access, explicit-offset seekability,
 // and range errors on Linux. Check only these rejection conditions; unsupported
 // inputs never reach a host transfer, and procfs keeps its mediated boundary.
-fn validate_sendfile_rejected_input(
-    state: &LoadedStaticElf,
+fn validate_sendfile_rejected_input<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     in_fd: libc::c_int,
     offset: Option<libc::off_t>,
     count: u64,
@@ -2993,9 +2993,9 @@ fn validate_sendfile_rejected_input(
 // read-back. After preceding pointer, access, offset and output errors, procfs
 // and non-regular/non-memfd inputs retain the ENOSYS mediated fallback rather
 // than forwarding an unsupported transfer to the host.
-pub(super) fn sendfile<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn sendfile<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     output: Option<&mut CapturedOutput>,
 ) -> i64 {

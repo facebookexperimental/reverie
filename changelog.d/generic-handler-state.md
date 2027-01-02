@@ -1,0 +1,1 @@
+- Several LinuxEmu handler groups now accept loaded state for any address-space owner.

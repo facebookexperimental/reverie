@@ -138,9 +138,12 @@ fn owner_pointer_valid(address: u64) -> bool {
 /// https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/fs/fcntl.c
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-910): Review creator-incarnation and permanent shared pipe guards.
-pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn fcntl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_fd: i32,
     host_fd: RawFd,
     command: i32,

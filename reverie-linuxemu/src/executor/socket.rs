@@ -12,7 +12,7 @@ use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 // TODO-HUMAN-REVIEW(PR-213): Review host-backed AF_INET socket creation.
-pub(super) fn socket(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn socket<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let domain = args[0] as libc::c_int;
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-235): Review host-backed AF_INET6 socket creation.
@@ -59,8 +59,8 @@ pub(super) fn socket(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(kvm-socket-parity): Review captured-pipe and O_PATH precedence.
-pub(super) fn captured_output_socket_error(
-    state: &LoadedStaticElf,
+pub(super) fn captured_output_socket_error<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
     capture_output: bool,
@@ -172,9 +172,9 @@ fn ensure_host_socket(host_fd: RawFd) -> Result<(), i64> {
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded guest socket-option translation.
-pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
@@ -214,9 +214,9 @@ pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
-pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let guest_fd = args[0] as libc::c_int;
@@ -401,9 +401,9 @@ pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded host-backed AF_INET bind translation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX bind translation.
-pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
@@ -446,7 +446,7 @@ pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review host-backed listen translation.
-pub(super) fn listen(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -456,9 +456,9 @@ pub(super) fn listen(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded getsockname copyback semantics.
-pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     socket_name(memory, state, args, SocketNameOperation::Local)
@@ -466,9 +466,9 @@ pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(kvm-socket-parity): Review peer-name error and copyout ordering.
-pub(super) fn getpeername<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn getpeername<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     socket_name(memory, state, args, SocketNameOperation::Peer)
@@ -480,9 +480,9 @@ pub(super) enum SocketNameOperation {
     Peer,
 }
 
-fn socket_name<M: GuestMemoryAccess<Error = crate::Error>>(
+fn socket_name<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     operation: SocketNameOperation,
 ) -> i64 {
@@ -568,9 +568,9 @@ fn socket_name<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review blocking accept outside the shared descriptor-table lock.
-pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     flags: libc::c_int,
 ) -> Result<std::fs::File, i64> {
@@ -648,9 +648,9 @@ pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review socketpair descriptor ownership.
-pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let domain = args[0] as libc::c_int;
@@ -750,7 +750,7 @@ pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>>(
 /// objects `ends`, each with its own identity and its peer's
 /// (`sends_into_the_run`), and forgets the ends that no guest holds any
 /// longer.
-fn record_socket_pair(state: &LoadedStaticElf, ends: [(libc::dev_t, libc::ino_t); 2]) {
+fn record_socket_pair<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, ends: [(libc::dev_t, libc::ino_t); 2]) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -847,8 +847,8 @@ pub(super) struct RouteReliance {
 impl RouteReliance {
     /// Takes a reliance on the route of the socket at host object `socket`,
     /// under `table`, the lock of `state`'s identity table, held.
-    pub(super) fn take(
-        state: &LoadedStaticElf,
+    pub(super) fn take<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
         table: &mut crate::elf::GuestFileIdentityTable,
         socket: (libc::dev_t, libc::ino_t),
     ) -> Self {
@@ -894,7 +894,7 @@ impl Drop for RouteReliance {
 /// connect is then refused by name before any effect (`CONNECT_REFUSAL`).
 /// A stream or seqpacket socket pair's ends stay connected to each other:
 /// Linux refuses their connect.
-fn forget_pair_before_connect(state: &mut LoadedStaticElf, fd: RawFd) -> Result<(), i64> {
+fn forget_pair_before_connect<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: RawFd) -> Result<(), i64> {
     if !is_datagram_socket(fd) {
         return Ok(());
     }
@@ -933,8 +933,8 @@ fn forget_pair_before_connect(state: &mut LoadedStaticElf, fd: RawFd) -> Result<
 /// (`register_epoll_transfer`). A send that reserved first is in flight here,
 /// and one that comes after finds its pair forgotten. A message into the run
 /// relies on its route until its host send ends (`route`).
-fn admit_socket_export(
-    state: &LoadedStaticElf,
+fn admit_socket_export<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     sender: Option<(libc::dev_t, libc::ino_t)>,
     route: &mut Option<RouteReliance>,
 ) -> Result<(), OutgoingRightRefusal> {
@@ -960,9 +960,9 @@ fn admit_socket_export(
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX connect translation.
 // TODO-HUMAN-REVIEW(PR-349): Review host-backed AF_INET/AF_INET6 connect translation.
-pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
@@ -1025,7 +1025,7 @@ pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review host-backed AF_UNIX shutdown semantics.
-pub(super) fn shutdown(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -1039,9 +1039,9 @@ pub(super) fn shutdown(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded guest sendto translation and SIGPIPE suppression.
-pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Ok(fd) = libc::c_int::try_from(args[0]) else {
@@ -1101,9 +1101,9 @@ pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded recvfrom buffer and peer-address copyback semantics.
-pub(super) fn recvfrom<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn recvfrom<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Ok(fd) = libc::c_int::try_from(args[0]) else {
@@ -1452,8 +1452,8 @@ pub(super) fn prune_description_transfers(
 /// route check and the record are one critical section, and the send
 /// relies on the route until its host send ends, exactly as an epoll
 /// right does.
-pub(super) fn register_description_transfer(
-    state: &LoadedStaticElf,
+pub(super) fn register_description_transfer<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     host_fd: RawFd,
     socket: RawFd,
@@ -1549,8 +1549,8 @@ fn take_description_transfer(
 /// The description a received host descriptor names, if a send in
 /// the run recorded it. A peek leaves the right queued, so only a
 /// consuming receive takes it.
-pub(super) fn received_description(
-    state: &LoadedStaticElf,
+pub(super) fn received_description<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
     peek: bool,
     receiver: crate::elf::HostObject,
@@ -1574,8 +1574,8 @@ pub(super) fn received_description(
 
 /// Takes back one right of each description in `descriptions`, whose
 /// send queued nothing.
-pub(super) fn release_description_transfers(
-    state: &LoadedStaticElf,
+pub(super) fn release_description_transfers<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     descriptions: &[RecordedDescription],
 ) {
     let mut _released = Vec::new();
@@ -1595,8 +1595,8 @@ pub(super) fn release_description_transfers(
 
 /// Takes back the recorded rights among `files`, which a receive got
 /// from the host and drops. A peek leaves them queued.
-pub(super) fn release_dropped_description_transfers(
-    state: &LoadedStaticElf,
+pub(super) fn release_dropped_description_transfers<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     files: &[&std::fs::File],
     peek: bool,
     receiver: crate::elf::HostObject,
@@ -1649,7 +1649,7 @@ impl RightTransfers {
     }
 
     /// Takes the rights back, as the host queued none of them.
-    pub(super) fn release(&self, state: &LoadedStaticElf) {
+    pub(super) fn release<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) {
         release_proc_transfers(state, &self.proc);
         release_epoll_transfers(state, &self.epolls);
         release_description_transfers(state, &self.descriptions);
@@ -1660,9 +1660,9 @@ impl RightTransfers {
 /// `socket` sends to its peer, or which a message that names its own
 /// destination carries, for `socket` -1. The caller releases them if the
 /// host does not queue the message, and keeps them until its host send ends.
-pub(super) fn translate_outgoing_control(
+pub(super) fn translate_outgoing_control<S: reverie::provider::AddressSpaceOwner>(
     control: &mut [u8],
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     socket: RawFd,
 ) -> Result<RightTransfers, i64> {
     let mut transfers = RightTransfers::default();
@@ -1674,9 +1674,9 @@ pub(super) fn translate_outgoing_control(
     Ok(transfers)
 }
 
-pub(super) fn translate_outgoing_rights(
+pub(super) fn translate_outgoing_rights<S: reverie::provider::AddressSpaceOwner>(
     control: &mut [u8],
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     transfers: &mut RightTransfers,
     socket: RawFd,
 ) -> Result<(), i64> {
@@ -1721,8 +1721,8 @@ impl From<i64> for OutgoingRightRefusal {
 /// Records a right's description beside any fact record its kind
 /// keeps. On a host that can't compare, the right keeps its facts
 /// and loses only identity.
-fn record_description(
-    state: &LoadedStaticElf,
+fn record_description<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     host_fd: RawFd,
     socket: RawFd,
@@ -1742,9 +1742,9 @@ fn record_description(
 /// `exported`, for its export marks ([`mark_exported_rights`]), which wait
 /// until every right is checked. A message with a Unix socket among its
 /// rights is admitted last (`admit_socket_export`).
-fn check_outgoing_rights(
+fn check_outgoing_rights<S: reverie::provider::AddressSpaceOwner>(
     control: &mut [u8],
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     transfers: &mut RightTransfers,
     exported: &mut Vec<libc::c_int>,
     socket: RawFd,
@@ -1836,7 +1836,7 @@ fn check_outgoing_rights(
 /// Marks each of the guest descriptors `exported` as exported, before host
 /// sendmsg: a pipe's owner record, and the provenance of a native poll
 /// description.
-fn mark_exported_rights(state: &LoadedStaticElf, exported: &[libc::c_int]) -> Result<(), i64> {
+fn mark_exported_rights<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, exported: &[libc::c_int]) -> Result<(), i64> {
     for &guest_fd in exported {
         if let Some(owner) = state.pipe_owner(guest_fd) {
             owner.before_export()?;
@@ -1999,8 +1999,8 @@ pub(super) fn sanitize_received_control(control: &[u8]) -> Result<SanitizedRecei
 }
 
 #[cfg(test)]
-pub(super) fn available_guest_fds_with_limit(
-    state: &LoadedStaticElf,
+pub(super) fn available_guest_fds_with_limit<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     count: usize,
     limit: libc::c_int,
 ) -> Result<Vec<libc::c_int>, i64> {
@@ -2013,8 +2013,8 @@ pub(super) fn available_guest_fds_with_limit(
 }
 
 /// The lowest free guest descriptor numbers under `limit`, at most `count`.
-pub(super) fn available_guest_fds_up_to(
-    state: &LoadedStaticElf,
+pub(super) fn available_guest_fds_up_to<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     count: usize,
     limit: libc::c_int,
 ) -> Vec<libc::c_int> {
@@ -2300,8 +2300,8 @@ pub(super) fn take_run_failure() -> Option<crate::Error> {
 /// than Linux gives it. The rights the receive did get, in `control`, are
 /// released and closed (`release_dropped_rights`). Returns what
 /// `end_run_for_descriptors` returns.
-fn end_run_for_lost_rights(
-    state: &LoadedStaticElf,
+fn end_run_for_lost_rights<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: RawFd,
     control: &[u8],
     peek: bool,
@@ -2330,7 +2330,7 @@ std::thread_local! {
 /// epoll set (`epoll_rights_in_flight_in`) or a process proc description
 /// (`proc_rights_in_flight_in`) sent in the run, whose record only a receive
 /// that sees the right can release.
-fn tracked_rights_in_flight(state: &LoadedStaticElf) -> bool {
+fn tracked_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
     let table = state
         .file_identity_table
         .lock()
@@ -2355,8 +2355,8 @@ fn tracked_rights_in_flight(state: &LoadedStaticElf) -> bool {
 /// (`end_run_for_unseen_right_discard`). A peek takes nothing, a buffer that
 /// is all writable or empty faults nothing, and with no tracked right in
 /// flight, the receive runs as Linux's does.
-pub(super) fn refuse_unwritable_record_buffer(
-    state: &LoadedStaticElf,
+pub(super) fn refuse_unwritable_record_buffer<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     at_risk: bool,
 ) -> Option<i64> {
     (at_risk && tracked_rights_in_flight(state)).then(|| {
@@ -2374,8 +2374,8 @@ pub(super) fn refuse_unwritable_record_buffer(
 /// (`crate::Error::UnseenRightDiscard`, `end_run`). Returns `error` for the
 /// caller to return meanwhile, or nothing if no tracked right is in flight:
 /// the fault, the host kernel's, is then Linux's.
-fn end_run_for_unseen_right_discard(
-    state: &LoadedStaticElf,
+fn end_run_for_unseen_right_discard<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     at_risk: bool,
     error: &std::io::Error,
 ) -> Option<std::io::Error> {
@@ -2423,8 +2423,8 @@ std::thread_local! {
 /// consuming receive of a record (`receives_records`) into a buffer that is
 /// not all writable (`unwritable`) may be refused, or end the run
 /// (`refuse_unwritable_record_buffer`).
-pub(super) fn receive_discarding_rights(
-    state: &LoadedStaticElf,
+pub(super) fn receive_discarding_rights<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: RawFd,
     iovecs: &mut [libc::iovec],
     flags: libc::c_int,
@@ -2479,8 +2479,8 @@ pub(super) fn receive_discarding_rights(
 /// Takes back the rights in flight among `files`, which a receive got from
 /// the host and drops: procfs descriptions and epolls. A peek leaves them
 /// queued, so in flight.
-pub(super) fn release_dropped_rights<'a>(
-    state: &LoadedStaticElf,
+pub(super) fn release_dropped_rights<'a, S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     files: impl IntoIterator<Item = &'a std::fs::File>,
     peek: bool,
     recorded: Option<crate::elf::HostObject>,
@@ -2493,7 +2493,7 @@ pub(super) fn release_dropped_rights<'a>(
     release_dropped_epoll_transfers(state, files, peek);
 }
 
-fn rollback_received_rights(state: &mut LoadedStaticElf, guest_fds: &[libc::c_int]) {
+fn rollback_received_rights<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, guest_fds: &[libc::c_int]) {
     for &fd in guest_fds.iter().rev() {
         let result = close(state, fd as u64);
         debug_assert_eq!(result, 0);
@@ -2522,8 +2522,8 @@ fn shorten_rights_record(control: &mut Vec<u8>, first: usize, kept: usize) {
 /// first descriptor it cannot install; the rest are released and closed.
 /// Fewer installed than given means MSG_CTRUNC, and a record the caller cuts
 /// to the installed ones (`shorten_rights_record`).
-pub(super) fn install_received_rights(
-    state: &mut LoadedStaticElf,
+pub(super) fn install_received_rights<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     control: &mut [u8],
     rights: Vec<PendingReceivedRight>,
     close_on_exec: bool,
@@ -2690,9 +2690,9 @@ pub(super) fn install_received_rights(
 // this executor arm only has to translate the guest `msghdr` — gathering the
 // iovec payload and name and mapping SCM_RIGHTS descriptors — before forwarding
 // it to the host socket.
-pub(super) fn sendmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn sendmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
@@ -2883,9 +2883,9 @@ fn is_stream_socket(fd: RawFd) -> bool {
 // detcore/src/syscalls/io.rs `handle_recvmsg` / `canonicalize_socket_timestamps`),
 // so the executor only faithfully performs the host receive and copies the
 // control/name bytes back into guest memory for Detcore to sanitize.
-pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
@@ -3264,9 +3264,9 @@ fn write_back_received_header<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-210): Review guest mmsghdr translation and nonblocking receive semantics.
-pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // Linux checks the call's own arguments before the descriptor, in
@@ -3681,9 +3681,9 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
 // SCM_RIGHTS does not retain synthetic proc-file semantics. Only an actual host
 // pipe/FIFO can use this operation without that missing descriptor metadata, and
 // an actual host inotify instance, which ioctl serves with inotify_fionread.
-pub(super) fn pipe_fionread<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn pipe_fionread<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     host_fd: libc::c_int,
     address: u64,

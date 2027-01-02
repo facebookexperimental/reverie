@@ -16,8 +16,8 @@ use super::*;
 /// kernel still answers each time, as it always has. Either way EINVAL
 /// covers a negative size or one smaller than the group count, and size
 /// 0 asks for the count.
-pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>>(
-    state: &LoadedStaticElf,
+pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     memory: &mut M,
     args: &[u64; 6],
 ) -> i64 {
@@ -92,7 +92,10 @@ pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>>(
 /// a descriptor the guest does not have. Those are answered by the host
 /// `flock(-1, operation)`, which fails its descriptor lookup before any lock
 /// code runs, so it has no lock effect on any description.
-pub(super) fn flock(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn flock<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // The kernel's flock takes `unsigned int fd, unsigned int cmd`.
     let operation = args[1] as u32;
     if host_fd(state, args[0] as libc::c_int).is_some() && flock_takes_effect(operation) {
@@ -108,7 +111,7 @@ pub(super) fn flock(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 
 /// A capability plan from the task's own sets, made before the host is
 /// asked anything.
-fn chown_plan(state: &mut LoadedStaticElf) -> Result<crate::credentials::CapabilityPlan, i64> {
+fn chown_plan<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>) -> Result<crate::credentials::CapabilityPlan, i64> {
     crate::credentials::CapabilityPlan::new(
         state.credentials.capability_effective,
         state.credentials.capability_permitted,
@@ -117,7 +120,7 @@ fn chown_plan(state: &mut LoadedStaticElf) -> Result<crate::credentials::Capabil
 }
 
 /// The change itself, under a fresh plan because running one uses it up.
-fn apply_chown(state: &mut LoadedStaticElf, fd: RawFd, uid: u32, gid: u32) -> i64 {
+fn apply_chown<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: RawFd, uid: u32, gid: u32) -> i64 {
     let plan = match chown_plan(state) {
         Ok(plan) => plan,
         Err(error) => return error,
@@ -132,8 +135,8 @@ fn apply_chown(state: &mut LoadedStaticElf, fd: RawFd, uid: u32, gid: u32) -> i6
 /// One descriptor. `empty_path` is `fchownat` with an empty path,
 /// which Linux allows on an `O_PATH` descriptor and on `AT_FDCWD`;
 /// plain `fchown` gives EBADF for both.
-fn chown_descriptor(
-    state: &mut LoadedStaticElf,
+fn chown_descriptor<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     guest_fd: libc::c_int,
     uid: u32,
     gid: u32,
@@ -168,7 +171,7 @@ fn chown_descriptor(
     apply_chown(state, fd, uid, gid)
 }
 
-pub(super) fn fchown(state: &mut LoadedStaticElf, args: &[u64; 6], capture: bool) -> i64 {
+pub(super) fn fchown<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6], capture: bool) -> i64 {
     chown_descriptor(
         state,
         args[0] as libc::c_int,
@@ -197,9 +200,12 @@ pub(super) struct ChownAt {
     pub flags: libc::c_int,
 }
 
-pub(super) fn fchownat<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn fchownat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     call: ChownAt,
     capture: bool,
 ) -> i64 {
@@ -270,8 +276,11 @@ pub(super) fn fchownat<M: GuestMemoryAccess<Error = crate::Error>>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review the deterministic no-xattr KVM filesystem view.
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn path_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
-    state: &LoadedStaticElf,
+pub(super) fn path_xattr_list<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    state: &LoadedStaticElf<S>,
     memory: &mut M,
     args: &[u64; 6],
     no_follow: bool,
@@ -291,9 +300,12 @@ pub(super) fn path_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn fd_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn fd_xattr_list<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     match host_fd(state, args[0] as libc::c_int) {
@@ -308,9 +320,12 @@ pub(super) fn fd_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
 // launchers can inspect and mutate their persona without touching supervisor
 // credentials.
 // TODO-HUMAN-REVIEW(PR-181): Review deterministic capability prctls.
-pub(super) fn prctl<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn prctl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     match args[0] {
@@ -440,7 +455,7 @@ pub(super) fn prctl<M: GuestMemoryAccess<Error = crate::Error>>(
 
 /// Publishes this task's five sets after a `prctl` moved the bounding
 /// or ambient one, so status doesn't keep showing the old value.
-pub(super) fn publish_capabilities(state: &LoadedStaticElf) {
+pub(super) fn publish_capabilities<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) {
     state
         .task_lifecycle
         .lock()
@@ -448,9 +463,12 @@ pub(super) fn publish_capabilities(state: &LoadedStaticElf) {
         .set_all_capabilities(state.tid, state.credentials.capability_sets());
 }
 
-fn set_prctl_name<M: GuestMemoryAccess<Error = crate::Error>>(
+fn set_prctl_name<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     address: u64,
 ) -> i64 {
     let mut name = [0; TASK_COMM_LEN];
@@ -477,8 +495,8 @@ fn set_prctl_name<M: GuestMemoryAccess<Error = crate::Error>>(
     0
 }
 
-pub(super) fn prctl_cap_ambient(
-    state: &mut LoadedStaticElf,
+pub(super) fn prctl_cap_ambient<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
     operation: u64,
     capability: u64,
 ) -> i64 {
@@ -516,9 +534,12 @@ pub(super) fn prctl_cap_ambient(
 }
 
 // TODO-HUMAN-REVIEW(PR-181): Review the virtual capability ABI and masks.
-pub(super) fn capget<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn capget<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if args[0] == 0 {
@@ -606,9 +627,12 @@ pub(super) fn capget<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-181): Review deterministic capability mutation.
-pub(super) fn capset<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn capset<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     if args[0] == 0 || args[1] == 0 {
@@ -663,7 +687,10 @@ fn read_capability_header<M: GuestMemoryAccess<Error = crate::Error>>(
     ))
 }
 
-fn is_capability_self(pid: i32, state: &LoadedStaticElf) -> bool {
+fn is_capability_self<S: reverie::provider::AddressSpaceOwner>(
+    pid: i32,
+    state: &LoadedStaticElf<S>,
+) -> bool {
     pid == 0 || pid == state.pid || pid == state.tid
 }
 
@@ -708,7 +735,10 @@ fn read_capability_data<M: GuestMemoryAccess<Error = crate::Error>>(
 pub(super) const PERSONALITY_UNAME26: u32 = 0x0002_0000;
 
 // TODO-HUMAN-REVIEW(PR-1013): Review the per-task personality profile.
-pub(super) fn personality(state: &mut LoadedStaticElf, raw: u64) -> i64 {
+pub(super) fn personality<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    raw: u64,
+) -> i64 {
     // Linux's syscall argument is unsigned int, including its query sentinel.
     let requested = raw as u32;
     let previous = state.linux_personality;
@@ -736,9 +766,12 @@ pub(super) fn personality(state: &mut LoadedStaticElf, raw: u64) -> i64 {
 /// that isn't accessible fails before anything is written. A UNAME26 guest
 /// sees the configured release where Linux would report its
 /// `2.6.<60 + minor>` form, which stays a documented gap.
-pub(super) fn uname<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn uname<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     address: u64,
 ) -> i64 {
     write_bytes(memory, address, &state.system_identity.utsname())

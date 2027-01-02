@@ -10,10 +10,10 @@
 
 use super::*;
 
-pub(super) fn brk<'a, M: Mappings>(
+pub(super) fn brk<'a, M: Mappings, S: reverie::provider::AddressSpaceOwner>(
     memory: &'a M,
     edit: &M::Edit<'a>,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     requested: u64,
 ) -> i64 {
     if requested == 0 {
@@ -115,9 +115,9 @@ pub(super) fn brk<'a, M: Mappings>(
 }
 
 #[cfg(test)]
-pub(crate) fn test_brk(
+pub(crate) fn test_brk<S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     requested: u64,
 ) -> i64 {
     let view = ProviderMemory(memory);
@@ -128,9 +128,9 @@ pub(crate) fn test_brk(
 /// Bottom-up placement in `[mmap_base, limit)` for a memory without an mmap
 /// window: the lowest hole below the cursor, else the lowest range from the
 /// cursor up, else (a hole that the cursor splits) the lowest range anywhere.
-fn legacy_placement(
+fn legacy_placement<S: reverie::provider::AddressSpaceOwner>(
     memory: &impl Mappings,
-    _state: &LoadedStaticElf,
+    _state: &LoadedStaticElf<S>,
     length: u64,
     limit: u64,
 ) -> Option<u64> {
@@ -153,9 +153,9 @@ fn legacy_placement(
 
 /// Where mremap moves the mapping at physical `old_address`: as Linux does,
 /// by the mapping's kind, a regular file keeping its file offset.
-fn find_mremap_destination(
+fn find_mremap_destination<S: reverie::provider::AddressSpaceOwner>(
     memory: &impl Mappings,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     old_address: u64,
     length: u64,
 ) -> Option<u64> {
@@ -197,7 +197,7 @@ impl MappingKind {
     /// The kind of a mapping of the guest's descriptor `fd` (not
     /// MAP_ANONYMOUS) at file `offset`: a regular file placed by its
     /// filesystem's rule, or anything else.
-    pub(crate) fn of_descriptor(state: &LoadedStaticElf, fd: libc::c_int, offset: u64) -> Self {
+    pub(crate) fn of_descriptor<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int, offset: u64) -> Self {
         match state.files.get(&fd) {
             Some(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
                 Self::RegularFile {
@@ -287,9 +287,9 @@ pub(super) const MAP_32BIT_END: u64 = 0x8000_0000;
 /// filesystem that places its files so ([`FileAlignment`]). A MAP_32BIT
 /// mapping stays below 2 GiB. A memory a loader never laid out keeps the
 /// bottom-up allocator.
-pub(crate) fn place_mapping_user(
+pub(crate) fn place_mapping_user<S: reverie::provider::AddressSpaceOwner>(
     memory: &impl Mappings,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     length: u64,
     hint: u64,
     kind: MappingKind,
@@ -444,9 +444,9 @@ pub(crate) fn fixed_mapping_address_error(fixed: bool, address: u64, length: u64
 /// EEXIST), a stack page above the mapping range included; then
 /// MAP_SHARED_VALIDATE, which refuses MAP_FIXED_NOREPLACE as a flag outside
 /// `LEGACY_MAP_MASK` (EOPNOTSUPP).
-pub(crate) fn noreplace_error_user(
+pub(crate) fn noreplace_error_user<S: reverie::provider::AddressSpaceOwner>(
     memory: &impl Mappings,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     address: u64,
     end: u64,
@@ -472,10 +472,10 @@ pub(crate) fn noreplace_error_user(
         .then_some(libc::EOPNOTSUPP)
 }
 
-pub(super) fn mmap<'a, M: Mappings>(
+pub(super) fn mmap<'a, M: Mappings, S: reverie::provider::AddressSpaceOwner>(
     memory: &'a M,
     edit: &M::Edit<'a>,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // x86-64's sys_mmap refuses an unaligned offset before anything else,
@@ -816,8 +816,8 @@ fn host_mmap_probe_with(fd: RawFd, length: u64, prot: u64, flags: u64, offset: u
 /// caller's placement checks follow, and the object's answer comes last from
 /// [`host_mmap_probe`], as in do_mmap. These checks choose their errno here,
 /// inside the executor that provides emulated Linux to injected calls.
-pub(crate) fn non_regular_mmap_early_refusal(
-    state: &LoadedStaticElf,
+pub(crate) fn non_regular_mmap_early_refusal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> Option<i64> {
     if args[3] & libc::MAP_ANONYMOUS as u64 != 0 {
@@ -1069,10 +1069,10 @@ pub(super) fn mprotect<M: Mappings + AddressSpace>(memory: &M, args: &[u64; 6]) 
     }
 }
 
-pub(super) fn mremap<'a, M: Mappings>(
+pub(super) fn mremap<'a, M: Mappings, S: reverie::provider::AddressSpaceOwner>(
     memory: &'a M,
     edit: &M::Edit<'a>,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // The source and a MREMAP_FIXED destination are user addresses (a window's,
@@ -1573,14 +1573,14 @@ pub(super) fn mincore<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
 /// refusing the shared views it may not touch and sending shared files to
 /// their own handlers. `rest` runs the ordinary handlers under that
 /// transaction.
-pub(super) fn execute_layout_syscall<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+pub(super) fn execute_layout_syscall<'a, M: Mappings<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
     memory: &'a M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
     capture_output: bool,
-    vfork_moves_break: impl FnOnce(&LoadedStaticElf) -> bool,
-    rest: impl FnOnce(&mut LoadedStaticElf, &M::Edit<'a>) -> SyscallAction,
+    vfork_moves_break: impl FnOnce(&LoadedStaticElf<S>) -> bool,
+    rest: impl FnOnce(&mut LoadedStaticElf<S>, &M::Edit<'a>) -> SyscallAction,
 ) -> SyscallAction {
     // Lock order: allocation transaction -> address-space state -> backing.
     // Individual copy/policy methods take state themselves, so holding state

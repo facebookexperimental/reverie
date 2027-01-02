@@ -15,12 +15,12 @@ pub(super) fn futex<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &M,
     args: &[u64; 6],
 ) -> i64 {
-    futex_in_run(memory, None, args)
+    futex_in_run::<_, crate::GuestMemory>(memory, None, args)
 }
 
-pub(super) fn futex_in_run<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn futex_in_run<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: Option<&LoadedStaticElf>,
+    state: Option<&LoadedStaticElf<S>>,
     args: &[u64; 6],
 ) -> i64 {
     let operation = args[1] as libc::c_int;
@@ -198,7 +198,10 @@ pub(super) fn futex_in_run<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-232): Review task-local robust-list registration.
-pub(super) fn set_robust_list(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn set_robust_list<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     if args[1] != ROBUST_LIST_HEAD_SIZE {
         return negative_errno(libc::EINVAL);
     }
@@ -219,9 +222,12 @@ pub(super) fn set_robust_list(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-232): Review process-tree robust-list queries.
-pub(super) fn get_robust_list<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn get_robust_list<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let requested = match args[0] as libc::pid_t {

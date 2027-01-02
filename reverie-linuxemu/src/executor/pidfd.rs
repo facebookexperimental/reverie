@@ -296,7 +296,7 @@ impl GuestPidfd {
 /// the descriptor, and a retirement leaves it, with the descriptor's copy,
 /// to a call that found the descriptor first (`CopyLedger::retire_copy`).
 /// So a host descriptor of the record stays the record's for the whole call.
-pub(super) fn guest_pidfd(state: &LoadedStaticElf, fd: libc::c_int) -> Option<Arc<GuestPidfd>> {
+pub(super) fn guest_pidfd<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> Option<Arc<GuestPidfd>> {
     let pidfd = state.guest_pidfd(fd)?;
     state.guest_file(fd)?;
     pidfd.upgrade()
@@ -319,7 +319,7 @@ pub(super) fn pidfd_inode(target: reverie::SignalProcessId) -> u64 {
 /// `None` when `fd` is not open. A caller asks a shadow only for
 /// [`PIDFD_POLL_EVENTS`]; the shadow stays the pidfd's for the rest of the
 /// call ([`guest_pidfd`]).
-pub(super) fn readiness_host_fd(state: &LoadedStaticElf, fd: libc::c_int) -> Option<RawFd> {
+pub(super) fn readiness_host_fd<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> Option<RawFd> {
     let pidfd = guest_pidfd(state, fd);
     let host_fd = host_fd(state, fd)?;
     Some(pidfd.map_or(host_fd, |pidfd| pidfd.readiness_fd()))
@@ -347,7 +347,7 @@ pub(super) fn pidfd_epoll_events(events: u32) -> u32 {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-235): Review self-only virtual pidfd translation.
-pub(super) fn pidfd_open(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn pidfd_open<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let flags = args[1] as libc::c_uint;
     if flags & !(libc::O_NONBLOCK as libc::c_uint) != 0 {
         return negative_errno(libc::EINVAL);
@@ -399,7 +399,7 @@ pub(super) fn pidfd_ptrace_access_allowed(
 /// exact generation, so no retained zombie credentials for it are
 /// guest-visible. An unbound fixture has no family authority; its
 /// lifecycle record alone decides, as before.
-fn zombie_credentials_released(state: &LoadedStaticElf, target: reverie::SignalProcessId) -> bool {
+fn zombie_credentials_released<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, target: reverie::SignalProcessId) -> bool {
     state.children.registry().is_some_and(|registry| {
         registry.zombie_credential_state(target)
             == process_signal_publication::ZombieCredentialState::Released
@@ -438,7 +438,7 @@ fn zombie_credentials_released(state: &LoadedStaticElf, target: reverie::SignalP
 /// lowest-free allocation and publication are one transaction a
 /// sibling thread's concurrent table change cannot be lost from. A
 /// call that captures nothing installs and publishes nothing.
-pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
     let flags = args[2] as libc::c_uint;
     if flags != 0 {
         return negative_errno(libc::EINVAL);
@@ -557,7 +557,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
         // capture from an unprotected snapshot. A source a sibling already
         // closed before the capture is not in the installed table and
         // answers EBADF, as a close ordered before the call does.
-        fn capture_own(state: &mut LoadedStaticElf, targetfd: libc::c_int) -> i64 {
+        fn capture_own<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, targetfd: libc::c_int) -> i64 {
             let Some(host) = host_fd(state, targetfd) else {
                 return negative_errno(libc::EBADF);
             };
@@ -820,7 +820,7 @@ fn supervisor_pidfd(flags: libc::c_uint) -> Result<std::fs::File, i64> {
 /// reaped, which is then readable at once.
 // TODO-HUMAN-REVIEW(https://github.com/rrnewton/reverie/pull/1410): Review pidfds for guest
 // processes, their stand-ins and their shadow sockets.
-fn guest_pidfd_open(state: &mut LoadedStaticElf, pid: libc::pid_t, flags: libc::c_uint) -> i64 {
+fn guest_pidfd_open<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, pid: libc::pid_t, flags: libc::c_uint) -> i64 {
     let target = match pidfd_target(state, pid) {
         Ok(target) => target,
         Err(errno) => return negative_errno(errno),
@@ -870,8 +870,8 @@ fn guest_pidfd_open(state: &mut LoadedStaticElf, pid: libc::pid_t, flags: libc::
 /// names no process.
 ///
 /// [kernel/fork.c:1844]: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/fork.c?h=v6.17#n1844
-pub(super) fn pidfd_target(
-    state: &LoadedStaticElf,
+pub(super) fn pidfd_target<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     pid: libc::pid_t,
 ) -> Result<reverie::SignalProcessId, libc::c_int> {
     let live = {
@@ -911,8 +911,8 @@ pub(super) fn pidfd_target(
 /// regular file and the shared-memory filesystem, and keeps the class of its
 /// name: a fixed time on a guest memfd with that name is deterministic, a host
 /// time on the backend's carrier is not.
-pub(super) fn received_carrier_timestamps(
-    state: &LoadedStaticElf,
+pub(super) fn received_carrier_timestamps<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     file: &std::fs::File,
 ) -> IdentityTimestamps {
     if !state.host_metadata_timestamps {

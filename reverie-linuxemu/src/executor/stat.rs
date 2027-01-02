@@ -10,9 +10,9 @@
 
 use super::*;
 
-pub(super) fn fstat<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn fstat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
 ) -> i64 {
@@ -24,8 +24,8 @@ pub(super) fn fstat<M: GuestMemoryAccess<Error = crate::Error>>(
     }
 }
 
-pub(super) fn guest_object_stat(
-    state: &LoadedStaticElf,
+pub(super) fn guest_object_stat<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     fd: libc::c_int,
     capture: Option<CaptureMetadata>,
 ) -> Result<libc::stat, i64> {
@@ -107,9 +107,9 @@ fn synthetic_captured_output_statx(
     extended
 }
 
-pub(super) fn path_stat<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn path_stat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     flags: libc::c_int,
     capture: Option<CaptureMetadata>,
@@ -125,9 +125,9 @@ pub(super) fn path_stat<M: GuestMemoryAccess<Error = crate::Error>>(
     )
 }
 
-pub(super) fn newfstatat<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn newfstatat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
 ) -> i64 {
@@ -142,9 +142,9 @@ pub(super) fn newfstatat<M: GuestMemoryAccess<Error = crate::Error>>(
     )
 }
 
-fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
+fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
     path_address: u64,
     output_address: u64,
@@ -281,9 +281,9 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
 // leaves must not hold a stored host timestamp. A run that reports host
 // timestamps therefore copies the fixed timestamps first, and copies the
 // stored ones only after that copy has shown the whole buffer is writable.
-fn copy_executable_stat<M: GuestMemoryAccess<Error = crate::Error>>(
+fn copy_executable_stat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     output_address: u64,
     stat: &libc::stat,
 ) -> i64 {
@@ -319,9 +319,9 @@ fn copy_executable_stat<M: GuestMemoryAccess<Error = crate::Error>>(
     0
 }
 
-pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
 ) -> i64 {
@@ -491,9 +491,9 @@ pub(super) fn set_statx_timestamps(stat: &mut libc::statx, seconds: libc::time_t
 }
 
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for statfs.
-pub(super) fn statfs<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn statfs<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     let path = match read_c_string(memory, args[0], 4096) {
@@ -518,9 +518,9 @@ pub(super) fn statfs<M: GuestMemoryAccess<Error = crate::Error>>(
     fstatfs_host(memory, host_fd, args[1])
 }
 
-pub(super) fn fstatfs<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn fstatfs<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut M,
-    state: &LoadedStaticElf,
+    state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // Linux descriptor lookup consumes only the low 32-bit word.
@@ -559,9 +559,9 @@ fn fstatfs_host<M: GuestMemoryAccess<Error = crate::Error>>(
     write_struct(memory, output, &stat)
 }
 
-pub(super) fn access<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn access<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // access(2) is faccessat2(AT_FDCWD, path, mode, 0): a real-UID check that
@@ -580,9 +580,9 @@ pub(super) fn access<M: GuestMemoryAccess<Error = crate::Error>>(
 // TODO-HUMAN-REVIEW(reverie#124): faccessat access check so bash
 // `test -r/-w/-x` and program startup probes resolve correctly under the KVM
 // backend instead of falling through to ENOSYS.
-pub(super) fn faccessat<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn faccessat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     // faccessat(2) has no flags argument, so it behaves like access(2) relative
@@ -601,9 +601,9 @@ pub(super) fn faccessat<M: GuestMemoryAccess<Error = crate::Error>>(
 // TODO-HUMAN-REVIEW(reverie#124): faccessat2 access check. glibc routes the
 // C `access`/`euidaccess` helpers and the shell `test -r/-w/-x` operators
 // through faccessat2; without this arm every access probe returned ENOSYS.
-pub(super) fn faccessat2<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn faccessat2<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
     faccessat_impl(
@@ -630,9 +630,9 @@ pub(super) fn faccessat2<M: GuestMemoryAccess<Error = crate::Error>>(
 // (`ensure_path_object_allowed`) keeps that refusal, whatever the check
 // answered.
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for access checks.
-fn faccessat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
+fn faccessat_impl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
-    state: &mut LoadedStaticElf,
+    state: &mut LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
     path_address: u64,
     mode: libc::c_int,

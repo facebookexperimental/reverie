@@ -1340,7 +1340,7 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
     };
     let spread = position("spread_guard_marks(");
     assert_eq!(outer.matches("spread_guard_marks(").count(), 1);
-    let dispatch_at = dispatch.find("fn execute_basic_syscall_dispatch(").unwrap();
+    let dispatch_at = dispatch.find("fn execute_basic_syscall_dispatch").unwrap();
     let dispatch_open = dispatch_at + dispatch[dispatch_at..].find('{').unwrap();
     let dispatch_body = &dispatch[dispatch_open..block_end(&dispatch, dispatch_open)];
     assert!(

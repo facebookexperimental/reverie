@@ -50,7 +50,10 @@ use super::*;
 const PKEY_ACCESS_MASK: u64 = 0x3;
 
 /// `pkey_alloc(flags, init_val)` without protection keys.
-pub(super) fn pkey_alloc(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn pkey_alloc<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // TODO-HUMAN-REVIEW(PR-1233): Review the answers of a CPU without protection keys.
     let (flags, init_val) = (args[0], args[1]);
     if flags != 0 || init_val & !PKEY_ACCESS_MASK != 0 {
