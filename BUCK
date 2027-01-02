@@ -1397,6 +1397,7 @@ rust_library(
         "ovr_config//os:linux",
     ],
     deps = [
+        "fbsource//third-party/rust:kvm-bindings",
         "fbsource//third-party/rust:libc",
         ":reverie-kvm-core",
         "//hermetic_infra/reverie/reverie-signal:reverie-signal",

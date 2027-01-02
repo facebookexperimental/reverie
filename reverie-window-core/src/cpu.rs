@@ -17,7 +17,9 @@
 
 use std::arch::x86_64::__cpuid_count;
 
+use kvm_bindings::kvm_xsave;
 use reverie_signal::altstack::GuestStack;
+use reverie_signal::frame::FIXED_XFEATURES;
 use reverie_signal::frame::KernelSigset;
 use reverie_signal::frame::LEGACY_FPSTATE_SIZE;
 use reverie_signal::frame::Sigcontext;
@@ -57,6 +59,11 @@ const PROTECTION_KEYS: u64 = 1 << 9;
 /// start: no access with any key but the first, which all pages have
 /// (`init_pkru`). The processor's own initial state would allow every key.
 const INITIAL_KEY_RIGHTS: u32 = 0x5555_5554;
+/// Where the image has the upper halves of the sixteen YMM registers, on every
+/// processor that has them.
+const YMM: std::ops::Range<usize> = HEADER.end..HEADER.end + 256;
+/// The component of the YMM registers' upper halves.
+const YMM_COMPONENT: u64 = 1 << 2;
 
 /// Room for the image of any x86-64 processor today. AMX tiles, the largest
 /// component there is, end at 11,008 bytes.
@@ -136,6 +143,89 @@ impl ExtendedState {
         if self.length >= HEADER.end {
             self.bytes[HEADER].fill(0);
         }
+    }
+
+    /// Which components hold anything but their initial state.
+    fn components(&self) -> u64 {
+        if self.length < HEADER.end {
+            return 0;
+        }
+        let start = HEADER.start;
+        u64::from_le_bytes(
+            self.bytes[start..start + 8]
+                .try_into()
+                .expect("eight bytes"),
+        )
+    }
+
+    /// The x87, SSE and YMM state as KVM gives it for a virtual processor
+    /// (`KVM_GET_XSAVE`). A guest that uses more than that can't be described
+    /// this way, apart from its protection key rights, which stay out.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
+        )
+    )]
+    pub(crate) fn to_kvm(&self) -> Result<kvm_xsave> {
+        let components = self.components();
+        let more = components & !(FIXED_XFEATURES | PROTECTION_KEYS);
+        if more != 0 {
+            return Err(Error::Unsupported(format!(
+                "a guest with processor state that KVM's guests don't have (components {more:#x})"
+            )));
+        }
+        let mut state = kvm_xsave::default();
+        let mut copy = |range: std::ops::Range<usize>| {
+            for (word, bytes) in state.region[range.start / 4..range.end / 4]
+                .iter_mut()
+                .zip(self.bytes[range].as_chunks::<4>().0)
+            {
+                *word = u32::from_le_bytes(*bytes);
+            }
+        };
+        // The kernel's own words at the end of the legacy part are no state.
+        copy(0..MAGIC_OFFSET);
+        if components & YMM_COMPONENT != 0 {
+            copy(YMM);
+        }
+        state.region[HEADER.start / 4] = (components & FIXED_XFEATURES) as u32;
+        Ok(state)
+    }
+
+    /// Takes the x87, SSE and YMM state from `state`, which has the form of
+    /// `KVM_SET_XSAVE`, and the rest from `initial`, which the kernel wrote.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
+        )
+    )]
+    pub(crate) fn set_kvm(&mut self, state: &kvm_xsave, initial: &Self) -> Result<()> {
+        let components = u64::from(state.region[HEADER.start / 4]) & FIXED_XFEATURES;
+        if initial.length < YMM.end {
+            return Err(Error::Unsupported(
+                "a processor without YMM registers".to_owned(),
+            ));
+        }
+        self.clone_from(initial);
+        let mut copy = |range: std::ops::Range<usize>| {
+            for (bytes, word) in self.bytes[range.clone()]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&state.region[range.start / 4..])
+            {
+                *bytes = word.to_le_bytes();
+            }
+        };
+        copy(0..MAGIC_OFFSET);
+        copy(YMM);
+        let components = components | self.components() & !FIXED_XFEATURES;
+        self.bytes[HEADER.start..HEADER.start + 8].copy_from_slice(&components.to_le_bytes());
+        Ok(())
     }
 
     /// Takes an image a guest's signal frame holds, as `rt_sigreturn` does.
@@ -302,6 +392,81 @@ mod tests {
                 .map(|source| destination.copy_from_slice(source))
                 .is_some()
         })
+    }
+
+    /// A guest's state after a trap, with other bytes in every register, where
+    /// these components are in use.
+    fn using(components: u64) -> ExtendedState {
+        let mut state = running();
+        for (index, byte) in state.bytes[..MAGIC_OFFSET].iter_mut().enumerate() {
+            *byte = (index % 251) as u8 + 1;
+        }
+        for (index, byte) in state.bytes[YMM].iter_mut().enumerate() {
+            *byte = (index % 241) as u8 + 3;
+        }
+        state.bytes[HEADER.start..HEADER.start + 8].copy_from_slice(&components.to_le_bytes());
+        state
+    }
+
+    /// The registers that KVM's guests have come back from KVM's form byte for
+    /// byte. Around them the image is the one it was put into.
+    #[test]
+    fn kvms_form_gives_back_the_registers_it_holds() {
+        let initial = running();
+        let state = using(COMPONENTS);
+        let held = state.to_kvm().expect("x87, SSE and YMM registers only");
+        let mut back = using(0);
+        back.set_kvm(&held, &initial)
+            .expect("an image with YMM registers");
+        assert_eq!(back.bytes[..MAGIC_OFFSET], state.bytes[..MAGIC_OFFSET]);
+        assert_eq!(back.bytes[YMM], state.bytes[YMM]);
+        assert_eq!(back.components(), COMPONENTS);
+        for range in [
+            MAGIC_OFFSET..HEADER.start,
+            HEADER.start + 8..HEADER.end,
+            YMM.end..LENGTH,
+        ] {
+            assert_eq!(back.bytes[range.clone()], initial.bytes[range]);
+        }
+        // Registers in their initial state have no bytes of their own, and
+        // what the image has in their place is left over.
+        let held = using(0b011).to_kvm().expect("x87 and SSE registers only");
+        assert_eq!(held.region[HEADER.start / 4], 0b011);
+        assert!(
+            held.region[YMM.start / 4..YMM.end / 4]
+                .iter()
+                .all(|&word| word == 0)
+        );
+    }
+
+    /// KVM's guests have neither AVX-512 nor AMX. A guest here that uses them
+    /// isn't described without them. Its protection key rights stay out, since
+    /// every guest has those.
+    #[test]
+    fn registers_that_kvms_form_has_no_room_for_are_refused_by_name() {
+        for (more, name) in [
+            (0b1110_0000, "0xe0"),
+            (1 << 6, "0x40"),
+            (1 << 18, "0x40000"),
+        ] {
+            let refused = using(COMPONENTS | PROTECTION_KEYS | more).to_kvm();
+            assert!(
+                matches!(&refused, Err(Error::Unsupported(what)) if what.contains(&format!("components {name})"))),
+                "{name}"
+            );
+        }
+        let held = using(COMPONENTS | PROTECTION_KEYS)
+            .to_kvm()
+            .expect("the key rights stay out");
+        assert_eq!(held.region[HEADER.start / 4], COMPONENTS as u32);
+        // A processor without YMM registers can't take KVM's form.
+        let mut legacy = running();
+        legacy.length = HEADER.end;
+        let refused = using(0).set_kvm(&held, &legacy);
+        assert!(
+            matches!(&refused, Err(Error::Unsupported(what)) if what.contains("without YMM")),
+            "{refused:?}"
+        );
     }
 
     /// Only the words that describe the image stay the kernel's.

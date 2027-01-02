@@ -13,6 +13,7 @@ keywords = ["linux", "emulation", "instrumentation"]
 categories = ["development-tools::debugging", "os::linux-apis"]
 
 [dependencies]
+kvm-bindings = "0.14.1"
 libc = "0.2.186"
 reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
 reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core" }

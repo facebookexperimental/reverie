@@ -744,6 +744,76 @@ mod tests {
         thread.run(cpu, &Addresses::unreserved(), push::block())
     }
 
+    /// Runs a guest up to its `ud2`.
+    #[track_caller]
+    fn run_to_the_end(thread: &Thread, cpu: &mut Cpu) {
+        let trap = run(thread, cpu);
+        assert!(
+            matches!(
+                trap,
+                Ok(Trap::Fault(Fault {
+                    signal: libc::SIGILL,
+                    ..
+                }))
+            ),
+            "{trap:?}"
+        );
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn ends() {
+        naked_asm!("ud2")
+    }
+
+    /// What [`loads_vectors`] loads and [`stores_vectors`] stores: the YMM
+    /// registers, an x87 register, and MXCSR.
+    #[repr(C)]
+    #[derive(Debug, PartialEq)]
+    struct Vectors {
+        ymm: [[u8; 32]; 16],
+        x87: f64,
+        mxcsr: u32,
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn loads_vectors() {
+        naked_asm!(
+            ".irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+            "vmovdqu ymm\\i, [rdi + 32 * \\i]",
+            ".endr",
+            "fld qword ptr [rdi + {x87}]",
+            "ldmxcsr [rdi + {mxcsr}]",
+            "ud2",
+            x87 = const offset_of!(Vectors, x87),
+            mxcsr = const offset_of!(Vectors, mxcsr),
+        )
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn stores_vectors() {
+        naked_asm!(
+            ".irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+            "vmovdqu [rdi + 32 * \\i], ymm\\i",
+            ".endr",
+            "fstp qword ptr [rdi + {x87}]",
+            "stmxcsr [rdi + {mxcsr}]",
+            "ud2",
+            x87 = const offset_of!(Vectors, x87),
+            mxcsr = const offset_of!(Vectors, mxcsr),
+        )
+    }
+
+    /// Loads a register that only AVX-512 has.
+    #[unsafe(naked)]
+    unsafe extern "C" fn loads_zmm16() {
+        naked_asm!("vmovdqu64 zmm16, [rdi]", "ud2")
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn stores_zmm16() {
+        naked_asm!("vmovdqu64 [rdi], zmm16", "ud2")
+    }
+
     /// The signals the calling thread blocks.
     fn blocked() -> Vec<c_int> {
         // SAFETY: a zeroed set is a valid one, and the call only writes it.
@@ -828,6 +898,74 @@ mod tests {
         let again = Thread::new().expect("make the thread ready again");
         assert_eq!(alternate_stack(), with.1, "the same stack again");
         drop(again);
+    }
+
+    /// One guest loads every vector register, and another that is given the
+    /// same state through KVM's form finds the same in them.
+    #[test]
+    fn a_guests_vector_registers_survive_kvms_form() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let mut fresh = guest(ends, 0);
+        run_to_the_end(&thread, &mut fresh);
+        let given = Vectors {
+            ymm: std::array::from_fn(|index| std::array::from_fn(|byte| (32 * index + byte) as u8)),
+            x87: 1.5,
+            // Rounds up, and has seen an inexact result.
+            mxcsr: 0x5fa0,
+        };
+        let mut first = guest(
+            loads_vectors,
+            std::ptr::from_ref(&given).expose_provenance() as u64,
+        );
+        run_to_the_end(&thread, &mut first);
+        let held = first
+            .extended
+            .to_kvm()
+            .expect("x87, SSE and YMM registers only");
+        let mut taken = Vectors {
+            ymm: [[0; 32]; 16],
+            x87: 0.0,
+            mxcsr: 0,
+        };
+        let mut second = guest(
+            stores_vectors,
+            std::ptr::from_mut(&mut taken).expose_provenance() as u64,
+        );
+        second
+            .extended
+            .set_kvm(&held, &fresh.extended)
+            .expect("a processor with YMM registers");
+        run_to_the_end(&thread, &mut second);
+        assert_eq!(taken, given);
+    }
+
+    /// KVM's form has no room for AVX-512. The refusal says so, and takes
+    /// nothing from the guest, which goes on with its registers.
+    #[test]
+    fn a_guest_that_uses_avx_512_has_no_kvms_form() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            reverie::cargo_layout::report_skip("this processor has no AVX-512");
+            return;
+        }
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let given: [u8; 64] = std::array::from_fn(|byte| byte as u8 + 1);
+        let mut cpu = guest(
+            loads_zmm16,
+            std::ptr::from_ref(&given).expose_provenance() as u64,
+        );
+        run_to_the_end(&thread, &mut cpu);
+        let refused = cpu.extended.to_kvm();
+        assert!(
+            matches!(&refused, Err(Error::Unsupported(what)) if what.contains("that KVM's guests don't have")),
+            "the form has room for it"
+        );
+        let mut taken = [0_u8; 64];
+        cpu.registers.rip = stores_zmm16 as *const () as u64;
+        cpu.registers.rdi = std::ptr::from_mut(&mut taken).expose_provenance() as u64;
+        run_to_the_end(&thread, &mut cpu);
+        assert_eq!(taken, given);
     }
 
     /// What a stop says lies on the thread's alternate stack until it has been
