@@ -1144,10 +1144,22 @@ fn execute_basic_syscall_inner<
         }
         _ if number == libc::SYS_alarm as u64
             || number == libc::SYS_setitimer as u64
-            || number == libc::SYS_getitimer as u64 =>
+            || number == libc::SYS_getitimer as u64
+            || number == libc::SYS_timer_create as u64
+            || number == libc::SYS_timer_settime as u64
+            || number == libc::SYS_timer_gettime as u64
+            || number == libc::SYS_timer_getoverrun as u64
+            || number == libc::SYS_timer_delete as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            match standalone_interval_timer(&mut view, state, number, args) {
+            match if number == libc::SYS_alarm as u64
+                || number == libc::SYS_setitimer as u64
+                || number == libc::SYS_getitimer as u64
+            {
+                standalone_interval_timer(&mut view, state, number, args)
+            } else {
+                standalone_posix_timer(&mut view, state, number, args)
+            } {
                 Some(result) => result,
                 None => {
                     use crate::extension::ExtensionOutcome;

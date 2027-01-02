@@ -1280,6 +1280,7 @@ impl std::fmt::Debug for ProcessSignalControl {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TimerKind {
     Interval,
+    Posix(i32),
 }
 
 #[derive(Clone)]
@@ -1288,6 +1289,8 @@ pub(crate) struct TimerEntry {
     pub(crate) deadline: Option<std::time::Instant>,
     pub(crate) interval: std::time::Duration,
     pub(crate) signal: i32,
+    pub(crate) value: u64,
+    pub(crate) clock: Option<i32>,
 }
 
 #[derive(Default)]
@@ -1414,6 +1417,21 @@ impl TimerEntries<'_> {
     pub(crate) fn get(&self, key: (i32, u64, TimerKind)) -> Option<TimerEntry> {
         self.state.entries.get(&key).cloned()
     }
+    pub(crate) fn remove(&mut self, key: (i32, u64, TimerKind)) -> Option<TimerEntry> {
+        let removed = self.state.entries.remove(&key);
+        if let Some(deadline) = removed.as_ref().and_then(|e| e.deadline) {
+            self.state.heap.remove(&(deadline, key));
+        }
+        removed
+    }
+    pub(crate) fn next_posix_id(&self, process: (i32, u64)) -> Option<i32> {
+        (0..=i32::MAX).find(|id| {
+            !self
+                .state
+                .entries
+                .contains_key(&(process.0, process.1, TimerKind::Posix(*id)))
+        })
+    }
     pub(crate) fn put(&mut self, key: (i32, u64, TimerKind), entry: TimerEntry) {
         if let Some(old) = self.state.entries.get(&key).and_then(|e| e.deadline) {
             self.state.heap.remove(&(old, key));
@@ -1479,7 +1497,7 @@ fn timer_thread(shared: &TimerShared) {
         if let Some(hook) = state.publish_hook.take() {
             hook();
         }
-        let outcome = publish_timer(&control, key.2, &entry);
+        let outcome = publish_timer(&control, key.2, &entry, missed);
         match outcome {
             TimerOutcome::Stale => {
                 state.entries.remove(&key);
@@ -1494,7 +1512,7 @@ fn timer_thread(shared: &TimerShared) {
                 state.entries.insert(key, entry);
             }
             TimerOutcome::Published(coalesced) => {
-                let _ = (missed, coalesced);
+                let _ = coalesced;
                 if let Some(next) = entry.deadline {
                     state.heap.insert((next, key));
                 }
@@ -1513,12 +1531,26 @@ enum TimerOutcome {
     Published(bool),
 }
 
-fn publish_timer(control: &ProcessSignalControl, kind: TimerKind, entry: &TimerEntry) -> TimerOutcome {
+fn publish_timer(
+    control: &ProcessSignalControl,
+    kind: TimerKind,
+    entry: &TimerEntry,
+    missed: i32,
+) -> TimerOutcome {
+    if entry.signal == 0 {
+        return TimerOutcome::Published(false);
+    }
     let mut info = [0; reverie::SIGNAL_INFO_SIZE];
     info[..4].copy_from_slice(&entry.signal.to_ne_bytes());
     match kind {
         TimerKind::Interval => {
             info[8..12].copy_from_slice(&libc::SI_KERNEL.to_ne_bytes());
+        }
+        TimerKind::Posix(id) => {
+            info[8..12].copy_from_slice(&libc::SI_TIMER.to_ne_bytes());
+            info[16..20].copy_from_slice(&id.to_ne_bytes());
+            info[20..24].copy_from_slice(&missed.to_ne_bytes());
+            info[24..32].copy_from_slice(&entry.value.to_ne_bytes());
         }
     }
     let Ok(event) = SignalEvent::new(
@@ -1528,7 +1560,10 @@ fn publish_timer(control: &ProcessSignalControl, kind: TimerKind, entry: &TimerE
     ) else {
         return TimerOutcome::Stale;
     };
-    match control.publish_active_alarm(entry.process, event) {
+    match match kind {
+        TimerKind::Interval => control.publish_active_alarm(entry.process, event),
+        TimerKind::Posix(_) => control.publish_active_timer_expiry(entry.process, event),
+    } {
         ProcessPublication::Committed(receipt) => {
             TimerOutcome::Published(receipt.change == PendingChange::Coalesced)
         }
@@ -1541,7 +1576,6 @@ fn publish_timer(control: &ProcessSignalControl, kind: TimerKind, entry: &TimerE
         ProcessPublication::Rejected(_) => TimerOutcome::Stale,
     }
 }
-
 #[derive(Clone)]
 struct RegisteredPermit {
     permit: reverie::SignalDeliveryPermit,
@@ -2011,6 +2045,15 @@ impl ProcessSignalControl {
             }
             Vec::new()
         };
+        let timer = {
+            let info = event.siginfo();
+            let field = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap());
+            (field(8) == libc::SI_TIMER).then(|| (field(16), field(20)))
+        };
+        let existing = process.shared_pending.event(signal).map(|e| {
+            let info = e.siginfo();
+            (i32::from_ne_bytes(info[8..12].try_into().unwrap()), i32::from_ne_bytes(info[16..20].try_into().unwrap()))
+        });
         receipt.change = match process
             .shared_pending
             .enqueue(event, receipt.pending_generation)
@@ -2019,6 +2062,16 @@ impl ProcessSignalControl {
             Ok(false) => PendingChange::Coalesced,
             Err(errno) => return Rejected(Backend(errno)),
         };
+        if let Some((id, missed)) = timer {
+            let row = process.timer_overruns.entry(id).or_insert((0, 0));
+            row.0 = if receipt.change == PendingChange::Coalesced && existing == Some((libc::SI_TIMER, id)) {
+                row.0.saturating_add(1 + missed)
+            } else if receipt.change == PendingChange::Queued {
+                missed
+            } else {
+                row.0
+            };
+        }
         // Release queue/lifecycle locks, retaining descriptor+transaction
         // ownership across only bounded, nonblocking eventfd readiness I/O.
         drop(process);

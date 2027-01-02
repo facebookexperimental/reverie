@@ -87,6 +87,16 @@ impl StandardPendingSignals {
         self.0.remove(&signal).map(|pending| pending.event)
     }
 
+    pub(crate) fn remove_timer_signals(&mut self) {
+        self.0.retain(|_, pending| {
+            i32::from_ne_bytes(pending.event.siginfo()[8..12].try_into().unwrap()) != libc::SI_TIMER
+        });
+    }
+
+    pub(crate) fn event(&self, signal: i32) -> Option<&SignalEvent> {
+        self.0.get(&signal).map(|pending| &pending.event)
+    }
+
     #[cfg(test)]
     pub(crate) fn contains(&self, signal: i32) -> bool {
         self.0.contains_key(&signal)
@@ -449,6 +459,9 @@ pub struct ProcessSignalState {
     pub(crate) dequeue_acknowledged: Option<reverie::SignalDequeue>,
     pub(crate) dequeue_acknowledged_owner: Option<reverie::SignalTaskIdentity>,
     pub dequeue_failed: bool,
+    /// POSIX timer overruns by timer id: (queued, delivered), beside
+    /// the queue so no path needs the timer lock inside a signal lock.
+    pub(crate) timer_overruns: BTreeMap<i32, (i32, i32)>,
 }
 
 impl Default for ProcessSignalState {
@@ -465,6 +478,7 @@ impl Default for ProcessSignalState {
             dequeue_acknowledged: None,
             dequeue_acknowledged_owner: None,
             dequeue_failed: false,
+            timer_overruns: BTreeMap::new(),
         }
     }
 }
@@ -515,10 +529,13 @@ impl ProcessSignalState {
             dequeue_acknowledged: None,
             dequeue_acknowledged_owner: None,
             dequeue_failed: false,
+            timer_overruns: BTreeMap::new(),
         }
     }
 
     pub(crate) fn after_exec(&self) -> Self {
+        let mut shared_pending = self.shared_pending.clone();
+        shared_pending.remove_timer_signals();
         Self {
             dispositions: self
                 .dispositions
@@ -533,7 +550,7 @@ impl ProcessSignalState {
                     ))
                 })
                 .collect(),
-            shared_pending: self.shared_pending.clone(),
+            shared_pending,
             signalfd_masks: self.signalfd_masks.clone(),
             signalfd_carriers: self.signalfd_carriers.clone(),
             pending_generations: self.pending_generations,
@@ -543,6 +560,7 @@ impl ProcessSignalState {
             dequeue_acknowledged: self.dequeue_acknowledged,
             dequeue_acknowledged_owner: self.dequeue_acknowledged_owner,
             dequeue_failed: self.dequeue_failed,
+            timer_overruns: BTreeMap::new(),
         }
     }
 }

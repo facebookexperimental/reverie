@@ -1,0 +1,1 @@
+- LinuxEmu: a standalone guest gets POSIX timers, and its alarm and interval timer can be cancelled and read back. An exec deletes POSIX timers and keeps the interval timer. Two timers on one standard signal number share one queued signal while the first waits.

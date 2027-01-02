@@ -798,6 +798,8 @@ pub(super) fn standalone_interval_timer<
                 deadline: (!delay.is_zero()).then(|| timer_deadline(delay)),
                 interval: if delay.is_zero() { std::time::Duration::ZERO } else { interval.min(std::time::Duration::from_secs(9_000_000_000)) },
                 signal: libc::SIGALRM,
+                value: 0,
+                clock: None,
             },
         );
         old
@@ -822,4 +824,227 @@ pub(super) fn standalone_interval_timer<
     } else {
         0
     })
+}
+
+/// POSIX timers for a standalone run, on the same one thread as
+/// the alarm. Absolute times convert through the clock
+/// `clock_gettime` answers, TAI's offset included. CPU-time clocks
+/// and thread-directed notification stay named refusals, since
+/// Linux accepts both and neither is modeled.
+pub(super) fn standalone_posix_timer<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &mut M,
+    state: &LoadedStaticElf<S>,
+    number: u64,
+    args: &[u64; 6],
+) -> Option<i64> {
+    use process_signal_publication::TimerEntry;
+    use process_signal_publication::TimerKind;
+    if state.extension_table.mode() != crate::extension::CompositionMode::Standalone {
+        return None;
+    }
+    let (process, timers) = timer_process(state)?;
+    let own = (process.tgid.as_raw(), process.generation);
+    let remaining = |entry: &TimerEntry| {
+        entry.deadline.map_or(std::time::Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_nanos(1))
+        })
+    };
+    let write_spec = |memory: &mut M, at, interval: std::time::Duration, value: std::time::Duration| {
+        let mut bytes = [0u8; 32];
+        for (offset, d) in [(0, interval), (16, value)] {
+            bytes[offset..offset + 8].copy_from_slice(&(d.as_secs() as i64).to_ne_bytes());
+            bytes[offset + 8..offset + 16]
+                .copy_from_slice(&(d.subsec_nanos() as i64).to_ne_bytes());
+        }
+        if memory.write_exact(at, &bytes).is_ok() {
+            0
+        } else {
+            negative_errno(libc::EFAULT)
+        }
+    };
+    if number == libc::SYS_timer_create as u64 {
+        match args[0] as i32 {
+            0 | 1 | 7 | 11 => {}
+            // MONOTONIC_RAW and the coarse clocks can't back a timer.
+            4..=6 => return Some(negative_errno(libc::EOPNOTSUPP)),
+            // CPU-time and alarm clocks exist on Linux; refuse by name.
+            2 | 3 | 8 | 9 => return None,
+            c if c < 0 => return None,
+            _ => return Some(negative_errno(libc::EINVAL)),
+        }
+        let (mut signal, mut value, mut notify) = (libc::SIGALRM, 0_u64, 0_i32);
+        if args[1] != 0 {
+            let mut event = [0u8; 64];
+            if memory.read_exact(args[1], &mut event).is_err() {
+                return Some(negative_errno(libc::EFAULT));
+            }
+            value = u64::from_ne_bytes(event[..8].try_into().unwrap());
+            signal = i32::from_ne_bytes(event[8..12].try_into().unwrap());
+            notify = i32::from_ne_bytes(event[12..16].try_into().unwrap());
+        }
+        if notify == 2 || notify == 4 {
+            return None;
+        }
+        if ![0, 1].contains(&notify) {
+            return Some(negative_errno(libc::EINVAL));
+        }
+        // Real-time signals, SIGKILL and SIGSTOP can't be published
+        // as timer expiries here. Refuse them by name at creation
+        // rather than letting the timer vanish at its first expiry.
+        if notify == 0 && !(1..=64).contains(&signal) {
+            return Some(negative_errno(libc::EINVAL));
+        }
+        if notify == 0
+            && (!(1..=31).contains(&signal) || signal == libc::SIGKILL || signal == libc::SIGSTOP)
+        {
+            return None;
+        }
+        let id = timers.with(|entries| {
+            let id = entries.next_posix_id(own)?;
+            if args[1] == 0 {
+                value = id as u64;
+            }
+            entries.put(
+                (own.0, own.1, TimerKind::Posix(id)),
+                TimerEntry {
+                    process,
+                    deadline: None,
+                    interval: std::time::Duration::ZERO,
+                    signal: if notify == 1 { 0 } else { signal },
+                    value,
+                    clock: Some(args[0] as i32),
+                },
+            );
+            Some(id)
+        });
+        if let Some(id) = id {
+            state.process_signals.lock().unwrap_or_else(|p| p.into_inner()).timer_overruns.insert(id, (0, 0));
+        }
+        let Some(id) = id else {
+            return Some(negative_errno(libc::EAGAIN));
+        };
+        // An id the guest never received names no timer.
+        if memory.write_exact(args[2], &id.to_ne_bytes()).is_err() {
+            timers.with(|entries| entries.remove((own.0, own.1, TimerKind::Posix(id))));
+            return Some(negative_errno(libc::EFAULT));
+        }
+        return Some(0);
+    }
+    let key = (own.0, own.1, TimerKind::Posix(args[0] as i32));
+    if number == libc::SYS_timer_delete as u64 {
+        return Some(timers.with(|entries| {
+            let Some(entry) = entries.remove(key) else {
+                return negative_errno(libc::EINVAL);
+            };
+            drop_timer_signal(state, entry.signal, args[0] as i32);
+            state.process_signals.lock().unwrap_or_else(|p| p.into_inner()).timer_overruns.remove(&(args[0] as i32));
+            0
+        }));
+    }
+    if number == libc::SYS_timer_gettime as u64 || number == libc::SYS_timer_getoverrun as u64 {
+        let Some(entry) = timers.get(key) else {
+            return Some(negative_errno(libc::EINVAL));
+        };
+        if number == libc::SYS_timer_getoverrun as u64 {
+            return Some(i64::from(
+                state.process_signals.lock().unwrap_or_else(|p| p.into_inner())
+                    .timer_overruns.get(&(args[0] as i32)).map_or(0, |row| row.1),
+            ));
+        }
+        return Some(write_spec(memory, args[1], entry.interval, remaining(&entry)));
+    }
+    // timer_settime
+    let mut bytes = [0u8; 32];
+    if memory.read_exact(args[2], &mut bytes).is_err() {
+        return Some(negative_errno(libc::EFAULT));
+    }
+    let field = |at: usize| i64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+    if [0, 8, 16, 24].iter().any(|&at| field(at) < 0)
+        || field(8) >= 1_000_000_000
+        || field(24) >= 1_000_000_000
+        || args[1] & !1 != 0
+    {
+        return Some(negative_errno(libc::EINVAL));
+    }
+    let interval = std::time::Duration::new(field(0) as u64, field(8) as u32);
+    let mut delay = std::time::Duration::new(field(16) as u64, field(24) as u32);
+    let Some(entry) = timers.get(key) else {
+        return Some(negative_errno(libc::EINVAL));
+    };
+    if args[1] & 1 != 0 && !delay.is_zero() {
+        // The clock clock_gettime answers, whichever the run uses:
+        // the logical one where there is one, and the host's where
+        // the run reads real time. Never zero, which would put
+        // every absolute timer years away.
+        let now = match logical_nanos(state) {
+            Some(nanos) => match entry.clock {
+                Some(0) => nanos + LOGICAL_EPOCH_SECONDS * 1_000_000_000,
+                Some(11) => nanos + 37_000_000_000 + LOGICAL_EPOCH_SECONDS * 1_000_000_000,
+                _ => nanos,
+            },
+            None => {
+                let clock = match entry.clock {
+                    Some(0) => libc::CLOCK_REALTIME,
+                    Some(11) => libc::CLOCK_TAI,
+                    Some(7) => libc::CLOCK_BOOTTIME,
+                    _ => libc::CLOCK_MONOTONIC,
+                };
+                nix::time::clock_gettime(nix::time::ClockId::from_raw(clock))
+                    .map(|t| {
+                        let t = *t.as_ref();
+                        (t.tv_sec.max(0) as u64) * 1_000_000_000 + t.tv_nsec.max(0) as u64
+                    })
+                    .unwrap_or(0)
+            }
+        };
+        delay = std::time::Duration::from_nanos(
+            u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX).saturating_sub(now).max(1),
+        );
+    }
+    if !delay.is_zero() {
+        let Some(registry) = state.children.registry() else {
+            return Some(negative_errno(libc::EAGAIN));
+        };
+        if timers.ensure_thread(registry.control()).is_err() {
+            return Some(negative_errno(libc::EAGAIN));
+        }
+    }
+    let old = timers.with(|entries| {
+        let old = entries.get(key)?;
+        let mut entry = old.clone();
+        entry.interval = if delay.is_zero() { std::time::Duration::ZERO } else { interval.min(std::time::Duration::from_secs(9_000_000_000)) };
+        entry.deadline = (!delay.is_zero()).then(|| timer_deadline(delay));
+        drop_timer_signal(state, entry.signal, args[0] as i32);
+        state.process_signals.lock().unwrap_or_else(|p| p.into_inner())
+            .timer_overruns.insert(args[0] as i32, (0, 0));
+        entries.put(key, entry);
+        Some(old)
+    });
+    let Some(old) = old else {
+        return Some(negative_errno(libc::EINVAL));
+    };
+    // The new timer runs even where the old value couldn't be stored.
+    if args[3] != 0 {
+        let written = write_spec(memory, args[3], old.interval, remaining(&old));
+        if written != 0 {
+            return Some(written);
+        }
+    }
+    Some(0)
+}
+
+/// Linux drops a timer's queued signal when the timer is deleted or
+/// set again, matched by timer id rather than signal number.
+fn drop_timer_signal<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, signal: i32, id: i32) {
+    let mut process = state.process_signals.lock().unwrap_or_else(|p| p.into_inner());
+    if process.shared_pending.event(signal).is_some_and(|event| {
+        let info = event.siginfo();
+        i32::from_ne_bytes(info[8..12].try_into().unwrap()) == libc::SI_TIMER
+            && i32::from_ne_bytes(info[16..20].try_into().unwrap()) == id
+    }) {
+        process.shared_pending.remove(signal);
+    }
 }

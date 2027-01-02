@@ -2395,3 +2395,306 @@ fn a_null_setitimer_disarms() {
         0
     );
 }
+
+#[test]
+fn a_standalone_posix_timer_publishes_its_signal_and_an_exec_deletes_it() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let mut event = [0u8; 64];
+    event[..8].copy_from_slice(&77u64.to_ne_bytes());
+    event[8..12].copy_from_slice(&libc::SIGUSR1.to_ne_bytes());
+    memory.write(0x200, &event).unwrap();
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_timer_create as u64, [1, 0x200, 0x300, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    let mut id = [0u8; 4];
+    memory.read(0x300, &mut id).unwrap();
+    let id = i32::from_ne_bytes(id);
+    let mut timer = [0u8; 32];
+    timer[24..32].copy_from_slice(&50_000_000i64.to_ne_bytes());
+    memory.write(0x400, &timer).unwrap();
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_timer_settime as u64,
+                [id as u64, 0, 0x400, 0, 0, 0]
+            ),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_timer_gettime as u64,
+                [id as u64, 0x500, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EINTR)
+    );
+    let pending = executor
+        .take_pending_signal_for_delivery()
+        .unwrap()
+        .expect("timer");
+    assert_eq!(pending.event.signal(), libc::SIGUSR1);
+    assert_eq!(
+        i32::from_ne_bytes(pending.event.siginfo()[8..12].try_into().unwrap()),
+        libc::SI_TIMER
+    );
+    // An exec deletes POSIX timers and keeps the interval timer.
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_alarm as u64, [30, 0, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    executor
+        .state
+        .task_lifecycle
+        .lock()
+        .unwrap()
+        .reset_after_exec_with_signals(
+            executor.state.tid,
+            executor.state.pid,
+            executor.state.pgid,
+            &crate::credentials::CapabilitySets {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+                bounding: 0,
+                ambient: 0,
+            },
+            &executor.state.thread_signals.clone(),
+        );
+    // The exec commit does this after letting the lifecycle go.
+    let (timers, generation) = {
+        let table = executor.state.task_lifecycle.lock().unwrap();
+        (
+            table.timers.clone(),
+            table.get(executor.state.tid).unwrap().process_generation,
+        )
+    };
+    timers.after_exec((executor.state.pid, generation));
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_timer_gettime as u64,
+                [id as u64, 0x500, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EINVAL)
+    );
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_getitimer as u64, [0, 0x500, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    let mut left = [0u8; 32];
+    memory.read(0x500, &mut left).unwrap();
+    assert!(
+        i64::from_ne_bytes(left[16..24].try_into().unwrap()) > 0,
+        "the alarm survives"
+    );
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_timer_delete as u64, [id as u64, 0, 0, 0, 0, 0]),
+            &memory
+        ),
+        negative_errno(libc::EINVAL)
+    );
+}
+
+#[test]
+fn standalone_posix_timers_give_linux_answers_on_one_thread() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    macro_rules! call {
+        ($number:expr, $args:expr) => {
+            executor.execute(&SyscallRequest::new($number as u64, $args), &memory)
+        };
+    }
+    // BOOTTIME works; raw and coarse clocks can't back a timer.
+    assert_eq!(call!(libc::SYS_timer_create, [7, 0, 0x300, 0, 0, 0]), 0);
+    for clock in [4_u64, 5, 6] {
+        assert_eq!(
+            call!(libc::SYS_timer_create, [clock, 0, 0x300, 0, 0, 0]),
+            negative_errno(libc::EOPNOTSUPP)
+        );
+    }
+    // An id that can't be written names no timer: the next create
+    // gets the same number back.
+    assert_eq!(
+        call!(libc::SYS_timer_create, [1, 0, 0x9_0000, 0, 0, 0]),
+        negative_errno(libc::EFAULT)
+    );
+    assert_eq!(call!(libc::SYS_timer_create, [1, 0, 0x300, 0, 0, 0]), 0);
+    let mut id = [0u8; 4];
+    memory.read(0x300, &mut id).unwrap();
+    assert_eq!(i32::from_ne_bytes(id), 1);
+    // A periodic timer whose signal stays pending overruns, and a
+    // failed old-value store doesn't take the new timer back.
+    let mut timer = [0u8; 32];
+    timer[8..16].copy_from_slice(&20_000_000i64.to_ne_bytes());
+    timer[24..32].copy_from_slice(&20_000_000i64.to_ne_bytes());
+    memory.write(0x400, &timer).unwrap();
+    assert_eq!(
+        call!(libc::SYS_timer_settime, [1, 0, 0x400, 0x9_0000, 0, 0]),
+        negative_errno(libc::EFAULT)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    // Native Linux, measured: the count is 0 while the signal is
+    // pending, the missed periods after it's taken, and the same
+    // again on a second call.
+    assert_eq!(call!(libc::SYS_timer_getoverrun, [1, 0, 0, 0, 0, 0]), 0);
+    while executor.take_pending_signal_for_delivery().unwrap().is_some() {}
+    let overruns = call!(libc::SYS_timer_getoverrun, [1, 0, 0, 0, 0, 0]);
+    assert!(overruns >= 1, "{overruns}");
+    assert_eq!(call!(libc::SYS_timer_getoverrun, [1, 0, 0, 0, 0, 0]), overruns);
+    // Exit takes a periodic timer with it: the child arms one and
+    // ends, and no signal reaches the parent from its timer.
+    let mut child = executor.fork_child(executor.state.pid + 1, false, false).unwrap();
+    let mut event = [0u8; 64];
+    event[8..12].copy_from_slice(&libc::SIGUSR2.to_ne_bytes());
+    memory.write(0x500, &event).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_timer_create as u64, [1, 0x500, 0x300, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_timer_settime as u64, [0, 0, 0x400, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    child.retire_current_thread(reverie::ExitStatus::Exited(0), true);
+    let timers = executor.state.task_lifecycle.lock().unwrap().timers.clone();
+    assert_eq!(timers.threads_started(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    while executor.take_pending_signal_for_delivery().unwrap().is_some() {}
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    // Only the parent's own periodic timer may speak again.
+    if let Some(pending) = executor.take_pending_signal_for_delivery().unwrap() {
+        assert_eq!(pending.event.signal(), libc::SIGALRM);
+    }
+}
+
+#[test]
+fn timer_create_separates_invalid_signals_from_refused_ones() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    for (signal, want) in [
+        (0, negative_errno(libc::EINVAL)),
+        (65, negative_errno(libc::EINVAL)),
+        (34, negative_errno(libc::ENOSYS)),
+        (libc::SIGKILL, negative_errno(libc::ENOSYS)),
+        (libc::SIGSTOP, negative_errno(libc::ENOSYS)),
+    ] {
+        let mut event = [0u8; 64];
+        event[8..12].copy_from_slice(&signal.to_ne_bytes());
+        memory.write(0x200, &event).unwrap();
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_timer_create as u64, [1, 0x200, 0x300, 0, 0, 0]),
+                &memory
+            ),
+            want,
+            "signal {signal}"
+        );
+    }
+}
+
+#[test]
+fn timer_overruns_snapshot_at_delivery_and_delete_drops_the_signal() {
+    let root = TestDir::new();
+    let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111])).build());
+    let mut e = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap(); memory.enable_user_access();
+    macro_rules! call { ($n:expr,$a:expr) => { e.execute(&SyscallRequest::new($n as u64,$a),&memory) }; }
+    for clock in [2_u64,3,8,9,u64::MAX] {
+        assert_eq!(call!(libc::SYS_timer_create,[clock,0,0x300,0,0,0]), negative_errno(libc::ENOSYS), "clock {clock}");
+        let _ = e.take_unsupported_refusal();
+    }
+    assert_eq!(call!(libc::SYS_timer_create,[100,0,0x300,0,0,0]), negative_errno(libc::EINVAL));
+    assert_eq!(call!(libc::SYS_timer_create,[1,0,0x300,0,0,0]),0);
+    let mut timer=[0u8;32]; timer[8..16].copy_from_slice(&20_000_000i64.to_ne_bytes()); timer[24..32].copy_from_slice(&20_000_000i64.to_ne_bytes()); memory.write(0x400,&timer).unwrap();
+    assert_eq!(call!(libc::SYS_timer_settime,[0,0,0x400,0,0,0]),0);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    while e.take_pending_signal_for_delivery().unwrap().is_some() {}
+    let first=call!(libc::SYS_timer_getoverrun,[0,0,0,0,0,0]); assert!(first>=1,"{first}");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(call!(libc::SYS_timer_getoverrun,[0,0,0,0,0,0]), first, "a later firing does not move the delivered count");
+    // Delete with its signal queued, then a new timer meets nothing.
+    assert_eq!(call!(libc::SYS_timer_delete,[0,0,0,0,0,0]),0);
+    assert!(e.take_pending_signal_for_delivery().unwrap().is_none());
+    // Setting again drops the queued signal too.
+    assert_eq!(call!(libc::SYS_timer_create,[1,0,0x300,0,0,0]),0);
+    assert_eq!(call!(libc::SYS_timer_settime,[0,0,0x400,0,0,0]),0);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    memory.write(0x400,&[0u8;32]).unwrap();
+    assert_eq!(call!(libc::SYS_timer_settime,[0,0,0x400,0,0,0]),0);
+    assert!(e.take_pending_signal_for_delivery().unwrap().is_none());
+    let mut timer=[0u8;32]; timer[8..16].copy_from_slice(&20_000_000i64.to_ne_bytes()); timer[24..32].copy_from_slice(&20_000_000i64.to_ne_bytes()); memory.write(0x400,&timer).unwrap();
+    assert_eq!(call!(libc::SYS_timer_settime,[0,0,0x400,0,0,0]),0);
+    assert!(e.take_pending_signal_for_delivery().unwrap().is_none());
+    assert_eq!(call!(libc::SYS_timer_getoverrun,[0,0,0,0,0,0]),0);
+    assert_eq!(call!(libc::SYS_timer_delete,[0,0,0,0,0,0]),0);
+    // An exec drops the row and its queued signal together.
+    assert_eq!(call!(libc::SYS_timer_create,[1,0,0x300,0,0,0]),0);
+    assert_eq!(call!(libc::SYS_timer_settime,[0,0,0x400,0,0,0]),0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    e.replace_after_exec(test_state(&root.0)).unwrap();
+    assert!(e.take_pending_signal_for_delivery().unwrap().is_none());
+    assert_eq!(call!(libc::SYS_timer_create,[1,0,0x300,0,0,0]),0);
+    assert_eq!(call!(libc::SYS_timer_getoverrun,[0,0,0,0,0,0]),0);
+}

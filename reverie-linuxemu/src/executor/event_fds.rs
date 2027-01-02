@@ -586,7 +586,7 @@ pub(super) fn take_signal_event_locked<S: reverie::provider::AddressSpaceOwner>(
         SignalSelection::SignalFd(mask) => pending.take_signalfd_matching(mask, &generations),
         SignalSelection::TimedWait(mask) => pending.take_matching(mask, &generations),
     };
-    let pending = if let Some(event) = take(&mut thread.pending) {
+    let mut pending = if let Some(event) = take(&mut thread.pending) {
         PendingSignal {
             event,
             domain: PendingSignalDomain::Thread,
@@ -599,6 +599,19 @@ pub(super) fn take_signal_event_locked<S: reverie::provider::AddressSpaceOwner>(
     } else {
         return Ok(None);
     };
+    {
+        let info = pending.event.siginfo();
+        let field = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap());
+        if field(8) == libc::SI_TIMER {
+            let row = process.timer_overruns.entry(field(16)).or_insert((0, 0));
+            row.1 = row.0;
+            let mut info = info;
+            info[20..24].copy_from_slice(&row.1.to_ne_bytes());
+            if let Ok(event) = reverie::SignalEvent::new(pending.event.signal(), info, pending.event.target()) {
+                pending.event = event;
+            }
+        }
+    }
     if let Some(identity) = identity {
         process.dequeue_sequence += 1;
         let sequence = process.dequeue_sequence;
