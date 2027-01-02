@@ -2790,6 +2790,14 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 return std::future::pending().await;
             }
 
+            Ok(ProviderOutcome::Exited { .. }) => {
+                // Nothing reports an exit through the trait yet; the
+                // executor still stages it for take_exit.
+                self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
+                    "KVM provider reported an exit outcome before it's wired".to_owned(),
+                )));
+                return std::future::pending().await;
+            }
             Ok(ProviderOutcome::Interrupted) => {
                 // Only a provider whose kernel is the host kernel can report
                 // a call that a signal stopped before it ran. KVM's provider

@@ -136,9 +136,8 @@ pub use request::SyscallRequest;
 /// [`ProviderOutcome::Cancelled`] and [`ProviderOutcome::ThreadGroupExited`]
 /// produce no syscall result at all: the call never returns to the issuing
 /// task. [`ProviderOutcome::Interrupted`] produces none either: the call did
-/// not run. The remaining outcome, an exit, is added in a later step. Until then
-/// an implementation reports it to its backend outside this trait, after
-/// `execute` returns `Return` with the call's raw result.
+/// not run. [`ProviderOutcome::Exited`] is the exit that used to be reported
+/// outside this trait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderOutcome<Plan> {
     /// The raw Linux result: a nonnegative value, or `-errno` for a Linux
@@ -205,6 +204,52 @@ pub enum ProviderOutcome<Plan> {
     /// the host kernel produces it, where the guest task itself runs the call
     /// and a signal can stop the task before the syscall instruction.
     Interrupted,
+    /// The task called `exit` or `exit_group`, and the provider committed
+    /// it. There's no result, because the call doesn't return. Until this
+    /// existed an implementation reported an exit to its backend outside
+    /// this trait, after `execute` returned `Return`.
+    Exited {
+        /// Whether the whole thread group ends.
+        group: bool,
+        /// The committed status, masked the way Linux masks it.
+        status: crate::ExitStatus,
+    },
+}
+
+/// How a lifecycle call's record closes for one outcome.
+///
+/// `None` means completion closes it instead, and completion always runs:
+/// a staged action hasn't taken effect when the provider answers, and a
+/// plain success still needs the backend to say what it did. A caller that
+/// drops the record instead closes it as backend failure.
+pub fn lifecycle_close<Plan>(
+    outcome: &ProviderOutcome<Plan>,
+    kind: lifecycle::CallKind,
+    issued: bool,
+) -> Option<lifecycle::CallClose> {
+    use lifecycle::CallClose;
+    use lifecycle::RefusalReason;
+    Some(match outcome {
+        ProviderOutcome::Return(raw) if *raw < 0 && issued => CallClose::Failed(*raw),
+        ProviderOutcome::Return(raw) if *raw < 0 => {
+            CallClose::Refused(RefusalReason::NoReasonGiven)
+        }
+        ProviderOutcome::Return(_) => return None,
+        ProviderOutcome::Process { .. } | ProviderOutcome::SegmentBase { .. } => return None,
+        ProviderOutcome::Cancelled | ProviderOutcome::ThreadGroupExited { .. } if issued => {
+            CallClose::CallerGone
+        }
+        ProviderOutcome::Cancelled | ProviderOutcome::ThreadGroupExited { .. } => {
+            CallClose::Refused(RefusalReason::AlreadyEnding)
+        }
+        ProviderOutcome::Interrupted if issued => CallClose::BackedOut,
+        ProviderOutcome::Interrupted => CallClose::Abandoned,
+        ProviderOutcome::Exited { status, .. } if kind == lifecycle::CallKind::Exit && issued => {
+            CallClose::Exited(*status)
+        }
+        // A provider bug, reported as one rather than aborting the backend.
+        ProviderOutcome::Exited { .. } => CallClose::BackendFailure,
+    })
 }
 
 /// A segment register whose base a task can set
@@ -346,5 +391,141 @@ pub trait LinuxProvider: Send + Sync {
     /// is reported loudly instead of passing as a plausible Linux errno.
     fn take_unsupported_refusal(&mut self) -> Option<crate::UnsupportedRefusal> {
         None
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_outcome_tests {
+    use super::lifecycle::*;
+    use super::*;
+
+    #[test]
+    fn every_outcome_closes_or_defers_by_name() {
+        let close = |o: ProviderOutcome<()>| lifecycle_close(&o, CallKind::Fork, false);
+        assert_eq!(
+            close(ProviderOutcome::Return(-11)),
+            Some(CallClose::Refused(RefusalReason::NoReasonGiven))
+        );
+        assert_eq!(close(ProviderOutcome::Return(3)), None);
+        assert_eq!(
+            close(ProviderOutcome::Process {
+                result: 3,
+                plan: ()
+            }),
+            None
+        );
+        assert_eq!(
+            close(ProviderOutcome::SegmentBase {
+                result: 0,
+                register: SegmentRegister::Fs,
+                base: 1
+            }),
+            None
+        );
+        assert_eq!(
+            close(ProviderOutcome::Cancelled),
+            Some(CallClose::Refused(RefusalReason::AlreadyEnding))
+        );
+        assert_eq!(
+            close(ProviderOutcome::ThreadGroupExited {
+                status: crate::ExitStatus::Exited(9)
+            }),
+            Some(CallClose::Refused(RefusalReason::AlreadyEnding))
+        );
+        assert_eq!(
+            close(ProviderOutcome::Interrupted),
+            Some(CallClose::Abandoned)
+        );
+        assert_eq!(
+            lifecycle_close::<()>(
+                &ProviderOutcome::Exited {
+                    group: true,
+                    status: crate::ExitStatus::Exited(7)
+                },
+                CallKind::Exit,
+                true
+            ),
+            Some(CallClose::Exited(crate::ExitStatus::Exited(7)))
+        );
+        for outcome in [
+            ProviderOutcome::<()>::Cancelled,
+            ProviderOutcome::ThreadGroupExited {
+                status: crate::ExitStatus::Exited(9),
+            },
+        ] {
+            assert_eq!(
+                lifecycle_close(&outcome, CallKind::Fork, true),
+                Some(CallClose::CallerGone)
+            );
+        }
+        assert_eq!(
+            lifecycle_close(&ProviderOutcome::<()>::Interrupted, CallKind::Fork, true),
+            Some(CallClose::BackedOut)
+        );
+    }
+    #[test]
+    fn a_fork_cannot_exit() {
+        assert_eq!(
+            lifecycle_close::<()>(
+                &ProviderOutcome::Exited {
+                    group: false,
+                    status: crate::ExitStatus::Exited(0)
+                },
+                CallKind::Fork,
+                true
+            ),
+            Some(CallClose::BackendFailure)
+        );
+    }
+    #[test]
+    fn every_close_passes_the_record_transition() {
+        let outcomes = [
+            ProviderOutcome::<()>::Return(-11),
+            ProviderOutcome::Return(3),
+            ProviderOutcome::Cancelled,
+            ProviderOutcome::Interrupted,
+            ProviderOutcome::ThreadGroupExited {
+                status: crate::ExitStatus::Exited(9),
+            },
+            ProviderOutcome::Exited {
+                group: true,
+                status: crate::ExitStatus::Exited(7),
+            },
+            ProviderOutcome::Process {
+                result: 3,
+                plan: (),
+            },
+            ProviderOutcome::SegmentBase {
+                result: 0,
+                register: SegmentRegister::Fs,
+                base: 1,
+            },
+        ];
+        for kind in [CallKind::Fork, CallKind::Exit] {
+            for issued in [false, true] {
+                for outcome in &outcomes {
+                    if let Some(close) = lifecycle_close(outcome, kind, issued) {
+                        let state = if issued {
+                            CallState::Issued
+                        } else {
+                            CallState::Asked
+                        };
+                        assert!(
+                            call_transition(
+                                CallKey {
+                                    task: TaskKey::Slot(1),
+                                    call: 0
+                                },
+                                kind,
+                                state,
+                                CallStep::Close(close)
+                            )
+                            .is_ok(),
+                            "{kind:?} {issued} {outcome:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
