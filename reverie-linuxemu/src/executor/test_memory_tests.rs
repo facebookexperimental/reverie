@@ -2131,6 +2131,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
     type Deferred<'a> = ();
     fn rebind_from(&mut self, other: &Self) { *self = other.clone(); }
     fn defer_notifications(&self) {}
+    fn empty_like(&self) -> crate::Result<Self> { Ok(Self::new()) }
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
             inner: weak.0.upgrade()?,
@@ -2165,4 +2166,16 @@ fn binding_the_second_memory_records_its_observer() {
     executor.bind_address_space(&memory);
     assert_eq!(executor.state.address_spaces.lock().unwrap().0.len(), 1);
     assert_eq!(executor.heap_region().0, executor.state.mm.heap_base);
+}
+
+#[test]
+fn forking_and_validation_memory_work_over_the_second_memory() {
+    let executor =
+        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let child = executor.fork_child(2, false, false).unwrap();
+    assert_eq!(child.state.pid, 2);
+    assert!(child.address_space.is_none());
+    let memory = TestMemory::new();
+    let empty = memory.empty_like().unwrap();
+    assert_ne!(memory.space_id(), empty.space_id());
 }

@@ -89,6 +89,9 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn rebind_from(&mut self, other: &Self) {
         GuestMemory::rebind_from(self, other);
     }
+    fn empty_like(&self) -> Result<Self> {
+        GuestMemory::new(self.guest_base(), self.len())
+    }
     fn shares_parent(&self) -> bool {
         self.shares_parent_address_space()
     }

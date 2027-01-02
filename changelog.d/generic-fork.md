@@ -1,0 +1,1 @@
+- LinuxEmu forks tasks for any memory owner, and owners can make an empty validation space.

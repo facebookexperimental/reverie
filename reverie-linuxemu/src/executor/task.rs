@@ -983,6 +983,402 @@ where
             .map_or(self.state.mm.heap_base, |values| values.program_break.get());
         (self.state.mm.heap_base, program_break)
     }
+    /// Direct backend/test entry, without staged clone flags:
+    /// `share_address_space` selects the `CLONE_VM | CLONE_VFORK`
+    /// pair, otherwise plain-fork flags 0. Staged guest clones use
+    /// [`Self::fork_child_with_clone_flags`] with validated flags.
+    pub fn fork_child(
+        &self,
+        child_pid: i32,
+        clear_sighand: bool,
+        share_address_space: bool,
+    ) -> crate::Result<Self> {
+        let clone_flags = if share_address_space {
+            libc::CLONE_VM as u64 | libc::CLONE_VFORK as u64
+        } else {
+            0
+        };
+        self.fork_child_with_clone_flags(child_pid, clear_sighand, share_address_space, clone_flags)
+    }
+
+
+    /// [`Self::fork_child`], with the validated clone flags the
+    /// staged [`ProcessAction::Fork`] carries, for extension slot
+    /// lifecycle.
+    pub fn fork_child_with_clone_flags(
+        &self,
+        child_pid: i32,
+        clear_sighand: bool,
+        share_address_space: bool,
+        clone_flags: u64,
+    ) -> crate::Result<Self> {
+        let terminal_cleanup = self
+            .terminal_factory
+            .as_ref()
+            .map(crate::terminal_cleanup::CleanupFactory::spawn)
+            .transpose()?;
+        // Declare owned child state and its cleanup scope before either guard.
+        let mut state;
+        let file_table;
+        let _child_retirement;
+        let _retirement = self.state.file_retirement.hold();
+        // The child copies the table as it is now, under its lock, which the
+        // lock order takes before the signal transaction: this task's private
+        // copies are as of its last install, and a sibling's close or dup2
+        // since may have replaced some (`FileTableState::fork_descriptors`).
+        let parent_table = self.file_table.clone();
+        let shared_files = parent_table.lock().expect("KVM file-table lock poisoned");
+        let transaction = self.state.signal_transaction.clone();
+        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+        if !self
+            .state
+            .process_signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .signalfd_masks
+            .is_empty()
+        {
+            return Err(crate::Error::UnexpectedVcpuExit(
+                "cannot fork a KVM process while a virtual signalfd is open".to_owned(),
+            ));
+        }
+        state = self.state.try_clone_for_fork_locked(
+            child_pid,
+            shared_files.fork_descriptors(&self.state.file_retirement)?,
+            crate::extension::ExtensionClone::for_process(clone_flags),
+        )?;
+        drop(shared_files);
+        _child_retirement = state.file_retirement.hold();
+        if share_address_space {
+            state.thp_disabled = self.state.thp_disabled.clone();
+            state.pkey_zero_claimed = self.state.pkey_zero_claimed.clone();
+        }
+        state.dumpable = self.current_dumpable();
+        if clear_sighand {
+            state
+                .process_signals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .dispositions
+                .retain(|_, action| action.is_ignored());
+        }
+        let address_space = None;
+        file_table = Arc::new(std::sync::Mutex::new(FileTableState::try_from_elf(&state)?));
+        // The child's table holds its pidfds' records now.
+        state.pidfd_holds.clear();
+        let task_generation = {
+            let mut lifecycle = state
+                .task_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let generation = lifecycle.register_child(&state);
+            // The child is born with its creator's capability sets,
+            // which its inherited credentials carry: publish those,
+            // not the full ones a first task registers with.
+            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
+            if let Err(errno) = lifecycle.inherit_real_parent(
+                state.tid,
+                generation,
+                self.admitted_signal_identity(),
+                false,
+            ) {
+                lifecycle.remove(state.tid, generation);
+                return Err(crate::Error::Reverie(errno.into()));
+            }
+            generation
+        };
+        let process_generation = state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(state.tid)
+            .expect("registered KVM task exists")
+            .process_generation;
+        let sigchld_auto_reap = sigchld_auto_reaps(&state);
+        let signal_binding = match self.signal_registry.register(
+            &state,
+            &file_table,
+            process_generation,
+            Some(reverie::SignalProcessId {
+                tgid: reverie::Pid::from_raw(self.state.pid),
+                generation: self.process_generation,
+            }),
+        ) {
+            Ok(binding) => binding,
+            Err(parent) => {
+                state
+                    .task_lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(state.tid, task_generation);
+                return Err(crate::Error::UnexpectedVcpuExit(format!(
+                    "KVM process {} registered a child after parent generation {}:{} became terminal",
+                    state.pid,
+                    parent.tgid.as_raw(),
+                    parent.generation,
+                )));
+            }
+        };
+        state.children = ChildWaitContext::bind(
+            self.signal_registry.clone(),
+            reverie::SignalTaskIdentity {
+                process: reverie::SignalProcessId {
+                    tgid: reverie::Pid::from_raw(state.pid),
+                    generation: process_generation,
+                },
+                tid: reverie::Pid::from_raw(state.tid),
+                task_generation,
+            },
+        );
+        let child = Self {
+            state,
+            task_generation,
+            process_generation,
+            signal_registry: self.signal_registry.clone(),
+            signal_binding,
+            signal_callback_nonce: 0,
+            parent_death_exec: Mutex::new(None),
+            terminal_factory: self.terminal_factory.clone(),
+            terminal_cleanup,
+            terminal_backend_stdin: None,
+            parked_signals: None,
+            completed_signal_effects: Vec::new(),
+            signal_effect_raw_result: None,
+            unsupported_refusal: None,
+            address_space,
+            file_table,
+            file_table_task_owner: Some(Arc::new(())),
+            output: self.output.clone(),
+            owns_output: false,
+            next_pid: self.next_pid.clone(),
+            sigchld_auto_reap: Arc::new(AtomicBool::new(sigchld_auto_reap)),
+            pending_processes: std::collections::BTreeMap::new(),
+            completed_processes: Vec::new(),
+            unstarted_tool_cleanup: Mutex::new(Vec::new()),
+            transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            namespace_orphanage: self.namespace_orphanage.clone(),
+            process_action: None,
+            lifecycle_observer: self.lifecycle_observer.clone(),
+            lifecycle_calls: 0,
+            staged_record: None,
+            staged_result: None,
+            exit_record: None,
+            task_record: None,
+            exit_cause: None,
+            lifecycle_stack: Default::default(),
+            lifecycle_stack_ids: 0,
+            pending_segment: None,
+            current_user_stack_pointer: None,
+            exit_status: None,
+            exit_group: false,
+            forced_exit: false,
+            clear_child_tid: None,
+            vfork_parent: share_address_space.then_some(reverie::SignalProcessId {
+                tgid: reverie::Pid::from_raw(self.state.pid),
+                generation: self.process_generation,
+            }),
+        };
+        Ok(child)
+    }
+
+    // TODO-HUMAN-REVIEW(PR-172): Review shared address-space and output ownership.
+    /// Direct backend/test entry: creates the thread with the
+    /// required thread-clone flag set. Staged guest clones use
+    /// [`Self::thread_child_with_clone_flags`] with validated flags.
+    pub fn thread_child(&self, child_tid: i32) -> crate::Result<Self> {
+        self.thread_child_with_clone_flags(child_tid, THREAD_CLONE_REQUIRED_FLAGS)
+    }
+
+    /// [`Self::thread_child`], with the validated clone flags the
+    /// staged [`ProcessAction::Thread`] carries, for extension slot
+    /// lifecycle.
+    pub fn thread_child_with_clone_flags(
+        &self,
+        child_tid: i32,
+        clone_flags: u64,
+    ) -> crate::Result<Self> {
+        let observe_ignored = self.state.thread_signals.lock().observe_ignored;
+        self.thread_child_inner(child_tid, observe_ignored, clone_flags)
+    }
+
+    pub fn thread_child_with_signal_observation(
+        &self,
+        child_tid: i32,
+        observe_ignored: bool,
+    ) -> crate::Result<Self> {
+        self.thread_child_inner(child_tid, observe_ignored, THREAD_CLONE_REQUIRED_FLAGS)
+    }
+
+    /// [`Self::thread_child_with_signal_observation`], with the
+    /// validated clone flags the staged [`ProcessAction::Thread`]
+    /// carries.
+    pub fn thread_child_with_signal_observation_and_clone_flags(
+        &self,
+        child_tid: i32,
+        observe_ignored: bool,
+        clone_flags: u64,
+    ) -> crate::Result<Self> {
+        self.thread_child_inner(child_tid, observe_ignored, clone_flags)
+    }
+
+    fn thread_child_inner(
+        &self,
+        child_tid: i32,
+        observe_ignored: bool,
+        clone_flags: u64,
+    ) -> crate::Result<Self> {
+        let terminal_cleanup = self
+            .terminal_factory
+            .as_ref()
+            .map(crate::terminal_cleanup::CleanupFactory::spawn)
+            .transpose()?;
+        // Declare owned child state and its cleanup scope before either guard.
+        let mut state;
+        let _child_retirement;
+        let _retirement = self.state.file_retirement.hold();
+        let transaction = self.state.signal_transaction.clone();
+        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+        // Controlled mode admits new task generations through the Tool before
+        // any delivery permit. A pending process signal no longer makes physical
+        // thread creation race a backend-selected recipient. An open signalfd
+        // is no obstacle: each thread's probe reads its own queue.
+        if self.parent_death_enrolled()
+            || (!self.signal_controlled() && self.has_shared_pending_signal())
+        {
+            return Err(crate::Error::UnexpectedVcpuExit(
+                "cannot create a KVM guest thread while a process-directed signal lacks a selected recipient"
+                    .to_owned(),
+            ));
+        }
+        state = self.state.try_clone_for_fork_locked(
+            child_tid,
+            ForkDescriptors::of_state(&self.state)?,
+            crate::extension::ExtensionClone::thread(clone_flags),
+        )?;
+        _child_retirement = state.file_retirement.hold();
+        state.pid = self.state.pid;
+        state.ppid = self.state.ppid;
+        state.orphan_reaper_pid = self.state.orphan_reaper_pid.clone();
+        // A CLONE_THREAD worker stays inside the same process, so it inherits the
+        // thread group leader's position in the traced process tree.
+        state.is_traced_tree_root = self.state.is_traced_tree_root;
+        state.dumpable = self.current_dumpable();
+        state.thread_group_leader_name = self.state.thread_group_leader_name.clone();
+        state.thp_disabled = self.state.thp_disabled.clone();
+        state.pkey_zero_claimed = self.state.pkey_zero_claimed.clone();
+        state.logical_clock = self.state.logical_clock.clone();
+        state.refusal_log = self.state.refusal_log.clone();
+        state.peak_rss = self.state.peak_rss.clone();
+        state.resource_limits = self.state.resource_limits.clone();
+        state.process_signals = self.state.process_signals.clone();
+        state.pipe_owner_process = self.state.pipe_owner_process.clone();
+        // The fork helper made private-table bindings. CLONE_FILES instead
+        // shares logical entry lifetime with the authoritative parent table.
+        state.poll_table_id = self.state.poll_table_id.clone();
+        for slot in state.slots.values_mut() { slot.native_poll = None; }
+        for (fd, binding) in self.state.native_poll_fds() { state.set_native_poll(fd, Some(binding)).expect("thread install: a poll binding without its slot"); }
+        state.signal_transaction = self.state.signal_transaction.clone();
+        state.thread_signals = self.state.thread_signals.for_clone_thread();
+        state.thread_signals.lock().observe_ignored = observe_ignored;
+        let task_generation = {
+            let mut lifecycle = state
+                .task_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let generation = lifecycle.register_child(&state);
+            // The new thread is born with its creator's capability
+            // sets, as a forked child is: publish its own sets.
+            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
+            if let Err(errno) = lifecycle.inherit_real_parent(
+                state.tid,
+                generation,
+                self.admitted_signal_identity(),
+                true,
+            ) {
+                lifecycle.remove(state.tid, generation);
+                return Err(crate::Error::Reverie(errno.into()));
+            }
+            generation
+        };
+        let process_generation = state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(state.tid)
+            .expect("registered KVM task exists")
+            .process_generation;
+        state.children = ChildWaitContext::bind(
+            self.signal_registry.clone(),
+            reverie::SignalTaskIdentity {
+                process: reverie::SignalProcessId {
+                    tgid: reverie::Pid::from_raw(state.pid),
+                    generation: process_generation,
+                },
+                tid: reverie::Pid::from_raw(state.tid),
+                task_generation,
+            },
+        );
+        let mut child = Self {
+            state,
+            task_generation,
+            process_generation,
+            signal_registry: self.signal_registry.clone(),
+            signal_binding: self.signal_binding.clone(),
+            signal_callback_nonce: 0,
+            parent_death_exec: Mutex::new(None),
+            terminal_factory: self.terminal_factory.clone(),
+            terminal_cleanup,
+            terminal_backend_stdin: None,
+            parked_signals: None,
+            completed_signal_effects: Vec::new(),
+            signal_effect_raw_result: None,
+            unsupported_refusal: None,
+            address_space: self.address_space.clone(),
+            file_table: self.file_table.clone(),
+            file_table_task_owner: self.file_table_task_owner.clone(),
+            output: self.output.clone(),
+            owns_output: false,
+            next_pid: self.next_pid.clone(),
+            sigchld_auto_reap: self.sigchld_auto_reap.clone(),
+            pending_processes: std::collections::BTreeMap::new(),
+            completed_processes: Vec::new(),
+            unstarted_tool_cleanup: Mutex::new(Vec::new()),
+            transferred_processes: self.transferred_processes.clone(),
+            namespace_orphanage: self.namespace_orphanage.clone(),
+            process_action: None,
+            lifecycle_observer: self.lifecycle_observer.clone(),
+            lifecycle_calls: 0,
+            staged_record: None,
+            staged_result: None,
+            exit_record: None,
+            task_record: None,
+            exit_cause: None,
+            lifecycle_stack: Default::default(),
+            lifecycle_stack_ids: 0,
+            pending_segment: None,
+            current_user_stack_pointer: None,
+            exit_status: None,
+            exit_group: false,
+            forced_exit: false,
+            clear_child_tid: None,
+            vfork_parent: None,
+        };
+        // The child's copies are copies of this task's. Install the table into
+        // them under its lock, which comes before the signal transaction, so
+        // they are current and registered before a sibling can retire an entry
+        // they copy (PrivateCopies): a thread that parks before its first call
+        // must not keep a closed pipe end open.
+        drop(_transaction);
+        let file_table = child.file_table.clone();
+        file_table
+            .lock()
+            .expect("KVM file-table lock poisoned")
+            .install(&mut child.state)?;
+        // The table they share holds the pidfds' records, so a thread that
+        // parks before its first call keeps no pidfd that the table closes.
+        child.state.pidfd_holds.clear();
+        Ok(child)
+    }
 }
 
 impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
@@ -1004,7 +1400,6 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
     }
-
 
     pub(super) fn execute_accept(
         &mut self,
@@ -1488,19 +1883,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                 &mut self.unsupported_refusal,
             );
         }
-        // After the validation load and before staging, so EACCES and
-        // ENOEXEC still come first, and before the worker refusal below,
-        // so a worker's exec of such a program ends the run too. The
-        // wrapper that every route returns through does the ending.
         if let Some(identity) = self.state.extension_table.identity() {
-            match crate::credentials::check_executable_credentials(
-                executable_file.as_deref(),
-                identity,
-            ) {
-                Ok(Some(refusal)) => {
-                    self.unsupported_refusal = Some(refusal);
-                    return negative_errno(libc::ENOSYS);
-                }
+            match crate::credentials::check_executable_credentials(executable_file.as_deref(), identity) {
+                Ok(Some(refusal)) => { self.unsupported_refusal = Some(refusal); return negative_errno(libc::ENOSYS); }
                 Ok(None) => {}
                 Err(error) => return io_error(error),
             }
@@ -1523,410 +1908,6 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             envp,
         });
         0
-    }
-
-    /// Direct backend/test entry, without staged clone flags:
-    /// `share_address_space` selects the `CLONE_VM | CLONE_VFORK`
-    /// pair, otherwise plain-fork flags 0. Staged guest clones use
-    /// [`Self::fork_child_with_clone_flags`] with validated flags.
-    pub fn fork_child(
-        &self,
-        child_pid: i32,
-        clear_sighand: bool,
-        share_address_space: bool,
-    ) -> crate::Result<Self> {
-        let clone_flags = if share_address_space {
-            libc::CLONE_VM as u64 | libc::CLONE_VFORK as u64
-        } else {
-            0
-        };
-        self.fork_child_with_clone_flags(child_pid, clear_sighand, share_address_space, clone_flags)
-    }
-
-    /// [`Self::fork_child`], with the validated clone flags the
-    /// staged [`ProcessAction::Fork`] carries, for extension slot
-    /// lifecycle.
-    pub fn fork_child_with_clone_flags(
-        &self,
-        child_pid: i32,
-        clear_sighand: bool,
-        share_address_space: bool,
-        clone_flags: u64,
-    ) -> crate::Result<Self> {
-        let terminal_cleanup = self
-            .terminal_factory
-            .as_ref()
-            .map(crate::terminal_cleanup::CleanupFactory::spawn)
-            .transpose()?;
-        // Declare owned child state and its cleanup scope before either guard.
-        let mut state;
-        let file_table;
-        let _child_retirement;
-        let _retirement = self.state.file_retirement.hold();
-        // The child copies the table as it is now, under its lock, which the
-        // lock order takes before the signal transaction: this task's private
-        // copies are as of its last install, and a sibling's close or dup2
-        // since may have replaced some (`FileTableState::fork_descriptors`).
-        let parent_table = self.file_table.clone();
-        let shared_files = parent_table.lock().expect("KVM file-table lock poisoned");
-        let transaction = self.state.signal_transaction.clone();
-        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
-        if !self
-            .state
-            .process_signals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .signalfd_masks
-            .is_empty()
-        {
-            return Err(crate::Error::UnexpectedVcpuExit(
-                "cannot fork a KVM process while a virtual signalfd is open".to_owned(),
-            ));
-        }
-        state = self.state.try_clone_for_fork_locked(
-            child_pid,
-            shared_files.fork_descriptors(&self.state.file_retirement)?,
-            crate::extension::ExtensionClone::for_process(clone_flags),
-        )?;
-        drop(shared_files);
-        _child_retirement = state.file_retirement.hold();
-        if share_address_space {
-            state.thp_disabled = self.state.thp_disabled.clone();
-            state.pkey_zero_claimed = self.state.pkey_zero_claimed.clone();
-        }
-        state.dumpable = self.current_dumpable();
-        if clear_sighand {
-            state
-                .process_signals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .dispositions
-                .retain(|_, action| action.is_ignored());
-        }
-        let address_space = None;
-        file_table = Arc::new(std::sync::Mutex::new(FileTableState::try_from_elf(&state)?));
-        // The child's table holds its pidfds' records now.
-        state.pidfd_holds.clear();
-        let task_generation = {
-            let mut lifecycle = state
-                .task_lifecycle
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let generation = lifecycle.register_child(&state);
-            // The child is born with its creator's capability sets,
-            // which its inherited credentials carry: publish those,
-            // not the full ones a first task registers with.
-            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
-            if let Err(errno) = lifecycle.inherit_real_parent(
-                state.tid,
-                generation,
-                self.admitted_signal_identity(),
-                false,
-            ) {
-                lifecycle.remove(state.tid, generation);
-                return Err(crate::Error::Reverie(errno.into()));
-            }
-            generation
-        };
-        let process_generation = state
-            .task_lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(state.tid)
-            .expect("registered KVM task exists")
-            .process_generation;
-        let sigchld_auto_reap = sigchld_auto_reaps(&state);
-        let signal_binding = match self.signal_registry.register(
-            &state,
-            &file_table,
-            process_generation,
-            Some(reverie::SignalProcessId {
-                tgid: reverie::Pid::from_raw(self.state.pid),
-                generation: self.process_generation,
-            }),
-        ) {
-            Ok(binding) => binding,
-            Err(parent) => {
-                state
-                    .task_lifecycle
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(state.tid, task_generation);
-                return Err(crate::Error::UnexpectedVcpuExit(format!(
-                    "KVM process {} registered a child after parent generation {}:{} became terminal",
-                    state.pid,
-                    parent.tgid.as_raw(),
-                    parent.generation,
-                )));
-            }
-        };
-        state.children = ChildWaitContext::bind(
-            self.signal_registry.clone(),
-            reverie::SignalTaskIdentity {
-                process: reverie::SignalProcessId {
-                    tgid: reverie::Pid::from_raw(state.pid),
-                    generation: process_generation,
-                },
-                tid: reverie::Pid::from_raw(state.tid),
-                task_generation,
-            },
-        );
-        let child = Self {
-            state,
-            task_generation,
-            process_generation,
-            signal_registry: self.signal_registry.clone(),
-            signal_binding,
-            signal_callback_nonce: 0,
-            parent_death_exec: Mutex::new(None),
-            terminal_factory: self.terminal_factory.clone(),
-            terminal_cleanup,
-            terminal_backend_stdin: None,
-            parked_signals: None,
-            completed_signal_effects: Vec::new(),
-            signal_effect_raw_result: None,
-            unsupported_refusal: None,
-            address_space,
-            file_table,
-            file_table_task_owner: Some(Arc::new(())),
-            output: self.output.clone(),
-            owns_output: false,
-            next_pid: self.next_pid.clone(),
-            sigchld_auto_reap: Arc::new(AtomicBool::new(sigchld_auto_reap)),
-            pending_processes: std::collections::BTreeMap::new(),
-            completed_processes: Vec::new(),
-            unstarted_tool_cleanup: Mutex::new(Vec::new()),
-            transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
-            namespace_orphanage: self.namespace_orphanage.clone(),
-            process_action: None,
-            lifecycle_observer: self.lifecycle_observer.clone(),
-            lifecycle_calls: 0,
-            staged_record: None,
-            staged_result: None,
-            exit_record: None,
-            task_record: None,
-            exit_cause: None,
-            lifecycle_stack: Default::default(),
-            lifecycle_stack_ids: 0,
-            pending_segment: None,
-            current_user_stack_pointer: None,
-            exit_status: None,
-            exit_group: false,
-            forced_exit: false,
-            clear_child_tid: None,
-            vfork_parent: share_address_space.then_some(reverie::SignalProcessId {
-                tgid: reverie::Pid::from_raw(self.state.pid),
-                generation: self.process_generation,
-            }),
-        };
-        Ok(child)
-    }
-
-    // TODO-HUMAN-REVIEW(PR-172): Review shared address-space and output ownership.
-    /// Direct backend/test entry: creates the thread with the
-    /// required thread-clone flag set. Staged guest clones use
-    /// [`Self::thread_child_with_clone_flags`] with validated flags.
-    pub fn thread_child(&self, child_tid: i32) -> crate::Result<Self> {
-        self.thread_child_with_clone_flags(child_tid, THREAD_CLONE_REQUIRED_FLAGS)
-    }
-
-    /// [`Self::thread_child`], with the validated clone flags the
-    /// staged [`ProcessAction::Thread`] carries, for extension slot
-    /// lifecycle.
-    pub fn thread_child_with_clone_flags(
-        &self,
-        child_tid: i32,
-        clone_flags: u64,
-    ) -> crate::Result<Self> {
-        let observe_ignored = self.state.thread_signals.lock().observe_ignored;
-        self.thread_child_inner(child_tid, observe_ignored, clone_flags)
-    }
-
-    pub fn thread_child_with_signal_observation(
-        &self,
-        child_tid: i32,
-        observe_ignored: bool,
-    ) -> crate::Result<Self> {
-        self.thread_child_inner(child_tid, observe_ignored, THREAD_CLONE_REQUIRED_FLAGS)
-    }
-
-    /// [`Self::thread_child_with_signal_observation`], with the
-    /// validated clone flags the staged [`ProcessAction::Thread`]
-    /// carries.
-    pub fn thread_child_with_signal_observation_and_clone_flags(
-        &self,
-        child_tid: i32,
-        observe_ignored: bool,
-        clone_flags: u64,
-    ) -> crate::Result<Self> {
-        self.thread_child_inner(child_tid, observe_ignored, clone_flags)
-    }
-
-    fn thread_child_inner(
-        &self,
-        child_tid: i32,
-        observe_ignored: bool,
-        clone_flags: u64,
-    ) -> crate::Result<Self> {
-        let terminal_cleanup = self
-            .terminal_factory
-            .as_ref()
-            .map(crate::terminal_cleanup::CleanupFactory::spawn)
-            .transpose()?;
-        // Declare owned child state and its cleanup scope before either guard.
-        let mut state;
-        let _child_retirement;
-        let _retirement = self.state.file_retirement.hold();
-        let transaction = self.state.signal_transaction.clone();
-        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
-        // Controlled mode admits new task generations through the Tool before
-        // any delivery permit. A pending process signal no longer makes physical
-        // thread creation race a backend-selected recipient. An open signalfd
-        // is no obstacle: each thread's probe reads its own queue.
-        if self.parent_death_enrolled()
-            || (!self.signal_controlled() && self.has_shared_pending_signal())
-        {
-            return Err(crate::Error::UnexpectedVcpuExit(
-                "cannot create a KVM guest thread while a process-directed signal lacks a selected recipient"
-                    .to_owned(),
-            ));
-        }
-        state = self.state.try_clone_for_fork_locked(
-            child_tid,
-            ForkDescriptors::of_state(&self.state)?,
-            crate::extension::ExtensionClone::thread(clone_flags),
-        )?;
-        _child_retirement = state.file_retirement.hold();
-        state.pid = self.state.pid;
-        state.ppid = self.state.ppid;
-        state.orphan_reaper_pid = self.state.orphan_reaper_pid.clone();
-        // A CLONE_THREAD worker stays inside the same process, so it inherits the
-        // thread group leader's position in the traced process tree.
-        state.is_traced_tree_root = self.state.is_traced_tree_root;
-        state.dumpable = self.current_dumpable();
-        state.thread_group_leader_name = self.state.thread_group_leader_name.clone();
-        state.thp_disabled = self.state.thp_disabled.clone();
-        state.logical_clock = self.state.logical_clock.clone();
-        // Already shared through the fork helper; named here with
-        // the other cells a thread keeps, so it can't drift.
-        state.refusal_log = self.state.refusal_log.clone();
-        state.peak_rss = self.state.peak_rss.clone();
-        state.resource_limits = self.state.resource_limits.clone();
-        state.pkey_zero_claimed = self.state.pkey_zero_claimed.clone();
-        state.process_signals = self.state.process_signals.clone();
-        state.pipe_owner_process = self.state.pipe_owner_process.clone();
-        // The fork helper made private-table bindings. CLONE_FILES instead
-        // shares logical entry lifetime with the authoritative parent table.
-        state.poll_table_id = self.state.poll_table_id.clone();
-        for s in state.slots.values_mut() {
-            s.native_poll = None;
-        }
-        for (fd, b) in self.state.native_poll_fds() {
-            state
-                .set_native_poll(fd, Some(b))
-                .expect("thread install: a poll binding without its slot");
-        }
-        state.signal_transaction = self.state.signal_transaction.clone();
-        state.thread_signals = self.state.thread_signals.for_clone_thread();
-        state.thread_signals.lock().observe_ignored = observe_ignored;
-        let task_generation = {
-            let mut lifecycle = state
-                .task_lifecycle
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let generation = lifecycle.register_child(&state);
-            // The new thread is born with its creator's capability
-            // sets, as a forked child is: publish its own sets.
-            lifecycle.set_all_capabilities(state.tid, state.credentials.capability_sets());
-            if let Err(errno) = lifecycle.inherit_real_parent(
-                state.tid,
-                generation,
-                self.admitted_signal_identity(),
-                true,
-            ) {
-                lifecycle.remove(state.tid, generation);
-                return Err(crate::Error::Reverie(errno.into()));
-            }
-            generation
-        };
-        let process_generation = state
-            .task_lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(state.tid)
-            .expect("registered KVM task exists")
-            .process_generation;
-        state.children = ChildWaitContext::bind(
-            self.signal_registry.clone(),
-            reverie::SignalTaskIdentity {
-                process: reverie::SignalProcessId {
-                    tgid: reverie::Pid::from_raw(state.pid),
-                    generation: process_generation,
-                },
-                tid: reverie::Pid::from_raw(state.tid),
-                task_generation,
-            },
-        );
-        let mut child = Self {
-            state,
-            task_generation,
-            process_generation,
-            signal_registry: self.signal_registry.clone(),
-            signal_binding: self.signal_binding.clone(),
-            signal_callback_nonce: 0,
-            parent_death_exec: Mutex::new(None),
-            terminal_factory: self.terminal_factory.clone(),
-            terminal_cleanup,
-            terminal_backend_stdin: None,
-            parked_signals: None,
-            completed_signal_effects: Vec::new(),
-            signal_effect_raw_result: None,
-            unsupported_refusal: None,
-            address_space: self.address_space.clone(),
-            file_table: self.file_table.clone(),
-            file_table_task_owner: self.file_table_task_owner.clone(),
-            output: self.output.clone(),
-            owns_output: false,
-            next_pid: self.next_pid.clone(),
-            sigchld_auto_reap: self.sigchld_auto_reap.clone(),
-            pending_processes: std::collections::BTreeMap::new(),
-            completed_processes: Vec::new(),
-            unstarted_tool_cleanup: Mutex::new(Vec::new()),
-            transferred_processes: self.transferred_processes.clone(),
-            namespace_orphanage: self.namespace_orphanage.clone(),
-            process_action: None,
-            lifecycle_observer: self.lifecycle_observer.clone(),
-            lifecycle_calls: 0,
-            staged_record: None,
-            staged_result: None,
-            exit_record: None,
-            task_record: None,
-            exit_cause: None,
-            lifecycle_stack: Default::default(),
-            lifecycle_stack_ids: 0,
-            pending_segment: None,
-            current_user_stack_pointer: None,
-            exit_status: None,
-            exit_group: false,
-            forced_exit: false,
-            clear_child_tid: None,
-            vfork_parent: None,
-        };
-        // The child's copies are copies of this task's. Install the table into
-        // them under its lock, which comes before the signal transaction, so
-        // they are current and registered before a sibling can retire an entry
-        // they copy (PrivateCopies): a thread that parks before its first call
-        // must not keep a closed pipe end open.
-        drop(_transaction);
-        let file_table = child.file_table.clone();
-        file_table
-            .lock()
-            .expect("KVM file-table lock poisoned")
-            .install(&mut child.state)?;
-        // The table they share holds the pidfds' records, so a thread that
-        // parks before its first call keeps no pidfd that the table closes.
-        child.state.pidfd_holds.clear();
-        Ok(child)
     }
 
     pub(super) fn current_dumpable(&self) -> bool {
