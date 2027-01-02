@@ -1411,7 +1411,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     pub(super) fn execute_accept(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> Option<crate::Result<i64>> {
         let _retirement = self.state.file_retirement.hold();
         let raw_flags = accept_flags(request)?;
@@ -1429,7 +1429,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         self.state.file_retirement.drain_unlocked();
 
         let accepted = match accept_socket(
-            &mut ProviderMemory(memory),
+            &mut memory.view(),
             &self.state,
             request.args(),
             flags,
@@ -1459,7 +1459,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     pub(super) fn execute_process_action(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> Option<i64> {
         let number = request.number();
         let args = request.args();
@@ -1486,7 +1486,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         }
         if number == libc::SYS_clone3 as u64 {
             return Some(
-                match read_clone3(&ProviderMemory(memory), args[0], args[1]) {
+                match read_clone3(&memory.view(), args[0], args[1]) {
                     Ok(request) if request.flags & libc::CLONE_THREAD as u64 != 0 => self
                         .prepare_thread(
                             request.flags,
@@ -1696,7 +1696,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
 
     pub(super) fn prepare_exec(
         &mut self,
-        memory: &GuestMemory,
+        memory: &S,
         request: &SyscallRequest,
         retained: Option<ResolvedExecutable>,
     ) -> i64 {
@@ -1715,7 +1715,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
 
     fn prepare_exec_image(
         &mut self,
-        memory: &GuestMemory,
+        memory: &S,
         request: &SyscallRequest,
         retained: Option<ResolvedExecutable>,
     ) -> i64 {
@@ -1738,17 +1738,17 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             // reading the guest pointer again would reopen a TOCTOU window.
             Vec::new()
         } else {
-            match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+            match read_c_string(&memory.view(), path_address, 4096) {
                 Ok(path) if !path.is_empty() => path,
                 Ok(_) => return negative_errno(libc::ENOENT),
                 Err(error) => return read_c_string_errno(error),
             }
         };
-        let argv = match read_string_array(&ProviderMemory(memory), argv_address) {
+        let argv = match read_string_array(&memory.view(), argv_address) {
             Ok(argv) => argv,
             Err(error) => return error,
         };
-        let envp = match read_string_array(&ProviderMemory(memory), envp_address) {
+        let envp = match read_string_array(&memory.view(), envp_address) {
             Ok(envp) => envp,
             Err(error) => return error,
         };
@@ -1864,7 +1864,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             Ok(memory) => memory,
             Err(error) => {
                 self.unsupported_refusal =
-                    Some(exec_validation_memory_refusal(memory.len(), &error));
+                    Some(exec_validation_memory_refusal((reverie::provider::Arena::backing_end(&memory.view())-reverie::provider::Arena::backing_base(&memory.view())) as usize, &error));
                 return negative_errno(libc::ENOMEM);
             }
         };
@@ -2526,7 +2526,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     pub(super) fn execute_child_wait(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> Option<crate::Result<i64>> {
         let args = request.args();
         let waitid_call = request.number() == libc::SYS_waitid as u64;
@@ -2545,7 +2545,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                         Ok(pid) => Some(pid),
                         Err(_) => {
                             return Some(Ok(finish_waitid(
-                                &ProviderMemory(memory),
+                                &memory.view(),
                                 args,
                                 None,
                                 negative_errno(libc::ECHILD),
@@ -2558,7 +2558,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                         Ok((pid, _)) => Some(pid),
                         Err(errno) => {
                             return Some(Ok(finish_waitid(
-                                &ProviderMemory(memory),
+                                &memory.view(),
                                 args,
                                 None,
                                 negative_errno(errno),
@@ -2567,7 +2567,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                     },
                     _ => {
                         return Some(Ok(finish_waitid(
-                            &ProviderMemory(memory),
+                            &memory.view(),
                             args,
                             None,
                             negative_errno(libc::EINVAL),
@@ -2590,7 +2590,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             // existing no-result path writes its zero-valued fields instead.
             if (waitid_call || ready)
                 && let Err(error) =
-                    preflight_wait_scalar_outputs(&ProviderMemory(memory), args, waitid_call)
+                    preflight_wait_scalar_outputs(&memory.view(), args, waitid_call)
             {
                 return Some(Err(error));
             }
@@ -2613,9 +2613,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             }
         }
         let result = if waitid_call {
-            waitid_result(&ProviderMemory(memory), &mut self.state, args)
+            waitid_result(&memory.view(), &mut self.state, args)
         } else {
-            wait4_result(&ProviderMemory(memory), &mut self.state, args)
+            wait4_result(&memory.view(), &mut self.state, args)
         };
         let acknowledged = self
             .state
@@ -2653,8 +2653,8 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// another user of the mm exists, as the waiting parent is, and the copy
     /// carries the store back only when the window ends
     /// ([`ElfExecutor::release_vfork_mm`]).
-    pub fn vfork_window_holds_clear_child_tid(&self, memory: &GuestMemory) -> bool {
-        self.is_thread_group_leader() && memory.has_vfork_parent()
+    pub fn vfork_window_holds_clear_child_tid(&self, memory: &S) -> bool {
+        self.is_thread_group_leader() && memory.vfork_parent().is_some()
     }
 
     /// At the return from a fatal signal of this task's process: a process
@@ -2662,7 +2662,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// as Linux's `mm_release()` does for the last user of an mm. A vfork
     /// child's mm is its parent's too, so it keeps the registration for the
     /// end of its window, which clears and wakes the word.
-    pub fn drop_clear_child_tid_at_fatal_signal(&mut self, memory: &GuestMemory) {
+    pub fn drop_clear_child_tid_at_fatal_signal(&mut self, memory: &S) {
         if !self.vfork_window_holds_clear_child_tid(memory) {
             let _ = self.take_clear_child_tid();
         }
@@ -2701,8 +2701,8 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// [`TaskLifecycleTable::process_exit_committed`]: crate::elf::TaskLifecycleTable
     pub fn release_vfork_mm(
         &mut self,
-        child: &GuestMemory,
-        write_back: impl FnOnce(&GuestMemory) -> crate::Result<bool>,
+        child: &S,
+        write_back: impl FnOnce(&S) -> crate::Result<bool>,
     ) -> crate::Result<bool> {
         if !self.vfork_window_holds_clear_child_tid(child) {
             return Ok(false);
@@ -2720,14 +2720,14 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         }
         let parent = reverie::provider::AddressSpaceOwner::vfork_parent(child);
         if let Some(address) = clear_child_tid {
-            let _ = ProviderMemory(child).put_user_i32(address, 0);
+            let _ = child.view().put_user_i32(address, 0);
             #[cfg(any(test, feature = "test-support"))]
             crate::memory::vfork_window_steps::note("clear");
         }
         let reached = write_back(child)?;
         if let (Some(address), Some(parent), true) = (clear_child_tid, parent, reached) {
             let _ = futex(
-                &ProviderMemory(&parent),
+                &parent.view(),
                 &[address, libc::FUTEX_WAKE as u64, 1, 0, 0, 0],
             );
             #[cfg(any(test, feature = "test-support"))]

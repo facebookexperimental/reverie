@@ -73,6 +73,7 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn space_id(&self) -> reverie::provider::SpaceId {
         GuestMemory::space_id(self)
     }
+    fn mapped_bytes(&self) -> u64 { GuestMemory::mapped_bytes(self) }
     fn downgrade(&self) -> Self::Weak {
         GuestMemory::downgrade(self)
     }
@@ -103,6 +104,12 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     }
     fn return_vfork(&self, user_start: u64) -> Result<bool> {
         Ok(self.return_vfork_changes(user_start)?.is_some())
+    }
+    fn observe_dispatch(&self, number: u64, args: &[u64; 6]) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.observe_test_syscall_dispatch(&crate::SyscallRequest::new(number, *args));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (number, args);
     }
     fn pending_failure(&self) -> Option<crate::Error> {
         self.entry_gate().pending_failure().map(|f| f.error())

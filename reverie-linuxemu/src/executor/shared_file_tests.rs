@@ -1442,6 +1442,13 @@ mod shared_file_dispatch_tests {
         assert!(!copy.has_vfork_parent());
         assert_eq!(child.take_clear_child_tid(), None);
         assert_eq!((word(&f.memory), word(&copy)), (0, 0));
+        // The runtime releases again after joining workers. The window is
+        // already closed, so a later registration and word stay untouched.
+        copy.write_raw(WORD, &77_i32.to_ne_bytes()).unwrap();
+        child.set_clear_child_tid(Some(WORD));
+        assert!(!child.release_vfork_mm(&copy, write_back).unwrap());
+        assert_eq!(child.take_clear_child_tid(), Some(WORD));
+        assert_eq!(word(&copy), 77);
         // A fork's copy has no window: the registration stays for the
         // child's own exit, and nothing is written.
         f.memory.write_raw(WORD, &91_i32.to_ne_bytes()).unwrap();

@@ -928,6 +928,8 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn view(&self) -> Self::View<'_>;
     /// This space's current identity.
     fn space_id(&self) -> SpaceId;
+    /// Bytes currently mapped, for peak resident size.
+    fn mapped_bytes(&self) -> u64 { 0 }
     /// Makes a weak observer handle.
     fn downgrade(&self) -> Self::Weak;
     /// Recovers the owner while something holds it.
@@ -962,6 +964,8 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn abandon_vfork(&self) {}
     /// Returns a vfork copy's changes; true when they reached the parent.
     fn return_vfork(&self, _user_start: u64) -> Result<bool, Self::Error> { Ok(false) }
+    /// Lets a memory observe a dispatch, for its own tests.
+    fn observe_dispatch(&self, _number: u64, _args: &[u64; 6]) {}
     /// A failure recorded outside the current call, if any.
     fn pending_failure(&self) -> Option<Self::Error> {
         None

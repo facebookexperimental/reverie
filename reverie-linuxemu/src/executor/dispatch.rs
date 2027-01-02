@@ -105,13 +105,13 @@ pub(super) fn vfork_child_creates_thread<S: reverie::provider::AddressSpaceOwner
 // the Tool loop; see runtime.rs), so this classifier is retained only for the
 // clone-flag decoding regression tests below.
 #[cfg(test)]
-pub(crate) fn is_thread_clone_request(request: &SyscallRequest, memory: &GuestMemory) -> bool {
+pub(crate) fn is_thread_clone_request<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>>(request: &SyscallRequest, memory: &S) -> bool {
     if request.number() == libc::SYS_clone as u64 {
         return request.args()[0] & libc::CLONE_THREAD as u64 != 0;
     }
     if request.number() == libc::SYS_clone3 as u64 {
         let args = request.args();
-        return read_clone3(&ProviderMemory(memory), args[0], args[1])
+        return read_clone3(&memory.view(), args[0], args[1])
             .is_ok_and(|clone| clone.flags & libc::CLONE_THREAD as u64 != 0);
     }
     false
@@ -1249,7 +1249,7 @@ fn execute_basic_syscall_inner<'a, M: reverie::provider::Arena<Error = crate::Er
     continue_with(result)
 }
 
-impl ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// Every refusal this run has recorded so far, folded by call
     /// ([`crate::extension::RefusalLog`]). A tool-hosted run's is
     /// always empty.
@@ -1263,7 +1263,7 @@ impl ElfExecutor {
     pub fn execute_checked(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> crate::Result<i64> {
         self.execute_checked_inner(request, memory, None)
     }
@@ -1271,7 +1271,7 @@ impl ElfExecutor {
     pub fn execute_checked_with_read_context(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
         terminal_read: &mut crate::terminal_read::ReadContext,
     ) -> crate::Result<i64> {
         self.execute_checked_inner(request, memory, Some(terminal_read))
@@ -1282,7 +1282,7 @@ impl ElfExecutor {
     fn lifecycle_kind(
         &self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> Option<reverie::provider::lifecycle::CallKind> {
         use reverie::provider::lifecycle::CallKind;
         let number = request.number();
@@ -1304,7 +1304,7 @@ impl ElfExecutor {
                 // action; deciding once and passing it through belongs with
                 // the rows, where a guest can show it.
                 let mut bytes = [0; 8];
-                match ProviderMemory(memory).read_exact(request.args()[0], &mut bytes) {
+                match memory.view().read_exact(request.args()[0], &mut bytes) {
                     Ok(()) => u64::from_le_bytes(bytes),
                     Err(_) => 0,
                 }
@@ -1331,7 +1331,7 @@ impl ElfExecutor {
     pub fn begin_lifecycle_call(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
     ) -> Option<LifecycleGuard> {
         let cell = self.lifecycle_kind(request, memory).map(|kind| {
             let key = reverie::provider::lifecycle::CallKey {
@@ -1389,7 +1389,7 @@ impl ElfExecutor {
     fn execute_checked_inner(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
         terminal_read: Option<&mut crate::terminal_read::ReadContext>,
     ) -> crate::Result<i64> {
         // A refusal describes the syscall that produced it. A caller that
@@ -1527,11 +1527,11 @@ impl ElfExecutor {
     fn execute_checked_dispatch(
         &mut self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &S,
         terminal_read: Option<&mut crate::terminal_read::ReadContext>,
     ) -> crate::Result<i64> {
         #[cfg(any(test, feature = "test-support"))]
-        memory.observe_test_syscall_dispatch(request);
+        memory.observe_dispatch(request.number(), request.args());
         if let Some(receipt) = self.state.consumed_child_wait.as_ref() {
             return Err(crate::Error::ChildWaitLedgerEffectPending {
                 parent: self.admitted_signal_identity().process,
@@ -1947,8 +1947,8 @@ fn account_protection_change(
 // syscall function. Keep that concise surface while production dispatch uses
 // the fallible trait method and cannot turn a backend invariant into an errno.
 #[cfg(any(test, feature = "test-support"))]
-impl ElfExecutor {
-    pub fn execute(&mut self, request: &SyscallRequest, memory: &GuestMemory) -> i64 {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+    pub fn execute(&mut self, request: &SyscallRequest, memory: &S) -> i64 {
         self.execute_checked(request, memory)
             .expect("unit-test syscall dispatch returned a backend failure")
     }

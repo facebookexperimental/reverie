@@ -2252,3 +2252,14 @@ fn dispatch_runs_on_the_loaded_second_memory() {
     let request = crate::SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
     assert!(matches!(execute_basic_syscall(&mut memory, &mut state, &request), SyscallAction::Continue { .. }));
 }
+
+#[test]
+fn checked_dispatch_runs_on_the_loaded_second_memory() {
+    let mut memory = TestMemory::for_loading();
+    let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
+    let state = crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir()).unwrap();
+    let expected = state.mm.heap_base;
+    let mut executor = ElfExecutor::<TestMemory>::new(state, false);
+    let request = crate::SyscallRequest::new(libc::SYS_brk as u64, [0; 6]);
+    assert_eq!(executor.execute_checked(&request, &memory).unwrap() as u64, expected);
+}
