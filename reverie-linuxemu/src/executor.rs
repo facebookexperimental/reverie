@@ -857,7 +857,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
         retired_epolls: Vec::new(),
-        cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: ChildWaitContext::default(),
         consumed_child_wait: None,
@@ -1486,7 +1485,7 @@ mod tests {
             assert_eq!(result, Err(negative_errno(libc::EACCES)), "{path}");
             assert!(state.files.is_empty());
             assert!(state.proc_files().is_empty());
-            assert!(state.cloexec_fds.is_empty());
+            assert!(state.cloexec_fds().is_empty());
             assert!(state.fd_object_inodes().is_empty());
             let mut retry = [0_u8; 4];
             let installed = install_received_rights(
@@ -1533,7 +1532,7 @@ mod tests {
         assert!(result.is_err());
         assert!(state.files.is_empty());
         assert!(state.proc_files().is_empty());
-        assert!(state.cloexec_fds.is_empty());
+        assert!(state.cloexec_fds().is_empty());
         assert!(state.fd_object_inodes().is_empty());
     }
 
@@ -1624,7 +1623,7 @@ mod tests {
             );
             assert_eq!(state.files.keys().copied().collect::<Vec<_>>(), vec![3]);
             assert!(state.proc_files().is_empty());
-            assert!(state.cloexec_fds.is_empty());
+            assert!(state.cloexec_fds().is_empty());
             assert_eq!(
                 state.fd_object_inodes().keys().copied().collect::<Vec<_>>(),
                 vec![3]
@@ -2969,7 +2968,7 @@ mod tests {
         // Bounds are compared after truncation. Raw u64 ordering says the last
         // value is larger, but its low word is smaller, so neither live target
         // may be closed.
-        let cloexec_before_invalid_order = state.cloexec_fds.clone();
+        let cloexec_before_invalid_order = state.cloexec_fds();
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -2981,11 +2980,11 @@ mod tests {
         );
         assert!(state.files.contains_key(&(low as i32)));
         assert!(state.files.contains_key(&(high as i32)));
-        assert_eq!(state.cloexec_fds, cloexec_before_invalid_order);
+        assert_eq!(state.cloexec_fds(), cloexec_before_invalid_order);
 
         // An unknown low flag bit is rejected despite unrelated high bits, and
         // the rejected operation leaves every candidate descriptor untouched.
-        let cloexec_before_invalid_flags = state.cloexec_fds.clone();
+        let cloexec_before_invalid_flags = state.cloexec_fds();
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -3004,7 +3003,7 @@ mod tests {
         );
         assert!(state.files.contains_key(&(low as i32)));
         assert!(state.files.contains_key(&(high as i32)));
-        assert_eq!(state.cloexec_fds, cloexec_before_invalid_flags);
+        assert_eq!(state.cloexec_fds(), cloexec_before_invalid_flags);
 
         // A high-only flags word is zero after unsigned-int decoding.
         assert_eq!(
@@ -3047,7 +3046,7 @@ mod tests {
             state.files.contains_key(&(high as i32)),
             "CLOSE_RANGE_CLOEXEC must not close the descriptor"
         );
-        assert!(state.cloexec_fds.contains(&(high as i32)));
+        assert!(state.cloexec(high as i32));
 
         // UINT_MAX..UINT_MAX is a valid empty range, including with high aliases.
         assert_eq!(
@@ -3071,7 +3070,7 @@ mod tests {
             "an empty UINT_MAX range must not close another descriptor"
         );
         assert!(
-            state.cloexec_fds.contains(&(high as i32)),
+            state.cloexec(high as i32),
             "an empty UINT_MAX range must not clear an existing CLOEXEC mark"
         );
     }
@@ -4280,29 +4279,12 @@ mod tests {
         assert!(!state.files.contains_key(&(copy as i32)));
         assert_eq!(host_fd(&state, fd as i32), host_before);
         // So does a changed descriptor fact with the same entries.
-        state.cloexec_fds.insert(fd as i32);
+        state
+            .set_cloexec(fd as i32, true)
+            .expect("close-on-exec is set on an open descriptor");
         assert!(!shared.installed_matches(&state));
         shared.install(&mut state).unwrap();
-        assert!(!state.cloexec_fds.contains(&(fd as i32)));
-        assert!(shared.installed_matches(&state));
-    }
-
-    /// The fast path promises install would change nothing, so a task
-    /// marker for a descriptor with no slot can't pass it. No current
-    /// call leaves one behind, since closing and reopening move files
-    /// and slots too, but the guard has to be total: a stale marker
-    /// that slipped through would survive every later install.
-    #[test]
-    fn a_stale_marker_without_a_slot_forces_a_full_install() {
-        let root = TestDir::new();
-        let mut state = test_state(&root.0);
-        state.ensure_standard_entries();
-        let mut shared = FileTableState::try_from_elf(&state).unwrap();
-        assert!(shared.installed_matches(&state));
-        state.cloexec_fds.insert(98);
-        assert!(!shared.installed_matches(&state));
-        shared.install(&mut state).unwrap();
-        assert!(!state.cloexec_fds.contains(&98));
+        assert!(!state.cloexec(fd as i32));
         assert!(shared.installed_matches(&state));
     }
 
@@ -7588,7 +7570,7 @@ mod tests {
         let fd = fd as i32;
         // Registered as a live host file carrying the requested close-on-exec bit.
         assert!(state.files.contains_key(&fd));
-        assert!(state.cloexec_fds.contains(&fd));
+        assert!(state.cloexec(fd));
 
         // The anonymous file is a working read+write regular file.
         const BUF: u64 = 0x200;
@@ -15566,11 +15548,7 @@ mod tests {
             0
         );
         let [first, second]: [libc::c_int; 2] = read_struct(&memory, PAIR_FDS);
-        assert!(
-            [first, second]
-                .iter()
-                .all(|fd| state.cloexec_fds.contains(fd))
-        );
+        assert!([first, second].iter().all(|fd| state.cloexec(*fd)));
         for (address, length, flags) in [
             (LONG, 20, libc::MSG_EOR),
             (SHORT, 5, libc::MSG_EOR),
@@ -16629,7 +16607,7 @@ mod tests {
             ],
         );
         assert_eq!(socket_fd, 3);
-        assert!(state.cloexec_fds.contains(&(socket_fd as libc::c_int)));
+        assert!(state.cloexec(socket_fd as i32));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -20788,7 +20766,7 @@ mod tests {
         );
         let socket_fds: [libc::c_int; 2] = read_struct(&memory, PAIR_FDS);
         assert_eq!(socket_fds, [3, 4]);
-        assert!(socket_fds.iter().all(|fd| state.cloexec_fds.contains(fd)));
+        assert!(socket_fds.iter().all(|fd| state.cloexec(*fd)));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -21552,7 +21530,7 @@ mod tests {
         memory.read(RECV_CONTROL, &mut received_control).unwrap();
         let received_fds = control_rights(&received_control);
         assert_eq!(received_fds, [7, 8]);
-        assert!(received_fds.iter().all(|fd| state.cloexec_fds.contains(fd)));
+        assert!(received_fds.iter().all(|fd| state.cloexec(*fd)));
         assert!(mutates_file_table(libc::SYS_recvmsg as u64));
 
         // Both translated descriptors refer to the donated pipe object and are
@@ -22990,7 +22968,7 @@ mod tests {
             [PATH, (libc::O_RDONLY | libc::O_CLOEXEC) as u64, 0, 0, 0, 0],
         );
         assert_eq!(reopened, 4, "O_RDWR source may be reopened O_RDONLY");
-        assert!(state.cloexec_fds.contains(&(reopened as libc::c_int)));
+        assert!(state.cloexec(reopened as i32));
         assert!(matches!(
             output_alias(&state, reopened as libc::c_int),
             Some(OutputAlias::Stdout)
@@ -25013,7 +24991,7 @@ mod tests {
                 assert_eq!(f.seek(source, 7, libc::SEEK_SET), 7);
                 assert_eq!(f.seek(target, 0, libc::SEEK_CUR), 7);
                 assert_eq!(
-                    f.executor.state.cloexec_fds.contains(&(target as i32)),
+                    f.executor.state.cloexec(target as i32),
                     number == libc::SYS_dup3
                 );
             }
@@ -25358,7 +25336,7 @@ mod tests {
                         .files
                         .contains_key(&(result as i32))
                 );
-                assert!(f.executor.state.cloexec_fds.contains(&(result as i32)));
+                assert!(f.executor.state.cloexec(result as i32));
                 assert_eq!(f.call(libc::SYS_close, [result as u64, 0, 0, 0, 0, 0]), 0);
             }
         }
@@ -25649,7 +25627,7 @@ mod tests {
         let metadata = |state: &LoadedStaticElf| {
             (
                 state.carriers(),
-                state.cloexec_fds.clone(),
+                state.cloexec_fds(),
                 state.closed_standard_fds.clone(),
                 state.proc_files(),
             )
@@ -40130,7 +40108,7 @@ mod tests {
             10
         );
         assert!(state.files.contains_key(&10));
-        assert!(!state.cloexec_fds.contains(&10));
+        assert!(!state.cloexec(10));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -40140,7 +40118,7 @@ mod tests {
             ),
             11
         );
-        assert!(state.cloexec_fds.contains(&11));
+        assert!(state.cloexec(11));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -40276,6 +40254,27 @@ mod tests {
             ),
             negative_errno(libc::ENODEV)
         );
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_close as u64, [3, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        for request in [
+            SyscallRequest::new(
+                libc::SYS_fcntl as u64,
+                [3, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0],
+            ),
+            SyscallRequest::new(libc::SYS_ioctl as u64, [3, libc::FIOCLEX, 0, 0, 0, 0]),
+            SyscallRequest::new(libc::SYS_ioctl as u64, [3, libc::FIONCLEX, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(
+                executor.execute(&request, &memory),
+                negative_errno(libc::EBADF)
+            );
+        }
+        assert!(!executor.state.cloexec(3));
     }
 
     #[test]
@@ -40667,7 +40666,10 @@ mod tests {
         previous
             .files
             .insert(4, std::fs::File::open(&path).unwrap());
-        previous.cloexec_fds.extend([libc::STDIN_FILENO, 4]);
+        previous.insert_file(4, std::fs::File::open(&path).unwrap());
+        previous.ensure_standard_entries();
+        previous.set_cloexec(libc::STDIN_FILENO, true).unwrap();
+        previous.set_cloexec(4, true).unwrap();
         previous.thread_signals.lock().altstack = Some(GuestStack {
             sp: 1,
             flags: 0,
@@ -40693,7 +40695,7 @@ mod tests {
                 .closed_standard_fds
                 .contains(&libc::STDIN_FILENO)
         );
-        assert!(replacement.cloexec_fds.is_empty());
+        assert!(replacement.cloexec_fds().is_empty());
         assert_eq!(
             test_signal_action(&replacement, libc::SIGUSR1),
             Some(canonical_ignored)

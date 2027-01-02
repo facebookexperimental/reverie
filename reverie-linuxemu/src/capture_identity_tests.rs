@@ -183,14 +183,14 @@ fn captured_output_alias_identity_survives_thread_fork_exec_and_replacement() {
         0
     );
     assert!(child.state.files.contains_key(&fcntl_alias));
-    assert!(child.state.cloexec_fds.contains(&fcntl_alias));
+    assert!(child.state.cloexec(fcntl_alias));
     assert!(output_alias(&child.state, fcntl_alias).is_some());
     assert!(child.state.object_inode(fcntl_alias).is_some());
-    assert!(!child.state.cloexec_fds.contains(&alias));
+    assert!(!child.state.cloexec(alias));
 
     child.replace_after_exec(test_state(&root.0)).unwrap();
     assert!(!child.state.files.contains_key(&fcntl_alias));
-    assert!(!child.state.cloexec_fds.contains(&fcntl_alias));
+    assert!(!child.state.cloexec(fcntl_alias));
     assert!(output_alias(&child.state, fcntl_alias).is_none());
     assert!(!child.state.object_inode(fcntl_alias).is_some());
     assert_eq!(capture_executor_stat(&mut child, &memory, alias), stdout);

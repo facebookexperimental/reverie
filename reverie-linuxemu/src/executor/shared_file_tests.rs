@@ -315,7 +315,7 @@ mod shared_file_dispatch_tests {
             .unwrap();
         let original_keys = executor.state.files.keys().copied().collect::<Vec<_>>();
         let original_identities = executor.state.fd_object_inodes();
-        let original_cloexec = executor.state.cloexec_fds.clone();
+        let original_cloexec = executor.state.cloexec_fds();
         let cursors = f.memory.allocation_cursors();
         let hva = f.memory.host_address();
         let backed = f.memory.separately_backed_pages();
@@ -377,7 +377,7 @@ mod shared_file_dispatch_tests {
             executor.state.files.keys().copied().collect::<Vec<_>>(),
             original_keys
         );
-        assert_eq!(executor.state.cloexec_fds, original_cloexec);
+        assert_eq!(executor.state.cloexec_fds(), original_cloexec);
         assert_eq!(
             executor.state.fd_object_inodes().len(),
             original_identities.len()

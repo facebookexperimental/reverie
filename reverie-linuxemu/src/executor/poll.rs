@@ -213,7 +213,7 @@ impl Drop for EpollHold {
 /// unseen never goes: with the receiving socket closed while the message is
 /// unread. Its record then keeps the epoll, with its pidfd registrations and
 /// their host descriptors, for the rest of the run, and after
-/// that many such rights every later send of an epoll fails
+/// enough such rights to reach the bound, every later send of an epoll fails
 /// with ETOOMANYREFS, where Linux's would succeed. Procfs rights have the
 /// same bound, for the same reason.
 ///

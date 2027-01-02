@@ -168,7 +168,9 @@ fn close_on_exec_drops_every_threads_copy_at_the_exec() {
         return;
     }
     let (reader, mut leader, first, second) = leader_and_parked_threads(|state| {
-        state.cloexec_fds.insert(3);
+        state
+            .set_cloexec(3, true)
+            .expect("close-on-exec is set on an open descriptor");
     });
     assert_write_end_open(&reader, "before the exec");
     leader

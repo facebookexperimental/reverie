@@ -98,16 +98,16 @@ pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
     match command {
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-229): Review virtual FIOCLEX/FIONCLEX descriptor flags.
-        libc::FIOCLEX => {
-            state.cloexec_fds.insert(guest_fd);
-            0
-        }
+        libc::FIOCLEX => match state.set_cloexec(guest_fd, true) {
+            Ok(()) => 0,
+            Err(_) => negative_errno(libc::EBADF),
+        },
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-229): Review virtual FIOCLEX/FIONCLEX descriptor flags.
-        libc::FIONCLEX => {
-            state.cloexec_fds.remove(&guest_fd);
-            0
-        }
+        libc::FIONCLEX => match state.set_cloexec(guest_fd, false) {
+            Ok(()) => 0,
+            Err(_) => negative_errno(libc::EBADF),
+        },
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-230): Review the no-guest-NIC ioctl model.
         SIOCETHTOOL => negative_errno(libc::ENODEV),

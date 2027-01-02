@@ -352,7 +352,7 @@ fn descriptor_o_path_ioctls_refuse_before_any_flag_change() {
         for opened in [libc::O_PATH, libc::O_PATH | libc::O_CLOEXEC] {
             let fd = open_with_flags(&mut memory, &mut state, path, opened);
             assert!(fd >= 0, "{path}: {fd}");
-            let cloexec = state.cloexec_fds.contains(&(fd as i32));
+            let cloexec = state.cloexec(fd as i32);
             let native_path = CString::new(native_path.as_os_str().as_bytes()).unwrap();
             // SAFETY: path is NUL-terminated; the descriptor is closed below.
             let native = unsafe { libc::open(native_path.as_ptr(), opened | libc::O_CLOEXEC) };
@@ -375,7 +375,7 @@ fn descriptor_o_path_ioctls_refuse_before_any_flag_change() {
                     expected,
                     "{path} request {request:#x}"
                 );
-                assert_eq!(state.cloexec_fds.contains(&(fd as i32)), cloexec, "{path}");
+                assert_eq!(state.cloexec(fd as i32), cloexec, "{path}");
             }
             // SAFETY: native is owned here.
             unsafe { libc::close(native) };

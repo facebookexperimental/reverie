@@ -2654,9 +2654,13 @@ pub(super) fn install_received_rights(
                 .expect("a proc inode is set on a descriptor the call just installed");
         }
         if close_on_exec {
-            state.cloexec_fds.insert(guest_fd);
+            state
+                .set_cloexec(guest_fd, true)
+                .expect("close-on-exec is set on an open descriptor");
         } else {
-            state.cloexec_fds.remove(&guest_fd);
+            state
+                .set_cloexec(guest_fd, false)
+                .expect("close-on-exec is cleared on an open descriptor");
         }
         set_output_alias(state, guest_fd, None);
         if let Err(error) = write_control_fd(control, control_offset, guest_fd) {

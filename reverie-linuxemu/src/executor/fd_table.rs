@@ -29,11 +29,9 @@ pub(crate) enum Carrier {
     Output(OutputAlias),
 }
 
-/// One published entry's side facts, consolidated (R2): everything the
-/// table knows about a descriptor except its host file itself (still in
-/// `files`, whose host-fd identity facts readers depend on) and its
-/// per-slot flags (still the alias/cloexec sets). Derived from the side
-/// maps at every mutation point until a later slice flips authority.
+/// One published entry's side facts: everything the table knows
+/// about a descriptor except its host file itself, which stays in
+/// `files`.
 #[derive(Clone, Debug)]
 pub(super) struct FdSlot {
     pub(super) carrier: Carrier,
@@ -57,7 +55,7 @@ pub struct FileTableState {
     pub(super) poll_table_id: Arc<NativePollTable>,
     pub(super) synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
     pub(super) signalfd_fds: std::collections::BTreeSet<i32>,
-    /// Derived consolidation of the side maps above (see FdSlot).
+    /// The descriptors' side facts, by descriptor (see FdSlot).
     pub(super) slots: std::collections::BTreeMap<i32, FdSlot>,
     /// The private copies of this table's entries that its tasks hold.
     pub(super) private_copies: PrivateCopies,
@@ -232,7 +230,7 @@ impl FileTableState {
                 fd,
                 FdSlot {
                     carrier: task.map(|s| s.carrier).unwrap_or_default(),
-                    cloexec: state.cloexec_fds.contains(&fd),
+                    cloexec: task.is_some_and(|s| s.cloexec),
                     // The table makes an entry no route made, so a slot
                     // can't lack one. Production insertion always did;
                     // this covers a fixture that inserted directly, and
@@ -284,7 +282,7 @@ impl FileTableState {
                     } else {
                         Carrier::Output(OutputAlias::Stderr)
                     },
-                    cloexec: state.cloexec_fds.contains(&fd),
+                    cloexec: task.is_some_and(|s| s.cloexec),
                     entry_id: task
                         .map(|s| s.entry.clone())
                         .or_else(|| prior.map(|slot| slot.entry_id.clone()))
@@ -537,7 +535,6 @@ impl FileTableState {
             && synthetic_proc_nofollow_fds
                 .iter()
                 .all(|fd| slots.contains_key(fd))
-            && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
             && slots.len() == state.slots.len()
             && slots
@@ -546,7 +543,7 @@ impl FileTableState {
                 .all(|((fd, slot), (task_fd, task))| {
                     fd == task_fd
                         && slot.carrier == task.carrier
-                        && slot.cloexec == state.cloexec_fds.contains(fd)
+                        && slot.cloexec == task.cloexec
                         && synthetic_proc_nofollow_fds.contains(fd) == task.synthetic_nofollow
                         && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
@@ -658,6 +655,7 @@ impl FileTableState {
                         fdinfo: slot.fdinfo.clone(),
                         object_inode: slot.object_inode.clone(),
                         synthetic_nofollow: self.synthetic_proc_nofollow_fds.contains(&fd),
+                        cloexec: slot.cloexec,
                     },
                 )
             })
@@ -669,7 +667,6 @@ impl FileTableState {
             .iter()
             .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
             .collect();
-        state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
         self.private_copies.register(state);
         state.private_copy_gate.installed(&revoked);
@@ -858,7 +855,7 @@ impl ForkDescriptors {
                 host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,
                 carriers: &state.carriers(),
-                cloexec_fds: &state.cloexec_fds,
+                cloexec_fds: &state.cloexec_fds(),
                 closed_standard_fds: &state.closed_standard_fds,
                 proc_files: &state.proc_files(),
                 synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds(),
@@ -2198,9 +2195,9 @@ pub(super) fn insert_file_with_identity(
         .set_object_inode(fd, Some(object_inode))
         .expect("an object identity is set on a descriptor the call just installed");
     if close_on_exec {
-        state.cloexec_fds.insert(fd);
-    } else {
-        state.cloexec_fds.remove(&fd);
+        state
+            .set_cloexec(fd, true)
+            .expect("close-on-exec is set on an open descriptor");
     }
     set_output_alias(state, fd, output_alias);
     i64::from(fd)
@@ -2452,9 +2449,9 @@ pub(super) fn duplicate_fd_at_or_above(
     let refresh = replace_signalfd_mask(state, fd, source.signalfd_mask, source.signalfd_carrier)
         .then(|| refresh_signalfd_readiness_from_carriers_locked(state, None));
     if close_on_exec {
-        state.cloexec_fds.insert(fd);
-    } else {
-        state.cloexec_fds.remove(&fd);
+        state
+            .set_cloexec(fd, true)
+            .expect("close-on-exec is set on an open descriptor");
     }
     if (0..=2).contains(&fd) {
         state.closed_standard_fds.insert(fd);
@@ -2588,9 +2585,13 @@ pub(super) fn duplicate_fd(
         );
         cleanup_fd_object_inodes(state);
         if close_on_exec {
-            state.cloexec_fds.insert(new_fd);
+            state
+                .set_cloexec(new_fd, true)
+                .expect("close-on-exec is set on an open descriptor");
         } else {
-            state.cloexec_fds.remove(&new_fd);
+            state
+                .set_cloexec(new_fd, false)
+                .expect("close-on-exec is cleared on an open descriptor");
         }
         if (0..=2).contains(&new_fd) {
             state.closed_standard_fds.insert(new_fd);
@@ -2769,6 +2770,5 @@ pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
 fn remove_inserted_file(state: &mut LoadedStaticElf, fd: libc::c_int) {
     let retired = state.remove_file(fd);
     state.file_retirement.retire(retired);
-    state.cloexec_fds.remove(&fd);
     cleanup_fd_object_inodes(state);
 }

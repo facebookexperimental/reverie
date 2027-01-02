@@ -29,7 +29,7 @@ impl FionbioFixture {
             .unwrap();
         let mut state = test_state(&root.0);
         state.files.insert(1, carrier);
-        state.cloexec_fds.insert(1);
+        state.entry_description(1); state.set_cloexec(1,true).expect("close-on-exec is set on an open descriptor");
         state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
         Self {
             executor: ElfExecutor::new(state, true),

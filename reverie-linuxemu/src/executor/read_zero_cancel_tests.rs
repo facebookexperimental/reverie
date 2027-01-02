@@ -62,7 +62,7 @@ impl ReadZeroEntry {
             descriptor_flags,
             entry: state.slots[&fd].entry.clone(),
             object: state.object_inode(fd),
-            cloexec: state.cloexec_fds.contains(&fd),
+            cloexec: state.cloexec(fd),
             closed_standard: state.closed_standard_fds.contains(&fd),
         }
     }
@@ -99,7 +99,7 @@ impl ReadZeroEntry {
             (None, None) => {}
             _ => panic!("zero read changed descriptor object metadata"),
         }
-        assert_eq!(state.cloexec_fds.contains(&fd), self.cloexec);
+        assert_eq!(state.cloexec(fd), self.cloexec);
         assert_eq!(
             state.closed_standard_fds.contains(&fd),
             self.closed_standard

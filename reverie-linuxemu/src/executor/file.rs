@@ -2261,19 +2261,17 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
             Err(error) => error,
         },
         libc::F_GETFD => {
-            if state.cloexec_fds.contains(&guest_fd) {
+            if state.cloexec(guest_fd) {
                 i64::from(libc::FD_CLOEXEC)
             } else {
                 0
             }
         }
         libc::F_SETFD => {
-            if args[2] & libc::FD_CLOEXEC as u64 != 0 {
-                state.cloexec_fds.insert(guest_fd);
-            } else {
-                state.cloexec_fds.remove(&guest_fd);
+            match state.set_cloexec(guest_fd, args[2] & libc::FD_CLOEXEC as u64 != 0) {
+                Ok(()) => 0,
+                Err(_) => negative_errno(libc::EBADF),
             }
-            0
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(#120): guest F_SETFL applies the
@@ -2511,7 +2509,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         if (0..=2).contains(&fd) {
             state.closed_standard_fds.insert(fd);
         }
-        state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         cleanup_fd_object_inodes(state);
         drop(_transaction);
@@ -2526,7 +2523,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         };
         state.closed_standard_fds.insert(fd);
         state.slots.remove(&fd);
-        state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         cleanup_fd_object_inodes(state);
         drop(_transaction);
@@ -2595,7 +2591,9 @@ pub(super) fn close_range(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
 
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
         for fd in targets {
-            state.cloexec_fds.insert(fd);
+            state
+                .set_cloexec(fd, true)
+                .expect("close-on-exec is set on an open descriptor");
         }
         return 0;
     }

@@ -1490,6 +1490,7 @@ pub(crate) struct SnapshotSlot {
     pub fdinfo: Option<std::sync::Arc<crate::executor::FdinfoDescription>>,
     pub object_inode: Option<std::sync::Arc<GuestFileIdentity>>,
     pub synthetic_nofollow: bool,
+    pub cloexec: bool,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1662,19 +1663,13 @@ pub struct LoadedStaticElf {
     pub files: crate::executor::PrivateFiles,
     pub file_retirement: FileRetirement,
     pub(crate) host_ptys: std::collections::BTreeMap<i32, std::sync::Arc<crate::r#unsafe::HostPty>>,
-    /// The pidfds for guest processes (`crate::executor::GuestPidfd`), by
-    /// guest descriptor. Every alias of one, from dup or fork, shares its
-    /// record, which the descriptor tables that hold the pidfd hold: a task
-    /// only names it here, so that a task between calls keeps no pidfd that
-    /// its table has closed. Insertion and removal drop the name of the
-    /// descriptor they replace.
     /// The pidfd records this task holds that no descriptor table holds yet:
     /// one its current call opened, until the call has published it, and a
     /// new task's, until its table holds them.
     pub(crate) pidfd_holds: Vec<std::sync::Arc<crate::executor::GuestPidfd>>,
-    /// Identity of each descriptor entry, independent of its filesystem object.
-    /// Insertion, including a dup destination, creates a new identity. Table
-    /// snapshots and fork copies retain it so unchanged host handles stay stable.
+    /// This task's descriptor slots, each with its entry identity and
+    /// the records that moved into it. Insertion creates a new entry;
+    /// snapshots and fork copies retain it.
     pub(crate) slots: std::collections::BTreeMap<i32, SnapshotSlot>,
     pub(crate) epoll_domain: std::sync::Arc<std::sync::Mutex<crate::executor::EpollDomain>>,
     pub(crate) poll_table_id: std::sync::Arc<crate::executor::NativePollTable>,
@@ -1685,7 +1680,6 @@ pub struct LoadedStaticElf {
     pub(crate) retired_epolls: Vec<crate::executor::EpollHold>,
     // AUTONOMOUS-BOT-IMPLEMENTED: Model guest close-on-exec state independently.
     // TODO-HUMAN-REVIEW(#86): Review descriptor and signal inheritance across exec.
-    pub cloexec_fds: std::collections::BTreeSet<i32>,
     pub closed_standard_fds: std::collections::BTreeSet<i32>,
     pub children: crate::executor::ChildWaitContext,
     /// Exact generation and consumer receipt for the already committed reap.
@@ -1695,14 +1689,6 @@ pub struct LoadedStaticElf {
     // AUTONOMOUS-BOT-IMPLEMENTED: Track memfd-backed synthetic /proc descriptors.
     // TODO-HUMAN-REVIEW(reverie-kvm): Review synthetic /proc determinism.
     //
-    // Maps a guest fd opened on a synthesized /proc file to the deterministic
-    // inode reported for it. The descriptor itself lives in `files` as an
-    // ordinary memfd, so read/lseek/close/dup/fork reuse the real-file paths;
-    // this side table only marks which fds must report stable, synthesized
-    // metadata instead of the memfd's per-run inode.
-    /// Synthetic proc descriptions opened with O_NOFOLLOW. The private carrier
-    /// must be opened through a followed supervisor proc-fd link, so retain
-    /// this guest-visible status bit independently of the host OFD.
     /// Host-kernel ordering for O_CREAT|O_DIRECTORY on an existing regular
     /// procfs entry, established before this image can execute.
     pub regular_create_directory_policy: RegularCreateDirectoryPolicy,
@@ -1768,7 +1754,7 @@ impl LoadedStaticElf {
 
     #[allow(dead_code)]
     pub(crate) fn is_cloexec(&self, fd: i32) -> bool {
-        self.cloexec_fds.contains(&fd)
+        self.cloexec(fd)
     }
 
     #[allow(dead_code)]
@@ -1793,11 +1779,6 @@ impl LoadedStaticElf {
         }
     }
 
-    /// A fresh description identity from the run's allocator. No caller
-    /// holds the identity table here: object identities are allocated
-    /// and transfer records resolved before insertion, and the order
-    /// (file table, signal transaction, identity table) is the one those
-    /// paths already used.
     pub(crate) fn slot(&self, fd: i32) -> Option<&SnapshotSlot> {
         self.slots.get(&fd)
     }
@@ -1983,6 +1964,26 @@ impl LoadedStaticElf {
             .map(|s| s.synthetic_nofollow = v)
             .ok_or(ClosedDescriptor)
     }
+    pub fn cloexec_fds(&self) -> std::collections::BTreeSet<i32> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.cloexec)
+            .map(|(&fd, _)| fd)
+            .collect()
+    }
+    pub fn cloexec(&self, fd: i32) -> bool {
+        self.slot(fd).is_some_and(|s| s.cloexec)
+    }
+    pub(crate) fn set_cloexec(
+        &mut self,
+        fd: i32,
+        v: bool,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.cloexec = v)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1999,6 +2000,7 @@ impl LoadedStaticElf {
                     fdinfo: None,
                     object_inode: None,
                     synthetic_nofollow: false,
+                    cloexec: false,
                 },
             );
         }
@@ -2275,6 +2277,7 @@ impl LoadedStaticElf {
                             fdinfo: fdinfo_files.get(&fd).cloned(),
                             object_inode: fd_object_inodes.get(&fd).cloned(),
                             synthetic_nofollow: synthetic_proc_nofollow_fds.contains(&fd),
+                            cloexec: cloexec_fds.contains(&fd),
                         },
                     )
                 })
@@ -2282,7 +2285,6 @@ impl LoadedStaticElf {
             epoll_domain,
             poll_table_id,
             retired_epolls: Vec::new(),
-            cloexec_fds,
             closed_standard_fds,
             children: crate::executor::ChildWaitContext::default(),
             consumed_child_wait: None,
@@ -2322,7 +2324,7 @@ impl LoadedStaticElf {
         let host_vm_facts = previous.host_vm_facts;
         let system_identity = previous.system_identity.clone();
         let native_poll_fds = previous.native_poll_fds();
-        let cloexec_fds = previous.cloexec_fds;
+        let cloexec_fds = previous.cloexec_fds();
         // The close-on-exec bindings drop once the epoll domain lock, a leaf,
         // is released, and their epoll entries join the call's retired ones,
         // which its end releases (`retired_epolls`): an epoll's end ends its
@@ -2493,7 +2495,9 @@ impl LoadedStaticElf {
         self.slots = slots;
         self.epoll_domain = previous.epoll_domain;
         self.poll_table_id = previous.poll_table_id;
-        self.cloexec_fds = std::collections::BTreeSet::new();
+        for s in self.slots.values_mut() {
+            s.cloexec = false;
+        }
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
         self.regular_create_directory_policy = regular_create_directory_policy;
@@ -3389,7 +3393,6 @@ fn load_executable(
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
         retired_epolls: Vec::new(),
-        cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),
         consumed_child_wait: None,
