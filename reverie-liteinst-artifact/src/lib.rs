@@ -1434,7 +1434,7 @@ impl CommandCgroup {
         let Ok(pids) = fs::read_to_string(self.path.join("cgroup.procs")) else {
             return Vec::new();
         };
-        let named = pids
+        pids
             .lines()
             .map(|pid| {
                 // `pid (name) state ...`, where the name may hold anything.
@@ -1447,8 +1447,7 @@ impl CommandCgroup {
                     None => (format!("{pid} (gone)"), "?".to_owned()),
                 }
             })
-            .collect::<Vec<_>>();
-        named
+            .collect()
     }
 
     fn remove_dir(&mut self) -> Result<()> {
@@ -2139,8 +2138,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/sigalrm.rs",
-        102084,
-        "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
+        102029,
+        "ecba700453a83d379c42ee7d9305588ed516339a6ac67574a600f091140abc7e",
     ),
     (
         "reverie-inguest/src/guest/signal.rs",
@@ -45411,6 +45410,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
+            102029,
+            "ecba700453a83d379c42ee7d9305588ed516339a6ac67574a600f091140abc7e",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
             102084,
             "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
         ),
@@ -47088,6 +47092,12 @@ mod tests {
             101981,
             "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
             "bf04143c39d145356b4093f2ab31c344f9781e30bc080109c9c57a4489686989",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            102029,
+            "ecba700453a83d379c42ee7d9305588ed516339a6ac67574a600f091140abc7e",
+            "30ce3bfc2317f1bc024c19b87b374b08af40e0a645e602bd65172847442e2340",
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
@@ -50122,6 +50132,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
+            102029,
+            "ecba700453a83d379c42ee7d9305588ed516339a6ac67574a600f091140abc7e",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
             102084,
             "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
         ),
@@ -52427,6 +52442,11 @@ mod tests {
                 "reverie-inguest/src/guest/sigalrm.rs",
                 101981,
                 "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                102084,
+                "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
             ),
             (
                 "reverie-inguest/src/guest/sigalrm.rs",

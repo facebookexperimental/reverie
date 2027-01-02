@@ -57,11 +57,14 @@ const PAGE: u64 = 4096;
 pub(crate) const PMD_SIZE: u64 = 2 << 20;
 
 #[cfg(test)]
+type WindowGivenBackHook = std::cell::RefCell<Option<Box<dyn FnMut(u64, u64)>>>;
+
+#[cfg(test)]
 std::thread_local! {
     /// Runs once, in `map_in_reservation` on this thread, after the probe
     /// gives its window back and before it maps the file there: the moment
     /// another thread's mapping may take that window.
-    static WINDOW_GIVEN_BACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(u64, u64)>>> =
+    static WINDOW_GIVEN_BACK_TEST_HOOK: WindowGivenBackHook =
         const { std::cell::RefCell::new(None) };
 }
 

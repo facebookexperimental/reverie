@@ -912,12 +912,12 @@ pub(crate) fn drop_guest_stack(tid: i32) {
 
 /// A slot promised to a thread birth, released on drop unless the
 /// newborn claims it first.
-#[cfg(any(feature = "coordinator-rpc", test))]
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) struct GuestStackBirthReservation {
     active: bool,
 }
 
-#[cfg(any(feature = "coordinator-rpc", test))]
+#[cfg(feature = "coordinator-rpc")]
 impl GuestStackBirthReservation {
     /// Hand the slot over to the newborn, which claims it in
     /// [`reset_guest_stack_for_birth`].
@@ -926,7 +926,7 @@ impl GuestStackBirthReservation {
     }
 }
 
-#[cfg(any(feature = "coordinator-rpc", test))]
+#[cfg(feature = "coordinator-rpc")]
 impl Drop for GuestStackBirthReservation {
     fn drop(&mut self) {
         if self.active {
@@ -940,7 +940,7 @@ impl Drop for GuestStackBirthReservation {
 /// is the only honest place for the bound: a guest can choose to reach
 /// it, so it mustn't be a death in the newborn. A stack set can't take a
 /// promised slot in the meantime.
-#[cfg(any(feature = "coordinator-rpc", test))]
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn reserve_guest_stack_for_birth() -> Option<GuestStackBirthReservation> {
     let mut pending = GUEST_STACK_LOCK.lock();
     let used = GUEST_STACKS
@@ -960,7 +960,7 @@ pub(crate) fn reserve_guest_stack_for_birth() -> Option<GuestStackBirthReservati
 /// [`reserve_guest_stack_for_birth`] promised before the clone, in the
 /// same step that releases the promise, so it can't find the registry
 /// full. A caller that didn't reserve first gets no such guarantee.
-#[cfg(any(feature = "coordinator-rpc", test))]
+#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn reset_guest_stack_for_birth(tid: i32) {
     let mut pending = GUEST_STACK_LOCK.lock();
     pending.births = pending.births.saturating_sub(1);
