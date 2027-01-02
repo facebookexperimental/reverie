@@ -67,6 +67,7 @@ const CR0_EM: u64 = 1 << 2;
 const CR0_TS: u64 = 1 << 3;
 const CR0_ET: u64 = 1 << 4;
 const CR0_NE: u64 = 1 << 5;
+const CR0_AM: u64 = 1 << 18;
 const CR0_PG: u64 = 1 << 31;
 pub(crate) const CR4_TSD: u64 = 1 << 2;
 const CR4_PAE: u64 = 1 << 5;
@@ -206,7 +207,8 @@ pub fn configure_long_mode_with_syscall_area(
     // private task state while the shared GDT retains the root descriptor.
     sregs.tr = tss_segment(task_state.0);
 
-    sregs.cr0 |= CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_PG;
+    // Linux leaves alignment checks on, so EFLAGS.AC decides them.
+    sregs.cr0 |= CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_AM | CR0_PG;
     sregs.cr0 &= !(CR0_EM | CR0_TS);
     sregs.cr3 = PML4_ADDRESS;
     sregs.cr4 |= CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
@@ -732,7 +734,7 @@ fn write_exception_tables(memory: &mut GuestMemory) -> Result<()> {
 
     for vector in 0..EXCEPTION_VECTOR_COUNT {
         let handler = EXCEPTION_STUB_ADDRESS + vector as u64 * EXCEPTION_STUB_STRIDE;
-        let gate = idt_gate(handler);
+        let gate = idt_gate(handler, vector);
         memory.write_raw(IDT_ADDRESS + (vector * IDT_ENTRY_SIZE) as u64, &gate)?;
         let stub = exception_stub();
         memory.write_raw(handler, &stub)?;
@@ -740,11 +742,13 @@ fn write_exception_tables(memory: &mut GuestMemory) -> Result<()> {
     Ok(())
 }
 
-fn idt_gate(handler: u64) -> [u8; IDT_ENTRY_SIZE] {
+fn idt_gate(handler: u64, vector: usize) -> [u8; IDT_ENTRY_SIZE] {
     let mut gate = [0; IDT_ENTRY_SIZE];
     gate[0..2].copy_from_slice(&(handler as u16).to_le_bytes());
     gate[2..4].copy_from_slice(&KERNEL_CODE_SELECTOR.to_le_bytes());
-    gate[5] = 0x8e;
+    // Linux gives int3 a user gate. At ring 0 the guest's breakpoint
+    // would arrive as #GP and die of SIGSEGV instead of SIGTRAP.
+    gate[5] = if vector == 3 { 0xee } else { 0x8e };
     gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
     gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
     gate
@@ -1528,6 +1532,14 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes([gate[2], gate[3]]), KERNEL_CODE_SELECTOR);
         assert_eq!(gate[5], 0x8e);
+        let mut breakpoint = [0; IDT_ENTRY_SIZE];
+        memory
+            .read(IDT_ADDRESS + 3 * IDT_ENTRY_SIZE as u64, &mut breakpoint)
+            .unwrap();
+        assert_eq!(
+            breakpoint[5], 0xee,
+            "int3's gate is callable from user mode"
+        );
 
         let mut rsp0 = [0; 8];
         memory.read(TSS_ADDRESS + 4, &mut rsp0).unwrap();

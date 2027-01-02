@@ -249,18 +249,7 @@ fn cpuid_subscription_keeps_unrelated_locked_overlength_and_debug_faults_exact()
     }
     let mut overlong = vec![0x66; 14];
     overlong.extend_from_slice(&[0x0f, 0xa2]);
-    for (code, vector, rip, calls) in [
-        (overlong, 13, LOAD_ADDRESS, 0),
-        (vec![0xfa], 13, LOAD_ADDRESS, 0),
-        (
-            vec![
-                0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0, 0, 0x9d, 0x0f, 0xa2,
-            ],
-            1,
-            LOAD_ADDRESS + 12,
-            1,
-        ),
-    ] {
+    for (code, signal, calls) in [(overlong, libc::SIGSEGV, 0), (vec![0xfa], libc::SIGSEGV, 0)] {
         let mut backend = KvmBackend::new(MEMORY_SIZE).unwrap();
         backend
             .install_static_elf(&static_elf(&code), "/cpuid-fault")
@@ -269,18 +258,31 @@ fn cpuid_subscription_keeps_unrelated_locked_overlength_and_debug_faults_exact()
             backend.run_static_elf_with_tool_completion::<CpuidTool>((true, 0), true),
         )
         .unwrap();
-        let error = completion.result.unwrap_err();
-        let Error::GuestException {
-            vector: actual_vector,
-            instruction_pointer: actual_rip,
-            ..
-        } = unwrap_shared_guest_exception(error)
-        else {
-            panic!("exact guest exception required");
-        };
-        assert_eq!((actual_vector, actual_rip), (vector, rip));
+        assert_eq!(completion.result.unwrap().0, killed_by(signal));
         assert_eq!(completion.global_state.calls.lock().unwrap().len(), calls);
     }
+    // A single step stays a named error, at the instruction behind CPUID.
+    let code = vec![
+        0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0, 0, 0x9d, 0x0f, 0xa2,
+    ];
+    let mut backend = KvmBackend::new(MEMORY_SIZE).unwrap();
+    backend
+        .install_static_elf(&static_elf(&code), "/cpuid-fault")
+        .unwrap();
+    let completion = futures::executor::block_on(
+        backend.run_static_elf_with_tool_completion::<CpuidTool>((true, 0), true),
+    )
+    .unwrap();
+    let Error::GuestException {
+        vector,
+        instruction_pointer,
+        ..
+    } = unwrap_shared_guest_exception(completion.result.unwrap_err())
+    else {
+        panic!("exact guest exception required")
+    };
+    assert_eq!((vector, instruction_pointer), (1, LOAD_ADDRESS + 12));
+    assert_eq!(completion.global_state.calls.lock().unwrap().len(), 1);
 }
 
 fn cpuid_clone_program() -> Vec<u8> {

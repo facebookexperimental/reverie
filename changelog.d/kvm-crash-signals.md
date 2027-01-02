@@ -1,0 +1,1 @@
+- On KVM, a crashing guest now receives the signal Linux would raise for its fault, so a Tool's signal hook sees those signals instead of the run ending with a backend error. Single steps and `int 0x80` stay named errors.

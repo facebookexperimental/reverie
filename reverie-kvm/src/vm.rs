@@ -238,29 +238,81 @@ pub(crate) struct UserTrapSignal {
     pub(crate) address: u64,
 }
 
+/// `si_code` for a signal Linux forces with no siginfo of its own.
+const SI_KERNEL: i32 = 128;
+const BUS_ADRALN: i32 = 1;
+/// #GP error code for `int 0x80` through a missing compat gate: vector
+/// 0x80 shifted, plus the IDT bit. Linux serves it, so it stays a named
+/// error rather than a signal.
+const INT80_ERROR_CODE: u64 = 0x402;
+const FPE_FLTDIV: i32 = 3;
+const FPE_FLTOVF: i32 = 4;
+const FPE_FLTUND: i32 = 5;
+const FPE_FLTRES: i32 = 6;
+const FPE_FLTINV: i32 = 7;
+
+/// Whether an exception frame came from guest user mode. Only a trap
+/// taken there is the guest's own; a fault in backend-owned supervisor
+/// code stays a backend error and never reaches the signal table.
+fn user_mode_frame(code_segment: u64, stack_segment: u64) -> bool {
+    code_segment == u64::from(crate::signal::USER_CODE_SELECTOR)
+        && [
+            u64::from(crate::signal::USER_DATA_SELECTOR),
+            u64::from(crate::signal::USER_DATA_SELECTOR & !3),
+        ]
+        .contains(&stack_segment)
+}
+
 /// Maps a user-mode CPU exception to the signal Linux's x86 trap handlers
 /// raise for it, or `None` when this backend keeps it as a backend error.
+/// The caller has already checked the code segment, so a fault in
+/// backend-owned supervisor code never reaches this table, and the
+/// backend answers its own #GP cases (the VMware probe, tool
+/// instructions) before capturing a user trap.
 ///
 /// - #DE (0): `exc_divide_error` -> SIGFPE, FPE_INTDIV, si_addr = RIP. This
 ///   covers both division by zero and quotient overflow, as on Linux.
+/// - #DB (1): single steps stay named errors for now, since they need
+///   IRET returns and DR6.BS; delivering them without that hangs a guest
+///   stepping over a system call.
+/// - #BP (3): `exc_int3` forces SIGTRAP with SI_KERNEL and no address. RIP
+///   is likewise behind the int3, so a handler that returns carries on.
 /// - #UD (6): `exc_invalid_op` -> SIGILL, ILL_ILLOPN, si_addr = RIP.
+/// - #GP (13): `exc_general_protection` forces SIGSEGV with SI_KERNEL and
+///   no address, for a noncanonical address and a privileged instruction
+///   alike.
 /// - #PF (14): only a not-present user access to page zero, the one page this
 ///   backend's page tables deliberately leave unmapped below the identity
 ///   limit (error code 4 read, 6 write, 20 instruction fetch) ->
 ///   SIGSEGV, SEGV_MAPERR, si_addr = CR2. Other page faults still name a
 ///   backend layout gap rather than a guest fault, so they stay errors.
+/// - #MF (16) and #XM (19): `math_error` -> SIGFPE at RIP, with the code
+///   picked from `fp_exceptions`, the unmasked status bits.
+/// - #SS (12): `exc_stack_segment` forces SIGBUS with SI_KERNEL and no
+///   address, as a smashed frame pointer takes it.
+/// - #AC (17): `exc_alignment_check` -> SIGBUS, BUS_ADRALN, no address.
 pub(crate) fn user_trap_signal(
     vector: u8,
     error_code: u64,
     instruction_pointer: u64,
     fault_address: u64,
+    fp_exceptions: u32,
 ) -> Option<UserTrapSignal> {
     let (signal, code, address) = match vector {
         0 => (libc::SIGFPE, crate::signal::FPE_INTDIV, instruction_pointer),
+        3 => (libc::SIGTRAP, SI_KERNEL, 0),
         6 => (libc::SIGILL, crate::signal::ILL_ILLOPN, instruction_pointer),
+        12 => (libc::SIGBUS, SI_KERNEL, 0),
+        13 if error_code != INT80_ERROR_CODE => (libc::SIGSEGV, SI_KERNEL, 0),
         14 if fault_address < PAGE_SIZE && [4, 6, 20].contains(&error_code) => {
             (libc::SIGSEGV, crate::signal::SEGV_MAPERR, fault_address)
         }
+        16 | 19 => (
+            libc::SIGFPE,
+            fp_exception_code(fp_exceptions),
+            instruction_pointer,
+        ),
+        17 => (libc::SIGBUS, BUS_ADRALN, 0),
         _ => return None,
     };
     Some(UserTrapSignal {
@@ -270,10 +322,48 @@ pub(crate) fn user_trap_signal(
     })
 }
 
+/// Linux's `fpu__exception_code` order over the unmasked x87 or MXCSR
+/// status bits: invalid, divide, overflow, underflow or a denormal
+/// operand, then inexact.
+fn fp_exception_code(bits: u32) -> i32 {
+    if bits & 0x01 != 0 {
+        FPE_FLTINV
+    } else if bits & 0x04 != 0 {
+        FPE_FLTDIV
+    } else if bits & 0x08 != 0 {
+        FPE_FLTOVF
+    } else if bits & 0x12 != 0 {
+        FPE_FLTUND
+    } else if bits & 0x20 != 0 {
+        FPE_FLTRES
+    } else {
+        FPE_FLTINV
+    }
+}
+
+/// The unmasked floating-point exception bits behind #MF or #XM, from the
+/// legacy FXSAVE area of an XSAVE image: the x87 control and status words
+/// are its first four bytes, and MXCSR sits at byte 24 with its masks at
+/// bits 7 to 12.
+fn fp_exceptions(vector: u8, xsave: &kvm_xsave) -> u32 {
+    // The legacy area starts the image, as little-endian words.
+    let first = xsave.region[0];
+    match vector {
+        16 => ((first >> 16) & 0x3f) & !(first & 0x3f),
+        19 => {
+            let mxcsr = xsave.region[6];
+            (mxcsr & 0x3f) & !((mxcsr >> 7) & 0x3f)
+        }
+        _ => 0,
+    }
+}
+
 /// A synchronous CPU exception taken in guest user mode that Linux reports to
-/// the faulting thread as a signal (`force_sig_fault`). The faulting
-/// instruction has not retired: `registers.rip` names it, so a handler that
-/// returns re-executes it, exactly as on Linux.
+/// the faulting thread as a signal (`force_sig_fault`). For a fault the
+/// instruction has not retired, so `registers.rip` names it and a handler
+/// that returns re-executes it. #BP is a trap: RIP already names the
+/// next instruction, and a returning handler carries on behind the
+/// breakpoint, exactly as on Linux.
 #[derive(Clone)]
 pub(crate) struct UserTrap {
     pub(crate) registers: kvm_regs,
@@ -6271,22 +6361,16 @@ impl KvmBackend {
         let instruction_pointer = word(first);
         let code_segment = word(first + 1);
         let stack_segment = word(first + 4);
-        // Only a trap taken in guest user mode is the guest's own fault. A
-        // fault in backend-owned supervisor code stays a backend error.
-        if code_segment != u64::from(crate::signal::USER_CODE_SELECTOR)
-            || ![
-                u64::from(crate::signal::USER_DATA_SELECTOR),
-                u64::from(crate::signal::USER_DATA_SELECTOR & !3),
-            ]
-            .contains(&stack_segment)
-        {
+        if !user_mode_frame(code_segment, stack_segment) {
             return Ok(None);
         }
+        let xsave = self.vcpu.get_xsave()?;
         let Some(signal) = user_trap_signal(
             vector,
             error_code,
             instruction_pointer,
             special_registers.cr2,
+            fp_exceptions(vector, &xsave),
         )
         .or_else(|| self.hosted_page_fault(vector, special_registers.cr2)) else {
             return Ok(None);
@@ -6312,7 +6396,7 @@ impl KvmBackend {
             },
             halted_registers,
             special_registers,
-            xsave: Arc::new(self.vcpu.get_xsave()?),
+            xsave: Arc::new(xsave),
             transport,
             transport_address: self.syscall_frame_address,
         }))
@@ -8522,7 +8606,7 @@ mod user_trap_signal_tests {
     fn user_mode_exceptions_raise_the_linux_trap_signal() {
         let rip = 0x40_1234;
         assert_eq!(
-            user_trap_signal(0, 0, rip, 0xdead_0000),
+            user_trap_signal(0, 0, rip, 0xdead_0000, 0),
             Some(UserTrapSignal {
                 signal: libc::SIGFPE,
                 code: crate::signal::FPE_INTDIV,
@@ -8530,7 +8614,7 @@ mod user_trap_signal_tests {
             })
         );
         assert_eq!(
-            user_trap_signal(6, 0, rip, 0xdead_0000),
+            user_trap_signal(6, 0, rip, 0xdead_0000, 0),
             Some(UserTrapSignal {
                 signal: libc::SIGILL,
                 code: crate::signal::ILL_ILLOPN,
@@ -8539,7 +8623,7 @@ mod user_trap_signal_tests {
         );
         for (error_code, address) in [(4, 0), (6, 0x18), (20, 0xfff)] {
             assert_eq!(
-                user_trap_signal(14, error_code, rip, address),
+                user_trap_signal(14, error_code, rip, address, 0),
                 Some(UserTrapSignal {
                     signal: libc::SIGSEGV,
                     code: crate::signal::SEGV_MAPERR,
@@ -8547,6 +8631,69 @@ mod user_trap_signal_tests {
                 })
             );
         }
+        // Linux v7.1 arch/x86/kernel/traps.c: exc_general_protection forces
+        // SIGSEGV with SI_KERNEL and no address, exc_int3 SIGTRAP the same
+        // way, and exc_alignment_check SIGBUS BUS_ADRALN at no address.
+        // Native runs of trap.c agree: noncanon and cli give signal 11 code
+        // 128 addr nil, int3 signal 5 code 128 addr nil, and ac dies of
+        // SIGBUS. 3 is a trap, so rip already names the next instruction.
+        for (vector, signal, code) in [
+            (12, libc::SIGBUS, SI_KERNEL),
+            (13, libc::SIGSEGV, SI_KERNEL),
+            (3, libc::SIGTRAP, SI_KERNEL),
+            (17, libc::SIGBUS, BUS_ADRALN),
+        ] {
+            assert_eq!(
+                user_trap_signal(vector, 0, rip, 0xdead_0000, 0),
+                Some(UserTrapSignal {
+                    signal,
+                    code,
+                    address: 0
+                }),
+                "vector {vector}"
+            );
+        }
+        // math_error picks the code from the unmasked exception bits, in
+        // its own order when several stand. A native probe on this kernel
+        // gives 3, 7, 4, 5, 6 and 5 for divide, invalid, overflow,
+        // underflow, inexact and a denormal operand; trap.c's sse and x87
+        // both give signal 8 code 3 at rip.
+        for vector in [16, 19] {
+            for (bits, code) in [
+                (0x01, FPE_FLTINV),
+                (0x02, FPE_FLTUND),
+                (0x04, FPE_FLTDIV),
+                (0x08, FPE_FLTOVF),
+                (0x10, FPE_FLTUND),
+                (0x20, FPE_FLTRES),
+                (0x28, FPE_FLTOVF),
+                (0x30, FPE_FLTUND),
+                (0x05, FPE_FLTINV),
+            ] {
+                assert_eq!(
+                    user_trap_signal(vector, 0, rip, 0, bits),
+                    Some(UserTrapSignal {
+                        signal: libc::SIGFPE,
+                        code,
+                        address: rip
+                    }),
+                    "vector {vector} bits {bits:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_supervisor_frame_never_reaches_the_signal_table() {
+        let user_cs = u64::from(crate::signal::USER_CODE_SELECTOR);
+        let user_ss = u64::from(crate::signal::USER_DATA_SELECTOR);
+        assert!(user_mode_frame(user_cs, user_ss));
+        assert!(user_mode_frame(user_cs, user_ss & !3));
+        // Vector 13 with a kernel code segment is our own fault, so
+        // capture returns None before user_trap_signal can name SIGSEGV.
+        assert!(!user_mode_frame(0x10, user_ss));
+        assert!(!user_mode_frame(0, 0));
+        assert!(!user_mode_frame(user_cs, 0x10));
     }
 
     #[test]
@@ -8554,12 +8701,21 @@ mod user_trap_signal_tests {
         let rip = 0x40_1234;
         // A page fault outside page zero, or with a present/reserved/kernel
         // error code, names a backend layout gap rather than a guest fault.
-        assert_eq!(user_trap_signal(14, 6, rip, PAGE_SIZE), None);
-        assert_eq!(user_trap_signal(14, 7, rip, 0), None);
-        assert_eq!(user_trap_signal(14, 2, rip, 0), None);
-        // #DB, #BP, #GP and the rest are not translated here.
-        for vector in [1, 3, 4, 5, 7, 8, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 31] {
-            assert_eq!(user_trap_signal(vector, 0, rip, 0), None, "vector {vector}");
+        assert_eq!(user_trap_signal(14, 6, rip, PAGE_SIZE, 0), None);
+        assert_eq!(user_trap_signal(14, 7, rip, 0, 0), None);
+        assert_eq!(user_trap_signal(14, 2, rip, 0, 0), None);
+        // Vectors Linux doesn't deliver from user mode here stay errors.
+        // 3, 12, 13, 16, 17 and 19 left this list: a program that takes one
+        // gets its Linux signal, in the test above.
+        // int 0x80 has no compat entry, so it stays a named error rather
+        // than a signal Linux wouldn't give.
+        assert_eq!(user_trap_signal(13, INT80_ERROR_CODE, rip, 0, 0), None);
+        for vector in [1, 4, 5, 7, 8, 10, 11, 18, 20, 21, 31] {
+            assert_eq!(
+                user_trap_signal(vector, 0, rip, 0, 0),
+                None,
+                "vector {vector}"
+            );
         }
     }
 }

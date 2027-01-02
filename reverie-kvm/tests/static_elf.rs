@@ -6365,20 +6365,6 @@ fn assert_page_fault(error: Error) {
     }
 }
 
-fn assert_general_protection(error: Error) {
-    match unwrap_shared_guest_exception(error) {
-        Error::GuestException {
-            vector,
-            instruction_pointer,
-            ..
-        } => {
-            assert_eq!(vector, 13);
-            assert_eq!(instruction_pointer, LOAD_ADDRESS);
-        }
-        error => panic!("expected general-protection exception, got {error}"),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct FailingFaultExitTool;
 
@@ -6513,7 +6499,10 @@ fn static_elf_faults_are_reported_by_direct_and_tool_runtimes() {
     io_fault_backend
         .install_static_elf(&static_elf(&[0xed]), "/bin/fault")
         .unwrap();
-    assert_general_protection(io_fault_backend.run_static_elf().unwrap_err());
+    assert_eq!(
+        io_fault_backend.run_static_elf().unwrap(),
+        128 + libc::SIGSEGV
+    );
 }
 
 /// With Hermit's ptrace-reference numbering (`reverie::task_ids`), a guest
@@ -6858,6 +6847,122 @@ fn static_elf_far_return_to_32_bit_code_is_refused_by_name() {
         ),
         error => panic!("expected the named guest exception, got {error}"),
     }
+}
+
+/// A child that crashes dies of Linux's signal while its parent carries
+/// on, so the run doesn't end with the crash. int3's handler returns and
+/// the program continues behind the breakpoint, and the VMware probe in
+/// the test above still resolves ahead of the #GP signal.
+#[test]
+fn static_elf_crashing_child_gets_its_linux_signal() {
+    if !kvm_available("static_elf_crashing_child_gets_its_linux_signal") {
+        return;
+    }
+    let root = TestDirectory::new();
+    let program = compile_c_program(
+        &root.0,
+        "crashing-child",
+        r#"
+#define _GNU_SOURCE
+#include <fenv.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t trapped;
+static void on_trap(int signo, siginfo_t *info, void *ctx) {
+  (void)ctx;
+  if (signo == SIGTRAP && info->si_code == 128 && !info->si_addr) trapped = 1;
+}
+static void crash(const char *what) {
+  if (!strcmp(what, "cli")) __asm__ volatile("cli");
+  if (!strcmp(what, "hlt")) __asm__ volatile("hlt");
+  if (!strcmp(what, "int3")) __asm__ volatile("int3");
+  if (!strcmp(what, "noncanon"))
+    __asm__ volatile("mov $0x800000000000, %%rax; mov (%%rax), %%rbx" ::: "rax", "rbx");
+  if (!strcmp(what, "sse")) {
+    unsigned mxcsr; __asm__ volatile("stmxcsr %0" : "=m"(mxcsr)); mxcsr &= ~(1u << 9); __asm__ volatile("ldmxcsr %0" ::"m"(mxcsr));
+    volatile double a = 1, b = 0, r = a / b;
+    (void)r;
+  }
+  if (!strcmp(what, "ac")) {
+    static char buf[16];
+    unsigned long flags;
+    __asm__ volatile("pushf; pop %0" : "=r"(flags));
+    flags |= 1ul << 18;
+    __asm__ volatile("push %0; popf" ::"r"(flags) : "flags", "memory");
+    volatile unsigned int *p = (volatile unsigned int *)(buf + 1);
+    (void)*p;
+  }
+  _exit(70);
+}
+static sigjmp_buf enc_env;
+static volatile sig_atomic_t enc_signo, enc_code;
+static void *enc_addr;
+static void on_enc(int s, siginfo_t *i, void *c) {
+  (void)c; enc_signo = s; enc_code = i->si_code; enc_addr = i->si_addr;
+  siglongjmp(enc_env, 1);
+}
+extern char enc_in[], enc_cli[], enc_long[], enc_lock[], enc_ud2[];
+static void do_in(void) { __asm__ volatile(".globl enc_in\nenc_in: in %%dx, %%eax" ::: "eax"); }
+static void do_cli(void) { __asm__ volatile(".globl enc_cli\nenc_cli: cli"); }
+static void do_long(void) {
+  __asm__ volatile(".globl enc_long\nenc_long: .byte 0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x0f,0x31" ::: "eax", "edx");
+}
+static void do_lock(void) {
+  __asm__ volatile(".globl enc_lock\nenc_lock: .byte 0xf0,0x0f,0xa2" ::: "eax", "ebx", "ecx", "edx");
+}
+static void do_ud2(void) { __asm__ volatile(".globl enc_ud2\nenc_ud2: ud2"); }
+int main(void) {
+  const char *cases[] = {"cli", "hlt", "int3", "noncanon", "sse", "ac"};
+  for (int i = 0; i < 6; i++) {
+    pid_t pid = fork();
+    if (!pid) crash(cases[i]);
+    int status;
+    if (waitpid(pid, &status, 0) != pid) return 71;
+    printf("%s %d %d\n", cases[i], WIFSIGNALED(status),
+           WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+  }
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_flags = SA_SIGINFO;
+  sa.sa_sigaction = on_trap;
+  if (sigaction(SIGTRAP, &sa, 0)) return 72;
+  __asm__ volatile("int3");
+  printf("continued %d\n", (int)trapped);
+  sa.sa_sigaction = on_enc;
+  if (sigaction(SIGSEGV, &sa, 0) || sigaction(SIGILL, &sa, 0)) return 73;
+  struct { const char *n; void (*f)(void); char *a; } enc[] = {
+    {"in", do_in, enc_in}, {"cli2", do_cli, enc_cli}, {"long", do_long, enc_long},
+    {"lock", do_lock, enc_lock}, {"ud2", do_ud2, enc_ud2}};
+  for (int i = 0; i < 5; i++) {
+    if (!sigsetjmp(enc_env, 1)) enc[i].f();
+    else printf("%s %d %d %d\n", enc[i].n, (int)enc_signo, (int)enc_code,
+                !enc_addr ? 0 : (enc_addr == enc[i].a ? 1 : 2));
+  }
+  return 0;
+}
+"#,
+    );
+    let program = program.to_str().unwrap();
+    let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
+    backend
+        .install_static_elf_file_with_context(
+            std::fs::File::open(program).unwrap(),
+            &[program],
+            &["PATH=/usr/bin:/bin"],
+            &root.0,
+        )
+        .unwrap();
+    let (code, stdout, stderr) = backend.run_static_elf_captured().unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "cli 1 11\nhlt 1 11\nint3 1 5\nnoncanon 1 11\nsse 1 8\nac 1 7\ncontinued 1\nin 11 128 0\ncli2 11 128 0\nlong 11 128 0\nlock 4 2 1\nud2 4 2 1\n"
+    );
 }
 
 /// Guest memory that is whole pages but not whole large pages still runs a
@@ -19808,11 +19913,12 @@ fn subscribed_timestamp_dispatch_refuses_unrelated_exceptions() {
     general_protection_backend
         .install_static_elf(&static_elf(&[0xed]), "/bin/fault")
         .unwrap();
-    let error = futures::executor::block_on(
+    let (log, status, _, _) = futures::executor::block_on(
         general_protection_backend.run_static_elf_with_tool::<TimestampTool>(true, true),
     )
-    .unwrap_err();
-    assert_general_protection(error);
+    .unwrap();
+    assert_eq!(status, 128 + libc::SIGSEGV);
+    assert!(log.calls().is_empty());
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20330,7 +20436,7 @@ fn locked_and_overlength_timestamp_encodings_remain_faults() {
         backend.run_static_elf_with_tool_completion::<TimestampTool>(true, true),
     )
     .unwrap();
-    assert_general_protection(completion.result.unwrap_err());
+    assert_eq!(completion.result.unwrap().0, killed_by(libc::SIGSEGV));
     assert!(completion.global_state.calls().is_empty());
 }
 
