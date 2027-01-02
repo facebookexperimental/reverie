@@ -41,7 +41,6 @@ use goblin::elf::program_header::PF_X;
 use goblin::elf::program_header::PT_GNU_STACK;
 use goblin::elf::program_header::PT_INTERP;
 use goblin::elf::program_header::PT_LOAD;
-use goblin::elf::program_header::PT_PHDR;
 use reverie_syscalls::Errno;
 
 const PAGE_SIZE: u64 = 4096;
@@ -167,12 +166,22 @@ impl ImagePlan {
         Ok((first, end))
     }
 
-    /// The linked address of the `PT_PHDR` segment, when the image has one.
+    /// The linked address of the program-header table, by Linux's one rule
+    /// (`load_elf_binary`): the last `PT_LOAD` whose file range holds
+    /// `e_phoff` gives it, and Linux gives zero when no load does, while LinuxEmu still gives its copy address then. A
+    /// `PT_PHDR` header plays no part, so one that disagrees loses.
     pub fn program_headers_vaddr(&self) -> Option<u64> {
-        self.program_headers
-            .iter()
-            .find(|header| header.p_type == PT_PHDR)
-            .map(|header| header.p_vaddr)
+        self.loads()
+            .filter(|header| {
+                header.p_offset <= self.program_header_offset
+                    && self.program_header_offset < header.p_offset.saturating_add(header.p_filesz)
+            })
+            .last()
+            .and_then(|header| {
+                header
+                    .p_vaddr
+                    .checked_add(self.program_header_offset - header.p_offset)
+            })
     }
 
     /// Whether Linux maps the stack executable: the last `PT_GNU_STACK`
@@ -482,8 +491,8 @@ impl PlannedMainImage {
         self.start_brk
     }
 
-    /// The user address of the `PT_PHDR` segment, when the image has one
-    /// that the placement can reach.
+    /// The user address of the program-header table, when a load holds it
+    /// and the placement can reach it.
     pub fn program_headers(&self) -> Option<u64> {
         self.program_headers
     }
@@ -1325,6 +1334,8 @@ impl StringRoom {
 
 #[cfg(test)]
 mod tests {
+    use goblin::elf::program_header::PT_PHDR;
+
     use super::*;
 
     const LOAD: u64 = 0x20_0000;
@@ -1647,7 +1658,8 @@ mod tests {
             plan.interpreter_path(&image).unwrap().as_deref(),
             Some("/lib/ld.so")
         );
-        assert_eq!(plan.program_headers_vaddr(), Some(LOAD + 64));
+        // Its PT_LOAD doesn't hold the table, so the PT_PHDR it names loses.
+        assert_eq!(plan.program_headers_vaddr(), None);
         // Linux takes the last PT_GNU_STACK header's PF_X.
         assert!(plan.stack_executable());
         let placed = plan
@@ -1661,6 +1673,40 @@ mod tests {
             "nested PT_INTERP is not supported",
             "nested interpreter",
         );
+    }
+
+    #[test]
+    fn at_phdr_comes_from_the_load_that_holds_the_table() {
+        // No PT_PHDR: the load covering the table gives the address, and a
+        // later load that also covers it wins.
+        let mut image = test_elf();
+        put64(&mut image, 72, 0);
+        put64(&mut image, 96, 0x1001);
+        let plan = plan_image(&image, ImageKind::Main).unwrap();
+        assert_eq!(plan.program_headers_vaddr(), Some(LOAD + 64));
+        add_header(&mut image, 1, PT_LOAD, 4, 0, LOAD + 0x1_0000, 0x1001, 0x2000);
+        let plan = plan_image(&image, ImageKind::Main).unwrap();
+        assert_eq!(plan.program_headers_vaddr(), Some(LOAD + 0x1_0000 + 64));
+        // A PT_PHDR that disagrees can't move it.
+        add_header(&mut image, 2, PT_PHDR, 4, 64, 0x7000, 280, 280);
+        let plan = plan_image(&image, ImageKind::Main).unwrap();
+        assert_eq!(plan.program_headers_vaddr(), Some(LOAD + 0x1_0000 + 64));
+        // No load holds the table.
+        let plan = plan_image(&test_elf(), ImageKind::Main).unwrap();
+        assert_eq!(plan.program_headers_vaddr(), None);
+        // Through the layout, the load bias applies.
+        let mut image = test_elf();
+        put64(&mut image, 72, 0);
+        put64(&mut image, 96, 0x1001);
+        let elf = plan_image(&image, ImageKind::Main).unwrap();
+        let main = plan_main_image(
+            &image,
+            &elf,
+            MainPlacement::Identity { bias: 0x10_0000 },
+            0x1_0000,
+        )
+        .unwrap();
+        assert_eq!(main.program_headers(), Some(LOAD + 0x10_0000 + 64));
     }
 
     #[test]
