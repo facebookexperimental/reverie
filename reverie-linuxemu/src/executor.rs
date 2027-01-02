@@ -906,6 +906,7 @@ pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(
         pidfd_refusal: None,
         capability_refusal: None,
         syscall_fallback: None,
+        waiting_receive_socket: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
         pidfd_holds: Vec::new(),

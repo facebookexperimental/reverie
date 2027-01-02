@@ -77,7 +77,10 @@ fn a_waiting_fcntl_lock_does_not_hold_the_table_lock() {
     let opened = blocking_hook(executor.clone(), move || {
         held.borrow_mut().take();
     });
-    assert_eq!(write_struct(&ProviderMemory(&memory), 0x200, &GuestFlock::from(&lock)), 0);
+    assert_eq!(
+        write_struct(&ProviderMemory(&memory), 0x200, &GuestFlock::from(&lock)),
+        0
+    );
     assert_eq!(
         pidfd_test_call(
             &mut thread,
@@ -87,7 +90,11 @@ fn a_waiting_fcntl_lock_does_not_hold_the_table_lock() {
         ),
         0
     );
-    assert!(*opened.borrow() >= 0, "the sibling ran during the wait: {}", *opened.borrow());
+    assert!(
+        *opened.borrow() >= 0,
+        "the sibling ran during the wait: {}",
+        *opened.borrow()
+    );
 }
 
 #[test]
@@ -138,7 +145,6 @@ fn a_blocking_fifo_open_does_not_hold_the_table_lock() {
     assert_ne!(fd, *opened.borrow(), "no two threads share a number");
 }
 
-
 /// The directory copy is this backend's own, so it must not spend the
 /// last descriptor under the limit and leave the guest's fifo open
 /// with EMFILE for a call Linux would serve.
@@ -183,7 +189,11 @@ fn a_fifo_open_at_the_descriptor_limit_does_not_pay_for_the_directory_copy() {
     while pidfd_test_open_descriptors() < soft - 1 {
         fillers.push(std::fs::File::open("/dev/null").unwrap());
     }
-    assert!(fillers.iter().all(|file| (file.as_raw_fd() as libc::rlim_t) < soft));
+    assert!(
+        fillers
+            .iter()
+            .all(|file| (file.as_raw_fd() as libc::rlim_t) < soft)
+    );
     pidfd_test_set_nofile(soft, original.rlim_max);
     memory.write(0x100, b"fifo\0").unwrap();
     let fd = pidfd_test_call(
@@ -238,7 +248,14 @@ fn a_full_shared_table_answers_emfile_before_creating() {
     let root = TestDir::new();
     let mut memory = pidfd_test_memory();
     let executor = std::rc::Rc::new(std::cell::RefCell::new(blocking_standalone(&root)));
-    executor.borrow().state.resource_limits.lock().unwrap().nofile.current = 3;
+    executor
+        .borrow()
+        .state
+        .resource_limits
+        .lock()
+        .unwrap()
+        .nofile
+        .current = 3;
     let mut thread = executor.borrow().thread_child(9).unwrap();
     memory.write(0x100, b"new\0").unwrap();
     assert_eq!(
@@ -246,7 +263,14 @@ fn a_full_shared_table_answers_emfile_before_creating() {
             &mut thread,
             &memory,
             libc::SYS_openat,
-            [libc::AT_FDCWD as u64, 0x100, (libc::O_CREAT | libc::O_RDWR) as u64, 0o600, 0, 0]
+            [
+                libc::AT_FDCWD as u64,
+                0x100,
+                (libc::O_CREAT | libc::O_RDWR) as u64,
+                0o600,
+                0,
+                0
+            ]
         ),
         negative_errno(libc::EMFILE)
     );
@@ -279,7 +303,14 @@ fn equal_host_limits_still_open_through_a_directory() {
         &mut thread,
         &memory,
         libc::SYS_openat,
-        [libc::AT_FDCWD as u64, 0x100, (libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0, 0, 0],
+        [
+            libc::AT_FDCWD as u64,
+            0x100,
+            (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
+            0,
+            0,
+            0,
+        ],
     );
     assert!(dirfd >= 0);
     let original = pidfd_test_nofile();
@@ -300,11 +331,23 @@ fn bad_arguments_win_over_a_full_table() {
     let root = TestDir::new();
     let mut memory = pidfd_test_memory();
     let executor = std::rc::Rc::new(std::cell::RefCell::new(blocking_standalone(&root)));
-    executor.borrow().state.resource_limits.lock().unwrap().nofile.current = 3;
+    executor
+        .borrow()
+        .state
+        .resource_limits
+        .lock()
+        .unwrap()
+        .nofile
+        .current = 3;
     let mut thread = executor.borrow().thread_child(9).unwrap();
     memory.write(0x100, b"\0").unwrap();
     assert_eq!(
-        pidfd_test_call(&mut thread, &memory, libc::SYS_openat, [libc::AT_FDCWD as u64, 0x100, 0, 0, 0, 0]),
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x100, 0, 0, 0, 0]
+        ),
         negative_errno(libc::ENOENT)
     );
     memory.write(0x100, b"x\0").unwrap();
@@ -313,12 +356,24 @@ fn bad_arguments_win_over_a_full_table() {
             &mut thread,
             &memory,
             libc::SYS_openat,
-            [libc::AT_FDCWD as u64, 0x100, libc::O_TMPFILE as u64, 0, 0, 0]
+            [
+                libc::AT_FDCWD as u64,
+                0x100,
+                libc::O_TMPFILE as u64,
+                0,
+                0,
+                0
+            ]
         ),
         negative_errno(libc::EINVAL)
     );
     assert_eq!(
-        pidfd_test_call(&mut thread, &memory, libc::SYS_openat, [libc::AT_FDCWD as u64, 0x7fff_0000, 0, 0, 0, 0]),
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x7fff_0000, 0, 0, 0, 0]
+        ),
         negative_errno(libc::EFAULT)
     );
 }
@@ -337,7 +392,14 @@ fn a_single_thread_open_takes_the_old_way() {
         &mut executor,
         &memory,
         libc::SYS_openat,
-        [libc::AT_FDCWD as u64, 0x100, (libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0, 0, 0],
+        [
+            libc::AT_FDCWD as u64,
+            0x100,
+            (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
+            0,
+            0,
+            0,
+        ],
     );
     // One host slot remains. A directory copy would take it and the
     // open itself would get EMFILE, so this boundary sees the clone.
@@ -371,7 +433,14 @@ fn equal_limits_keep_the_last_host_slot_for_the_open() {
         &mut thread,
         &memory,
         libc::SYS_openat,
-        [libc::AT_FDCWD as u64, 0x100, (libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0, 0, 0],
+        [
+            libc::AT_FDCWD as u64,
+            0x100,
+            (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
+            0,
+            0,
+            0,
+        ],
     );
     let original = pidfd_test_nofile();
     let soft = 128 as libc::rlim_t;
@@ -391,4 +460,285 @@ fn equal_limits_keep_the_last_host_slot_for_the_open() {
     );
     let _ = original;
     assert!(fd >= 0, "the last slot served the open: {fd}");
+}
+
+#[test]
+fn a_blocking_recvmsg_waits_instead_of_answering_eagain() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let executor = std::rc::Rc::new(std::cell::RefCell::new(blocking_standalone(&root)));
+    let (socket, peer) = UnixStream::pair().unwrap();
+    executor
+        .borrow_mut()
+        .state
+        .insert_file(3, std::fs::File::from(std::os::fd::OwnedFd::from(socket)));
+    executor
+        .borrow()
+        .file_table
+        .lock()
+        .unwrap()
+        .update_from_elf(&executor.borrow().state)
+        .unwrap();
+    let mut thread = executor.borrow().thread_child(9).unwrap();
+    let iov = libc::iovec {
+        iov_base: 0x300_usize as *mut libc::c_void,
+        iov_len: 1,
+    };
+    assert_eq!(write_struct(&ProviderMemory(&memory), 0x200, &iov), 0);
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = 0x200_usize as *mut libc::iovec;
+    header.msg_iovlen = 1;
+    assert_eq!(
+        write_struct(&ProviderMemory(&memory), 0x100, &GuestMsghdr::from(&header)),
+        0
+    );
+    let opened = blocking_hook(executor.clone(), move || {
+        use std::io::Write as _;
+        let mut peer = peer;
+        peer.write_all(b"x").unwrap();
+    });
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmsg,
+            [3, 0x100, 0, 0, 0, 0]
+        ),
+        1
+    );
+    assert!(*opened.borrow() >= 0, "the sibling ran during the wait");
+}
+
+/// Another reader takes the message between the unlocked wait and the
+/// locked receive. The receive is nonblocking there, so it goes back to
+/// the wait instead of holding the table in the host, and a sibling runs
+/// in the second wait too.
+#[test]
+fn a_stolen_message_goes_back_to_the_unlocked_wait() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let executor = std::rc::Rc::new(std::cell::RefCell::new(blocking_standalone(&root)));
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let thief = socket.try_clone().unwrap();
+    executor
+        .borrow_mut()
+        .state
+        .insert_file(3, std::fs::File::from(std::os::fd::OwnedFd::from(socket)));
+    executor
+        .borrow()
+        .file_table
+        .lock()
+        .unwrap()
+        .update_from_elf(&executor.borrow().state)
+        .unwrap();
+    let mut thread = executor.borrow().thread_child(9).unwrap();
+    let iov = libc::iovec {
+        iov_base: 0x300_usize as *mut libc::c_void,
+        iov_len: 1,
+    };
+    assert_eq!(write_struct(&ProviderMemory(&memory), 0x200, &iov), 0);
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = 0x200_usize as *mut libc::iovec;
+    header.msg_iovlen = 1;
+    assert_eq!(
+        write_struct(&ProviderMemory(&memory), 0x100, &GuestMsghdr::from(&header)),
+        0
+    );
+    // One message is waiting, and the hook's first run steals it before
+    // writing the one this call must get in its second wait.
+    use std::io::Write as _;
+    let mut peer = peer;
+    let opened = blocking_hook(executor.clone(), move || {
+        peer.write_all(b"a").unwrap();
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut &thief, &mut byte).unwrap();
+        peer.write_all(b"b").unwrap();
+    });
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmsg,
+            [3, 0x100, 0, 0, 0, 0]
+        ),
+        1
+    );
+    assert!(*opened.borrow() >= 0, "the sibling ran during the wait");
+}
+
+fn blocking_socket(root: &TestDir) -> (std::rc::Rc<std::cell::RefCell<ElfExecutor>>, UnixStream) {
+    let executor = std::rc::Rc::new(std::cell::RefCell::new(blocking_standalone(root)));
+    let (socket, peer) = UnixStream::pair().unwrap();
+    executor
+        .borrow_mut()
+        .state
+        .insert_file(3, std::fs::File::from(std::os::fd::OwnedFd::from(socket)));
+    executor
+        .borrow()
+        .file_table
+        .lock()
+        .unwrap()
+        .update_from_elf(&executor.borrow().state)
+        .unwrap();
+    (executor, peer)
+}
+
+fn blocking_message(memory: &GuestMemory) {
+    let iov = libc::iovec {
+        iov_base: 0x300_usize as *mut libc::c_void,
+        iov_len: 1,
+    };
+    assert_eq!(write_struct(&ProviderMemory(memory), 0x200, &iov), 0);
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = 0x200_usize as *mut libc::iovec;
+    header.msg_iovlen = 1;
+    assert_eq!(
+        write_struct(&ProviderMemory(memory), 0x100, &GuestMsghdr::from(&header)),
+        0
+    );
+}
+
+#[test]
+fn a_receive_timeout_answers_eagain_and_recvmmsg_waits_unlocked() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (executor, peer) = blocking_socket(&root);
+    let mut thread = executor.borrow().thread_child(9).unwrap();
+    blocking_message(&memory);
+    // The guest's own socket carries a short receive deadline.
+    let host = executor.borrow().state.guest_file(3).unwrap().as_raw_fd();
+    let value = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 50_000,
+    };
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                host,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmsg,
+            [3, 0x100, 0, 0, 0, 0]
+        ),
+        negative_errno(libc::EAGAIN)
+    );
+    let value = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                host,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        },
+        0
+    );
+    let opened = blocking_hook(executor.clone(), move || {
+        use std::io::Write as _;
+        let mut peer = peer;
+        peer.write_all(b"x").unwrap();
+    });
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmmsg,
+            [3, 0x100, 1, 0, 0, 0]
+        ),
+        1
+    );
+    assert!(*opened.borrow() >= 0, "the sibling ran during the wait");
+}
+
+#[test]
+fn a_signal_interrupts_the_unlocked_receive_wait() {
+    if pidfd_test_run_isolated("a_signal_interrupts_the_unlocked_receive_wait") {
+        return;
+    }
+    extern "C" fn note(_: libc::c_int) {}
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = note as *const () as usize;
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) },
+        0
+    );
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (executor, _peer) = blocking_socket(&root);
+    let mut thread = executor.borrow().thread_child(9).unwrap();
+    blocking_message(&memory);
+    let me = unsafe { libc::pthread_self() };
+    let opened = blocking_hook(executor.clone(), move || {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            unsafe { libc::pthread_kill(me, libc::SIGUSR1) };
+        });
+    });
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmsg,
+            [3, 0x100, 0, 0, 0, 0]
+        ),
+        negative_errno(libc::EINTR)
+    );
+    assert!(*opened.borrow() >= 0, "the sibling ran during the wait");
+}
+
+#[test]
+fn a_replaced_number_does_not_change_the_waiting_socket() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (executor, peer) = blocking_socket(&root);
+    let mut thread = executor.borrow().thread_child(9).unwrap();
+    blocking_message(&memory);
+    let sibling = executor.clone();
+    let opened = blocking_hook(executor.clone(), move || {
+        use std::io::Write as _;
+        // Another socket takes number 3, with its own message.
+        let (replacement, mut other) = UnixStream::pair().unwrap();
+        sibling.borrow_mut().state.insert_file(
+            3,
+            std::fs::File::from(std::os::fd::OwnedFd::from(replacement)),
+        );
+        sibling
+            .borrow()
+            .file_table
+            .lock()
+            .unwrap()
+            .update_from_elf(&sibling.borrow().state)
+            .unwrap();
+        other.write_all(b"n").unwrap();
+        let mut peer = peer;
+        peer.write_all(b"o").unwrap();
+    });
+    assert_eq!(
+        pidfd_test_call(
+            &mut thread,
+            &memory,
+            libc::SYS_recvmsg,
+            [3, 0x100, 0, 0, 0, 0]
+        ),
+        1
+    );
+    let mut byte = [0u8; 1];
+    memory.read(0x300, &mut byte).unwrap();
+    assert_eq!(&byte, b"o", "the first socket's message");
+    assert!(*opened.borrow() >= 0);
 }

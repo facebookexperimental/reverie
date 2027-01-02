@@ -1,0 +1,1 @@
+- reverie-linuxemu: a standalone blocking `recvmsg` waits for its message with no descriptor table held, even where another reader wins first.

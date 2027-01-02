@@ -2966,8 +2966,13 @@ pub(super) fn recvmsg<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) =
-        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    let Some(host_fd) = state
+        .waiting_receive_socket
+        .as_ref()
+        .map(|socket| socket.as_raw_fd())
+        .or_else(|| {
+            host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+        })
     else {
         return negative_errno(libc::EBADF);
     };
@@ -3139,18 +3144,21 @@ pub(super) fn recvmsg<
     let _peek_window = (full_control && peek).then(|| PeekWindow::open(state));
     #[cfg(test)]
     run_one_shot_test_hook(&RECEIVE_BEGUN_TEST_HOOK);
-    // Keep the VM executor cooperative: Detcore's scheduler owns blocking and
-    // retries EAGAIN, while already-queued datagrams are returned immediately.
-    // Always ask the host for CLOEXEC descriptors so a supervisor exec cannot
-    // leak them; guest CLOEXEC state is modeled from the caller's original flag.
-    // A Unix socket's receive, which cannot wait, runs under the hard
-    // descriptor limit where the soft one leaves too little room, so that it
-    // gets every right the message carries (`host_receive_room`).
+    // Keep the VM executor cooperative under a tool: its scheduler owns
+    // blocking and retries EAGAIN. A standalone run has no scheduler, so
+    // a blocking socket waits in the host as a read does; dispatch waited
+    // for readability with the table lock released first. Always ask the
+    // host for CLOEXEC descriptors so a supervisor exec cannot leak them;
+    // guest CLOEXEC state is modeled from the caller's original flag. A
+    // Unix socket's receive runs under the hard descriptor limit where
+    // the soft one leaves too little room, so that it gets every right
+    // the message carries (`host_receive_room`).
+    let dontwait = libc::MSG_DONTWAIT;
     let mut receive = || unsafe {
         libc::recvmsg(
             host_fd,
             std::ptr::from_mut(&mut host_header),
-            flags | libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
+            flags | dontwait | libc::MSG_CMSG_CLOEXEC,
         )
     };
     let received = if room == ReceiveRoom::Hard {
@@ -3378,8 +3386,13 @@ pub(super) fn recvmmsg<
             return negative_errno(libc::EINVAL);
         }
     }
-    let Some(host_fd) =
-        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    let Some(host_fd) = state
+        .waiting_receive_socket
+        .as_ref()
+        .map(|socket| socket.as_raw_fd())
+        .or_else(|| {
+            host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+        })
     else {
         return negative_errno(libc::EBADF);
     };

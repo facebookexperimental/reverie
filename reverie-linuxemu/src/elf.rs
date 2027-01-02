@@ -2053,6 +2053,9 @@ pub struct LoadedStaticElf<S: reverie::provider::AddressSpaceOwner = GuestMemory
     /// the same syscall boundary (`CapturedGetfdInstall`). Never carried
     /// across fork or exec: fork and exec start with none, and the
     /// dispatch always takes it in the call that captured it.
+    /// The socket a waiting receive started on, held across its
+    /// unlocked wait as Linux holds the file.
+    pub(crate) waiting_receive_socket: Option<std::fs::File>,
     pub(crate) captured_getfd_install: Option<crate::executor::CapturedGetfdInstall>,
     /// A terminal failure a syscall handler couldn't answer as an errno.
     pub(crate) pending_terminal_error: Option<crate::Error>,
@@ -2621,6 +2624,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
             terminal_refusal: false,
             capability_refusal: None,
             syscall_fallback: None,
+            waiting_receive_socket: None,
             captured_getfd_install: None,
             pending_terminal_error: None,
             pidfd_holds: guest_pidfds.into_values().collect(),
@@ -3882,6 +3886,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         terminal_refusal: false,
         capability_refusal: None,
         syscall_fallback: None,
+        waiting_receive_socket: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
         pidfd_holds: Vec::new(),

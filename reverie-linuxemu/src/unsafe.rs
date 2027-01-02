@@ -578,6 +578,61 @@ pub(crate) fn host_clone_descriptor(fd: RawFd, minimum: RawFd) -> std::io::Resul
     Ok(unsafe { std::fs::File::from_raw_fd(cloned) })
 }
 
+/// This socket's receive timeout, where it has one.
+pub(crate) fn host_receive_timeout(fd: RawFd) -> Option<std::time::Duration> {
+    let mut value = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut length = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    // SAFETY: value and length are live and sized for SO_RCVTIMEO.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut length,
+        )
+    } != 0
+        || (value.tv_sec == 0 && value.tv_usec == 0)
+    {
+        return None;
+    }
+    Some(
+        std::time::Duration::from_secs(value.tv_sec.max(0) as u64)
+            + std::time::Duration::from_micros(value.tv_usec.max(0) as u64),
+    )
+}
+
+/// Waits until `fd` is readable or `deadline` passes. A signal ends
+/// the wait with EINTR, as Linux's receive does; the caller decides
+/// what that signal means. The caller keeps the descriptor alive.
+pub(crate) fn host_wait_readable(
+    fd: RawFd,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<bool> {
+    let timeout = deadline.map_or(-1, |deadline| {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_micros()
+            .div_ceil(1000)
+            .min(libc::c_int::MAX as u128) as libc::c_int
+    });
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one live pollfd.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+    if ready < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(ready > 0)
+    }
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;
@@ -628,4 +683,3 @@ mod host_pty_tests {
         );
     }
 }
-

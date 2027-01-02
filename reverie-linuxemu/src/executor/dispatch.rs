@@ -1591,53 +1591,112 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                 .file_table_task_owner
                 .as_ref()
                 .is_some_and(|owner| Arc::strong_count(owner) > 1)
-            && let Some(prepared) =
-                prepare_open_request(&memory.view(), &mut self.state, request)
+            && let Some(prepared) = prepare_open_request(&memory.view(), &mut self.state, request)
         {
-                preset = Some(match prepared {
-                    PreparedOpen::Done(result) => result,
-                    PreparedOpen::Locked(open) => match run_host_open(&mut self.state, &open) {
-                        Ok((file, created)) => {
-                            finish_host_open(&mut self.state, &open, file, created)
-                        }
-                        Err(error) => error,
-                    },
-                    PreparedOpen::Host(open) => {
-                        shared_files.take();
-                        self.state.file_retirement.drain_unlocked();
-                        #[cfg(test)]
-                        run_one_shot_test_hook(&TABLE_RELEASED_TEST_HOOK);
-                        let opened = run_host_open(&mut self.state, &open);
-                        let mut guard =
-                            file_table.lock().expect("KVM file-table lock poisoned");
-                        let result = match guard.install(&mut self.state) {
-                            Ok(()) => match opened {
-                                Ok((file, created)) => {
-                                    finish_host_open(&mut self.state, &open, file, created)
-                                }
-                                Err(error) => error,
-                            },
-                            Err(error) => io_error(error),
-                        };
-                        shared_files = Some(guard);
-                        result
-                    }
-                });
+            preset = Some(match prepared {
+                PreparedOpen::Done(result) => result,
+                PreparedOpen::Locked(open) => match run_host_open(&mut self.state, &open) {
+                    Ok((file, created)) => finish_host_open(&mut self.state, &open, file, created),
+                    Err(error) => error,
+                },
+                PreparedOpen::Host(open) => {
+                    shared_files.take();
+                    self.state.file_retirement.drain_unlocked();
+                    #[cfg(test)]
+                    run_one_shot_test_hook(&TABLE_RELEASED_TEST_HOOK);
+                    let opened = run_host_open(&mut self.state, &open);
+                    let mut guard = file_table.lock().expect("KVM file-table lock poisoned");
+                    let result = match guard.install(&mut self.state) {
+                        Ok(()) => match opened {
+                            Ok((file, created)) => {
+                                finish_host_open(&mut self.state, &open, file, created)
+                            }
+                            Err(error) => error,
+                        },
+                        Err(error) => io_error(error),
+                    };
+                    shared_files = Some(guard);
+                    result
+                }
+            });
         }
-        let mut action = match preset {
-            Some(result) => SyscallAction::Continue {
-                result,
-                segment: None,
-            },
-            None => execute_basic_syscall_with_read_context(
-                &mut memory,
-                &mut self.state,
-                request,
-                self.current_user_stack_pointer,
-                self.output.as_mut(),
-                terminal_read.map(|context| (context, identity)),
-            ),
+        let mut terminal_read = terminal_read;
+        let mut receive_deadline: Option<Option<std::time::Instant>> = None;
+        let mut receive_settled = false;
+        let mut action = loop {
+            let action = match preset.take() {
+                Some(result) => SyscallAction::Continue {
+                    result,
+                    segment: None,
+                },
+                None => execute_basic_syscall_with_read_context(
+                    &mut memory,
+                    &mut self.state,
+                    request,
+                    self.current_user_stack_pointer,
+                    self.output.as_mut(),
+                    terminal_read.take().map(|context| (context, identity)),
+                ),
+            };
+            // A blocking standalone receive runs nonblocking under the
+            // lock, where its rights allocate. EAGAIN there only means
+            // another reader won, so the wait runs unlocked and the
+            // call tries again; no wait ever holds the table.
+            // recvfrom makes no descriptor, so it never held the
+            // table. These two can install rights, and both wait here.
+            let receive_flags = if request.number() == libc::SYS_recvmmsg as u64 {
+                request.args()[3]
+            } else {
+                request.args()[2]
+            };
+            let waiting = !receive_settled
+                && matches!(
+                    request.number(),
+                    n if n == libc::SYS_recvmsg as u64 || n == libc::SYS_recvmmsg as u64
+                )
+                && self.state.extension_table.identity().is_some()
+                && receive_flags as libc::c_int & (libc::MSG_DONTWAIT | libc::MSG_ERRQUEUE) == 0
+                && matches!(&action, SyscallAction::Continue { result, .. } if *result == negative_errno(libc::EAGAIN));
+            if !waiting || shared_files.is_none() {
+                break action;
+            }
+            let Some(socket) = self
+                .state
+                .guest_file(request.args()[0] as libc::c_int)
+                .and_then(|f| f.try_clone().ok())
+                .filter(|f| {
+                    fd_status_flags(f.as_raw_fd()).is_ok_and(|f| f & libc::O_NONBLOCK == 0)
+                })
+            else {
+                break action;
+            };
+            shared_files.take();
+            self.state.file_retirement.drain_unlocked();
+            #[cfg(test)]
+            run_one_shot_test_hook(&TABLE_RELEASED_TEST_HOOK);
+            let deadline = *receive_deadline.get_or_insert_with(|| {
+                crate::r#unsafe::host_receive_timeout(socket.as_raw_fd())
+                    .map(|timeout| std::time::Instant::now() + timeout)
+            });
+            let waited = crate::r#unsafe::host_wait_readable(socket.as_raw_fd(), deadline);
+            let mut guard = file_table.lock().expect("KVM file-table lock poisoned");
+            if let Err(error) = guard.install(&mut self.state) {
+                preset = Some(io_error(error));
+            } else {
+                receive_settled = !matches!(waited, Ok(true));
+                preset = match waited {
+                    Ok(true) => None,
+                    // The socket's own deadline: Linux answers EAGAIN.
+                    Ok(false) => Some(negative_errno(libc::EAGAIN)),
+                    // A signal interrupted the wait. Its EINTR goes
+                    // back through the ordinary signal handling.
+                    Err(error) => Some(io_error(error)),
+                };
+            }
+            self.state.waiting_receive_socket = preset.is_none().then_some(socket);
+            shared_files = Some(guard);
         };
+        self.state.waiting_receive_socket = None;
         if let Some(before) = sigchld_action_before {
             let after = installed_signal_action(&self.state, libc::SIGCHLD);
             if after != before {
