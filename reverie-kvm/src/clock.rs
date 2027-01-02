@@ -563,14 +563,11 @@ impl CountedVcpu {
     /// no PMU profile, whose margin is unknown. An imprecise request has no
     /// margin: it is programmed at its target, as reverie-ptrace programs
     /// one. Refused while the clock is not tracking or is poisoned, for 0
-    /// RCBs, and for a target past the clock's range. A refused request
-    /// leaves the outstanding one in place.
+    /// RCBs, and for a target past the clock's range. Nothing kicks a hosted
+    /// guest yet, so for one a request is refused too unless single steps take
+    /// the guest to its target from here on. A refused request leaves the
+    /// outstanding one in place.
     pub(crate) fn request_timer(&mut self, ticks: u64, kind: TimerKind) -> Result<()> {
-        if self.fd.kvm().is_none() {
-            return Err(failure(
-                "preemption timer: a hosted guest's clock counts, but nothing stops it yet",
-            ));
-        }
         let clock = self.read_clock()?;
         let (margin, first_stage) = match kind {
             TimerKind::Precise => {
@@ -588,7 +585,13 @@ impl CountedVcpu {
             }
             TimerKind::Imprecise => (0, None),
         };
-        self.clock.timer = TimerState::request(clock, ticks, kind, margin, first_stage)?;
+        let timer = TimerState::request(clock, ticks, kind, margin, first_stage)?;
+        if self.fd.kvm().is_none() && !timer.stepping(clock) {
+            return Err(failure(format!(
+                "preemption timer: nothing stops a hosted guest {ticks} RCBs ahead yet"
+            )));
+        }
+        self.clock.timer = timer;
         Ok(())
     }
 
@@ -743,6 +746,7 @@ impl CountedVcpu {
             {
                 self.clock.total = branches.load(std::sync::atomic::Ordering::Relaxed);
             }
+            self.clock.observe_timer_exit();
             return finish_entry(run, entry).map(Some);
         }
         // The interval's CPU pin, if any, lives here rather than inside the

@@ -38,6 +38,7 @@ use reverie::RdtscResult;
 use reverie::Signal;
 use reverie::Subscription;
 use reverie::Tid;
+use reverie::TimerSchedule;
 use reverie::Tool;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
@@ -89,6 +90,81 @@ std::arch::global_asm!(
     "pop rax",
     "ud2",
     "guest_steps_end:",
+    // Runs everything that single steps treat in a way of its own: pushed and
+    // popped flags, repeated string instructions, the branches that count in
+    // RCX, a system call and a fault. Then it writes the flags that it
+    // pushed, that the system call left in R11, and that its handler found in
+    // the signal's frame.
+    "guest_flags:",
+    "sub rsp, 160",
+    "lea rax, [rip + 7f]",
+    "mov [rsp], rax",
+    "mov qword ptr [rsp + 8], 0x04000004",
+    "lea rax, [rip + 9f]",
+    "mov [rsp + 16], rax",
+    "mov qword ptr [rsp + 24], 0",
+    "mov edi, 11",
+    "mov rsi, rsp",
+    "xor edx, edx",
+    "mov r10d, 8",
+    "mov eax, 13",
+    "syscall",
+    "lea r12, [rsp + 32]",
+    "mov ecx, 5",
+    "1: dec ecx",
+    "jnz 1b",
+    "stc",
+    "pushfq",
+    "pop qword ptr [r12]",
+    "pushfq",
+    "or qword ptr [rsp], 0x400",
+    "popfq",
+    "cld",
+    "mov al, 1",
+    "lea rdi, [r12 + 24]",
+    "mov ecx, 64",
+    "rep stosb",
+    "xor eax, eax",
+    "lea rdi, [r12 + 24]",
+    "mov ecx, 64",
+    "repne scasb",
+    "lea rsi, [r12 + 24]",
+    "lea rdi, [r12 + 40]",
+    "mov ecx, 32",
+    "repe cmpsb",
+    "mov ecx, 6",
+    "2: loop 2b",
+    "mov ecx, 6",
+    "xor eax, eax",
+    "3: loope 3b",
+    "mov ecx, 6",
+    "or eax, 1",
+    "4: loopne 4b",
+    "jrcxz 5f",
+    "ud2",
+    "5: mov eax, 39",
+    "syscall",
+    "mov [r12 + 8], r11",
+    "xor eax, eax",
+    "mov al, [rax]",
+    "mov ecx, 3",
+    "6: dec ecx",
+    "jnz 6b",
+    "mov rsi, r12",
+    "mov edx, 24",
+    "mov edi, 1",
+    "mov eax, 1",
+    "syscall",
+    "xor edi, edi",
+    "mov eax, 231",
+    "syscall",
+    "7: mov rax, [rdx + 176]",
+    "mov [r12 + 16], rax",
+    "add qword ptr [rdx + 168], 2",
+    "ret",
+    "9: mov eax, 15",
+    "syscall",
+    "guest_flags_end:",
     // Sets the flag that says whether there is a CPUID instruction, reads two
     // of its leaves and the timestamp counter both ways, and writes all it
     // read and its flags.
@@ -602,6 +678,7 @@ guests! {
     writes_and_exits: guest_write..guest_write_end;
     counts_branches: guest_branches..guest_branches_end;
     counts_down: guest_steps..guest_steps_end;
+    uses_its_flags: guest_flags..guest_flags_end;
     reads_its_processor: guest_processor..guest_processor_end;
     forks_and_waits: guest_fork..guest_fork_end;
     takes_a_signal: guest_signal..guest_signal_end;
@@ -646,7 +723,10 @@ struct Events(Mutex<Vec<(i32, String)>>);
 impl GlobalTool for Events {
     type Request = String;
     type Response = ();
-    type Config = bool;
+    /// Whether the guest's clock runs. Then the Tool writes it down, and has
+    /// the guest stopped after every so many of its branches, or never if this
+    /// is 0.
+    type Config = Option<u64>;
 
     async fn receive_rpc(&self, from: Tid, event: String) {
         self.0.lock().unwrap().push((from.as_raw(), event));
@@ -663,12 +743,21 @@ async fn record<G: Guest<Recorder>>(guest: &mut G, event: String) {
     guest.send_rpc(format!("{event} {registers:x?}")).await;
 }
 
+/// Asks for the guest's next stop, if the Tool is to make one. Every event that
+/// the Tool sees takes back the one before.
+fn stop_again<G: Guest<Recorder>>(guest: &mut G) -> Result<(), reverie::Error> {
+    match *guest.config() {
+        None | Some(0) => Ok(()),
+        Some(branches) => guest.set_timer_precise(TimerSchedule::Rcbs(branches)),
+    }
+}
+
 #[reverie::tool]
 impl Tool for Recorder {
     type GlobalState = Events;
     type ThreadState = ();
 
-    fn subscriptions(_: &bool) -> Subscription {
+    fn subscriptions(_: &Option<u64>) -> Subscription {
         let mut events = Subscription::all();
         events.cpuid().rdtsc();
         events
@@ -679,11 +768,12 @@ impl Tool for Recorder {
         guest: &mut G,
     ) -> Result<(), reverie::Error> {
         record(guest, "start".to_owned()).await;
-        Ok(())
+        stop_again(guest)
     }
 
     async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
         record(guest, "exec".to_owned()).await;
+        stop_again(guest).expect("the next stop");
         Ok(())
     }
 
@@ -692,17 +782,19 @@ impl Tool for Recorder {
         guest: &mut G,
         syscall: Syscall,
     ) -> Result<i64, reverie::Error> {
-        let clock = (*guest.config()).then(|| guest.read_clock());
+        let clock = guest.config().is_some().then(|| guest.read_clock());
         record(guest, format!("call {syscall:?} clock={clock:?}")).await;
         if matches!(syscall, Syscall::Exit(_) | Syscall::ExitGroup(_)) {
             guest.tail_inject(syscall).await
         }
         // LinuxEmu doesn't learn of a limit that a Tool keeps itself.
         if matches!(syscall, Syscall::Prlimit64(_)) {
+            stop_again(guest)?;
             return Ok(0);
         }
         let result = guest.inject(syscall).await;
         record(guest, format!("{} = {result:?}", syscall.name())).await;
+        stop_again(guest)?;
         Ok(result?)
     }
 
@@ -713,6 +805,7 @@ impl Tool for Recorder {
         ecx: u32,
     ) -> Result<CpuIdResult, Errno> {
         record(guest, format!("cpuid {eax:#x} {ecx:#x}")).await;
+        stop_again(guest).expect("the next stop");
         Ok(CpuIdResult {
             eax: 0xa0 + eax,
             ebx: 0xb0 + ecx,
@@ -727,6 +820,7 @@ impl Tool for Recorder {
         request: Rdtsc,
     ) -> Result<RdtscResult, Errno> {
         record(guest, format!("{request:?}")).await;
+        stop_again(guest).expect("the next stop");
         Ok(RdtscResult {
             tsc: 0x1_0000_0002,
             aux: matches!(request, Rdtsc::Tscp).then_some(3),
@@ -739,7 +833,14 @@ impl Tool for Recorder {
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
         record(guest, format!("signal {signal}")).await;
+        stop_again(guest).expect("the next stop");
         Ok(Some(signal))
+    }
+
+    async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
+        let clock = guest.read_clock().expect("the guest's clock");
+        record(guest, format!("stop at {clock}")).await;
+        stop_again(guest).expect("the next stop");
     }
 
     async fn on_exit_thread<G: GlobalRPC<Events>>(
@@ -818,7 +919,7 @@ fn on_a_guests_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// Runs `program` on the processor that `backend` has, with `arguments`.
 fn run(backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
-    try_to_run(backend, program, arguments, directory, false).expect("run the guest")
+    try_to_run(backend, program, arguments, directory, None).expect("run the guest")
 }
 
 /// As [`run`], for a run that may fail.
@@ -827,7 +928,7 @@ fn try_to_run(
     program: &[u8],
     arguments: &[&str],
     directory: &Path,
-    clock: bool,
+    clock: Option<u64>,
 ) -> reverie_kvm::Result<Shown> {
     backend
         .install_static_elf_with_context(program, arguments, &[], directory)
@@ -873,21 +974,22 @@ fn run_in_the_window(program: &[u8], arguments: &[&str]) -> Shown {
 /// returns it.
 #[track_caller]
 fn compare(program: &[u8], arguments: &[&str]) -> Shown {
-    compare_clock(program, arguments, false)
+    compare_clock(program, arguments, None)
 }
-fn compare_clock(program: &[u8], arguments: &[&str], clock: bool) -> Shown {
-    let window = if clock {
-        let _o = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+
+/// As [`compare`], with the Tool's configuration ([`Events`]).
+#[track_caller]
+fn compare_clock(program: &[u8], arguments: &[&str], clock: Option<u64>) -> Shown {
+    let window = {
+        let _others = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
         try_to_run(
             in_the_window(PROCESSORS.clone()),
             program,
             arguments,
             &std::env::temp_dir(),
-            true,
+            clock,
         )
-        .expect("run")
-    } else {
-        run_in_the_window(program, arguments)
+        .expect("run the guest in the window")
     };
     if let Err(error) = std::fs::File::open("/dev/kvm") {
         assert!(
@@ -1121,7 +1223,7 @@ fn a_second_guest_where_only_one_may_run() {
             program,
             &["guest"],
             &directory,
-            false,
+            None,
         )
     };
     let alone = run(&writes_and_exits()).expect("run a guest on its own");
@@ -1188,6 +1290,109 @@ fn a_guest_that_runs_no_further_than_it_may() {
     // It pushed its flags after all of that.
     assert_ne!(state.registers.rax, 0);
     assert_eq!(state.registers.rax & TRAP_AND_RESUME_FLAG, 0);
+}
+
+/// A Tool can have its guest stopped right behind any branch, and finds it
+/// there in the same state on both processors. Single steps take the guest to
+/// each of these stops.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_that_is_stopped_after_every_few_branches() {
+    let child = Installed::new("stopped-child", &writes_and_exits());
+    let child = child.0.to_str().expect("a path in UTF-8");
+    let mut stops = 0;
+    for (guest, arguments) in [
+        (uses_its_flags(), &["flags"][..]),
+        (reads_its_processor(), &["reads"]),
+        (takes_a_signal(), &["signals"]),
+        (forks_and_waits(), &["forks", child]),
+        (counts_branches(), &["branches"]),
+    ] {
+        // Single steps reach 100 branches ahead on every processor that Reverie
+        // knows.
+        for branches in [1, 2, 3, 7, 100] {
+            let shown = compare_clock(&guest, arguments, Some(branches));
+            stops += count(&shown, "stop ");
+        }
+    }
+    // The last guest alone is stopped this often.
+    assert!(stops > 1000 + 500 + 333 + 142 + 10, "{stops}");
+}
+
+/// Each of the guest's thousand branches ends one round of its loop, which
+/// counts down in RCX.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_that_is_stopped_after_each_of_its_branches() {
+    let shown = compare_clock(&counts_branches(), &["branches"], Some(1));
+    let stops: Vec<&String> = shown
+        .events
+        .values()
+        .flatten()
+        .filter(|event| event.starts_with("stop "))
+        .collect();
+    assert_eq!(stops.len(), 1000);
+    for (stop, branch) in stops.into_iter().zip(1..) {
+        assert!(stop.starts_with(&format!("stop at {branch} ")), "{stop}");
+        assert!(
+            stop.contains(&format!(" rcx: {:x},", 1000 - branch)),
+            "{stop}"
+        );
+    }
+}
+
+/// The flag that makes the processor take single steps is this crate's own. No
+/// guest finds it, wherever it looks.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_that_looks_at_its_flags_on_the_way_to_a_stop() {
+    const TRAP_FLAG: u64 = 1 << 8;
+    let shown = compare_clock(&uses_its_flags(), &["flags"], Some(1));
+    let (flags, rest) = shown.stdout.as_chunks::<8>();
+    let flags: Vec<u64> = flags
+        .iter()
+        .map(|flags| u64::from_le_bytes(*flags))
+        .collect();
+    assert_eq!((flags.len(), rest.len()), (3, 0));
+    for (flags, place) in flags
+        .into_iter()
+        .zip(["pushed", "in R11", "in a signal's frame"])
+    {
+        assert_ne!(flags, 0, "{place}");
+        assert_eq!(flags & TRAP_FLAG, 0, "{place}: {flags:#x}");
+    }
+}
+
+/// Nothing takes a guest of this crate back on its way to a stop that is out of
+/// single steps' reach.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_stop_far_ahead_is_refused() {
+    let _others = WINDOW.read().unwrap_or_else(PoisonError::into_inner);
+    let error = try_to_run(
+        in_the_window(PROCESSORS.clone()),
+        &counts_branches(),
+        &["branches"],
+        &std::env::temp_dir(),
+        Some(1_000_000),
+    )
+    .expect_err("a stop that nothing makes");
+    assert!(
+        error.to_string().contains("nothing stops a hosted guest"),
+        "{error}"
+    );
 }
 
 /// This part of the guest with two threads is compared with a native run,
@@ -1261,7 +1466,7 @@ fn a_guest_that_reads_past_the_end_of_a_mapped_file() {
     ignore = "AddressSanitizer's shadow memory is where the guests run"
 )]
 fn a_known_number_of_branches_counts_the_same() {
-    let shown = compare_clock(&counts_branches(), &["branches"], true);
+    let shown = compare_clock(&counts_branches(), &["branches"], Some(0));
     assert_eq!(shown.code, 0);
     assert!(
         shown
@@ -1280,7 +1485,7 @@ fn a_known_number_of_branches_counts_the_same() {
     ignore = "AddressSanitizer's shadow memory is where the guests run"
 )]
 fn a_signal_during_an_entry_counts_the_same_branches() {
-    let shown = compare_clock(&takes_a_signal(), &["signals"], true);
+    let shown = compare_clock(&takes_a_signal(), &["signals"], Some(0));
     assert_eq!(count(&shown, "signal "), 1);
     assert!(
         shown
@@ -1301,7 +1506,7 @@ fn a_signal_during_an_entry_counts_the_same_branches() {
 fn a_guest_on_another_host_thread_counts_exactly() {
     // The whole guest runs from a fresh host thread, so its clock opens
     // there; the clock unit test covers moving one clock between threads.
-    let shown = std::thread::spawn(|| compare_clock(&counts_branches(), &["branches"], true))
+    let shown = std::thread::spawn(|| compare_clock(&counts_branches(), &["branches"], Some(0)))
         .join()
         .expect("host thread");
     assert!(
