@@ -68,6 +68,10 @@ use std::process::Output;
 use std::time::Duration;
 use std::time::Instant;
 
+use reverie::provider::exec::ExecImageError;
+use reverie::provider::exec::ImageHeader;
+use reverie::provider::exec::ImageKind;
+
 use super::ChildWait;
 use super::ExecAttachFailure;
 use super::ExecAttachFailureKind;
@@ -89,6 +93,9 @@ use crate::trap::FIXED_GATE_BASE;
 use crate::trap::FIXED_GATE_BYTES;
 use crate::trap::FIXED_WINDOW_PASS_ACTION;
 use crate::r#unsafe::tracee;
+
+#[cfg(test)]
+mod image_tests;
 
 /// More runtime syscalls than this between the request and the exec is a
 /// protocol break: the runtime makes one (the reply's receive).
@@ -1319,7 +1326,8 @@ fn prepare(
              runtime would never load and the image would run outside it",
         ));
     }
-    check_image(pid)?;
+    let image = File::open(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+    check_image(&image)?;
     check_environment(pid, &service.runtime)?;
     let root = PathBuf::from(format!("/proc/{pid}/root"));
     let runtime = service
@@ -1480,35 +1488,33 @@ fn read_auxv(pid: libc::pid_t) -> io::Result<Vec<(u64, u64)>> {
 /// name an audit library, whose code its loader would run before that. Which
 /// interpreter it names isn't checked: one that loads no runtime ends the run
 /// when its image does (`death_before_adoption`).
-fn check_image(pid: libc::pid_t) -> Result<(), String> {
-    let file = File::open(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
-    let mut header = [0_u8; 64];
-    file.read_exact_at(&mut header, 0)
+fn check_image(file: &File) -> Result<(), String> {
+    let mut head = [0_u8; ImageHeader::BYTES];
+    file.read_exact_at(&mut head, 0)
         .map_err(|e| e.to_string())?;
-    if &header[..4] != b"\x7fELF" {
+    if &head[..4] != b"\x7fELF" {
         return Err("the new image is not an ELF file".to_owned());
     }
-    if header[4] != 2 || u16::from_le_bytes([header[18], header[19]]) != 62 {
+    // Named before the shared check, which would refuse a 32-bit image, an
+    // ordinary one for Linux, for the size of its program headers.
+    if head[4] != 2 || u16::from_le_bytes([head[18], head[19]]) != 62 {
         return Err(
             "the new image is not 64-bit x86-64: the inherited filter's architecture check \
              would end it at its first syscall"
                 .to_owned(),
         );
     }
-    let phoff = u64::from_le_bytes(header[32..40].try_into().expect("8 bytes"));
-    let phentsize = u16::from_le_bytes([header[54], header[55]]) as usize;
-    let phnum = u16::from_le_bytes([header[56], header[57]]) as usize;
-    // The kernel executes no other size.
-    if phentsize != 56 {
-        return Err("the new image's program headers are malformed".to_owned());
-    }
-    let mut table = vec![0_u8; phentsize * phnum];
-    file.read_exact_at(&mut table, phoff)
+    let unsupported = |error: ExecImageError| format!("the new image can't be checked: {error}");
+    let header = ImageHeader::parse(&head).map_err(unsupported)?;
+    let (offset, length) = header.program_header_table();
+    let mut table = vec![0_u8; length];
+    file.read_exact_at(&mut table, offset)
         .map_err(|e| e.to_string())?;
+    let plan = header.plan(&table, ImageKind::Main).map_err(unsupported)?;
     let segment = |kind: u32| {
-        table
-            .chunks_exact(phentsize)
-            .find(|entry| u32::from_le_bytes(entry[..4].try_into().expect("4 bytes")) == kind)
+        plan.program_headers()
+            .iter()
+            .find(|header| header.p_type == kind)
     };
     if segment(libc::PT_INTERP).is_none() {
         // A static or static-pie image (or the loader run directly, which
@@ -1520,13 +1526,11 @@ fn check_image(pid: libc::pid_t) -> Result<(), String> {
         );
     }
     if let Some(dynamic) = segment(libc::PT_DYNAMIC) {
-        let word = |at: usize| u64::from_le_bytes(dynamic[at..at + 8].try_into().expect("8 bytes"));
-        let (offset, bytes) = (word(8), word(32));
-        if bytes > MAX_DYNAMIC_BYTES {
+        if dynamic.p_filesz > MAX_DYNAMIC_BYTES {
             return Err("the new image's dynamic section is too large to check".to_owned());
         }
-        let mut entries = vec![0_u8; bytes as usize];
-        file.read_exact_at(&mut entries, offset)
+        let mut entries = vec![0_u8; dynamic.p_filesz as usize];
+        file.read_exact_at(&mut entries, dynamic.p_offset)
             .map_err(|e| e.to_string())?;
         if names_audit_library(&entries) {
             return Err(AUDIT_REFUSED.to_owned());

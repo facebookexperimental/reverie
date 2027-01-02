@@ -1,0 +1,1 @@
+- The in-guest launcher checks an executed image with `reverie::provider::exec::ImageHeader`, the reader LinuxEmu loads images with, instead of its own header parser. The same programs run. An image whose header names another byte order, or that has no loadable segment, is now refused by name.
