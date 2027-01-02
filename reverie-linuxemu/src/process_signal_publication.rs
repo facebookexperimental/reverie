@@ -433,8 +433,259 @@ impl ProcessFamilyState {
     }
 }
 
+/// One guest thread inside a host call a standalone signal may end.
+pub struct HostWaitMark {
+    pub host_tid: i32,
+    pub pid: i32,
+    pub counter: u64,
+    /// Whether the process's queue holds a signal the thread doesn't block.
+    pub process_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// As `process_eligible`, for the thread's own queue.
+    pub own_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub interrupted: std::sync::atomic::AtomicBool,
+    /// Whether the thread can no longer take a signal because of this call.
+    pub settled: std::sync::atomic::AtomicBool,
+}
+
+/// Settles a marked call when it's dropped: once the thread has looked at its
+/// signals after the call, starts another call, or ends.
+pub struct HostWaitSettles(pub Arc<HostWaitMark>);
+
+impl Drop for HostWaitSettles {
+    fn drop(&mut self) {
+        self.0
+            .settled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ProcessSignalRegistry {
+    /// Ends the marked calls of `targets` from another thread, again and again
+    /// until each has returned or the signal in its own queue is taken: the
+    /// first wake can land between the mark and the host call itself. There's
+    /// no limit on tries, because a loaded machine can hold the waiter between
+    /// its mark and its call for longer than any limit would allow; the
+    /// loop ends when the mark is gone or the signal is taken, and a
+    /// weak registry keeps it from outliving the run.
+    pub(crate) fn keep_waking(self: &Arc<Self>, targets: Vec<(i32, Arc<HostWaitMark>)>) {
+        // One loop per marked call at most, however often a guest sends.
+        let targets: Vec<_> = {
+            let mut wakers = self.own_wakers.lock().unwrap_or_else(|p| p.into_inner());
+            targets
+                .into_iter()
+                .filter(|(tid, mark)| wakers.insert((*tid, mark.counter)))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let run = {
+            let registry = Arc::downgrade(self);
+            move || Self::own_wake_loop(registry.clone(), targets.clone())
+        };
+        self.spawn_wake("host-wait-wake", run);
+    }
+
+    /// Starts a wake loop, retrying while the host is out of
+    /// threads. Running it inline isn't an option: at mark time the
+    /// caller is often the target, and it would wait for itself.
+    fn spawn_wake(&self, name: &str, run: impl Fn() + Clone + Send + 'static) {
+        let mut pause = 2;
+        loop {
+            #[cfg(test)]
+            let fails = self.wake_spawn_fails.swap(false, Ordering::SeqCst);
+            #[cfg(not(test))]
+            let fails = false;
+            if !fails
+                && crate::supervisor_thread::builder()
+                    .name(name.into())
+                    .spawn(run.clone())
+                    .is_ok()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+            pause = (pause * 2).min(50);
+        }
+    }
+
+    fn own_wake_loop(registry: Weak<Self>, targets: Vec<(i32, Arc<HostWaitMark>)>) {
+                let mut pause = 2;
+                loop {
+                    let Some(registry) = registry.upgrade() else {
+                        break;
+                    };
+                    let mut live = false;
+                    for (tid, mark) in &targets {
+                        live |= (mark.own_eligible)() && registry.wake_marked(*tid, mark);
+                    }
+                    if !live {
+                        #[cfg(test)]
+                        if let Some(hook) = registry
+                            .own_wake_before_removal
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            hook();
+                        }
+                        {
+                            let mut wakers =
+                                registry.own_wakers.lock().unwrap_or_else(|p| p.into_inner());
+                            for (tid, mark) in &targets {
+                                wakers.remove(&(*tid, mark.counter));
+                            }
+                        }
+                        // Whoever found the loop running relied on it, so
+                        // look again after the entries are gone.
+                        let again: Vec<_> = targets
+                            .iter()
+                            .filter(|(tid, mark)| {
+                                (mark.own_eligible)()
+                                    && registry
+                                        .host_waits
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(tid)
+                                        .is_some_and(|known| known.counter == mark.counter)
+                            })
+                            .collect();
+                        let mut wakers =
+                            registry.own_wakers.lock().unwrap_or_else(|p| p.into_inner());
+                        let resumed = again
+                            .iter()
+                            .map(|(tid, mark)| wakers.insert((*tid, mark.counter)))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .any(|inserted| inserted);
+                        if resumed {
+                            drop(wakers);
+                            continue;
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                    pause = (pause * 2).min(50);
+                }
+    }
+
+    /// Wakes one thread of `pid` for the signals in the process's queue, as
+    /// `keep_waking` does for a thread's own. Only that thread is woken, as on
+    /// Linux, so nobody else's call ends for a signal it doesn't get. When the
+    /// thread has settled and a signal is still there, because its call blocked
+    /// the signal or ended the thread, the next one gets its turn.
+    ///
+    /// `first` is a thread that's about to look at its signals anyway: the one
+    /// that sent this signal to its own process. Each process has one such loop
+    /// at most.
+    pub(crate) fn wake_process(
+        self: &Arc<Self>,
+        pid: i32,
+        first: Option<(i32, Arc<HostWaitMark>)>,
+    ) {
+        if !self.start_process_waker(pid) {
+            return;
+        }
+        let run = {
+            let registry = Arc::downgrade(self);
+            move || Self::process_wake_loop(registry.clone(), pid, first.clone())
+        };
+        self.spawn_wake("process-signal-wake", run);
+    }
+
+    fn process_wake_loop(registry: Weak<Self>, pid: i32, first: Option<(i32, Arc<HostWaitMark>)>) {
+                let mut taker = first;
+                let mut pause = 2;
+                loop {
+                    let Some(registry) = registry.upgrade() else {
+                        break;
+                    };
+                    let current = taker.as_ref().is_some_and(|(_, mark)| {
+                        !mark.settled.load(std::sync::atomic::Ordering::SeqCst)
+                            && (mark.process_eligible)()
+                    });
+                    if !current {
+                        pause = 2;
+                        taker = registry.process_signal_taker(pid);
+                    }
+                    let Some((tid, mark)) = &taker else {
+                        // Whoever found the loop running relied on it, so look
+                        // again after the entry is gone.
+                        registry
+                            .process_wakers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&pid);
+                        if registry.process_signal_taker(pid).is_some()
+                            && registry.start_process_waker(pid)
+                        {
+                            continue;
+                        }
+                        break;
+                    };
+                    registry.wake_marked(*tid, mark);
+                    drop(registry);
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                    pause = (pause * 2).min(50);
+                }
+    }
+
+    /// Whether the caller is to run the loop of `pid`; false if one runs.
+    fn start_process_waker(&self, pid: i32) -> bool {
+        self.process_wakers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pid)
+    }
+
+    /// The first marked thread of `pid` that can take a signal to the process.
+    fn process_signal_taker(&self, pid: i32) -> Option<(i32, Arc<HostWaitMark>)> {
+        let marks: Vec<_> = self
+            .host_waits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, mark)| mark.pid == pid)
+            .map(|(tid, mark)| (*tid, mark.clone()))
+            .collect();
+        marks
+            .into_iter()
+            .find(|(_, mark)| (mark.process_eligible)())
+    }
+
+    /// Wakes the thread if it's still in the marked call; answers whether it is.
+    fn wake_marked(&self, tid: i32, mark: &HostWaitMark) -> bool {
+        let waits = self.host_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let live = waits
+            .get(&tid)
+            .is_some_and(|known| known.counter == mark.counter);
+        if live {
+            mark.interrupted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.wait_changed.notify_all();
+            crate::r#unsafe::wake_host_thread(mark.host_tid);
+        }
+        live
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessSignalRegistry {
+    pub host_waits: Mutex<BTreeMap<i32, Arc<HostWaitMark>>>,
+    pub host_wait_counter: std::sync::atomic::AtomicU64,
+    /// The processes that have a `wake_process` loop.
+    process_wakers: Mutex<std::collections::BTreeSet<i32>>,
+    /// Marked calls that already have an own-queue wake loop.
+    own_wakers: Mutex<std::collections::BTreeSet<(i32, u64)>>,
+    /// A delay the next marked call spends between its mark and its
+    /// host call, taken once. Only a test can set it.
+    #[cfg(test)]
+    pub host_wait_delay_ms: std::sync::atomic::AtomicU64,
+    /// Runs once between an own-queue loop's last look and its removal.
+    #[cfg(test)]
+    pub own_wake_before_removal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub wake_spawn_fails: std::sync::atomic::AtomicBool,
     processes: Mutex<BTreeMap<(i32, u64), Weak<ProcessBinding>>>,
     // Logical process ancestry is independent of host join-handle placement.
     // It is retained by exact generation until a wait consumes a zombie, an

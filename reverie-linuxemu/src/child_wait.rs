@@ -72,6 +72,7 @@ pub enum ChildWaitSelection {
     NoChild,
     // The executor must validate its still-live identity and committed group status.
     ParentTerminated,
+    Interrupted,
 }
 
 pub struct SelectedChildWait {
@@ -720,6 +721,15 @@ impl ProcessSignalRegistry {
             }
             if nonblocking && !fenced {
                 return Ok(ChildWaitSelection::Pending);
+            }
+            if self
+                .host_waits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&identity.tid.as_raw())
+                .is_some_and(|mark| mark.interrupted.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return Ok(ChildWaitSelection::Interrupted);
             }
             #[cfg(any(test, feature = "test-support"))]
             {

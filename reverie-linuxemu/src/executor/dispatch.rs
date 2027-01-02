@@ -1348,6 +1348,101 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             record.issue();
         }
         let staged_before = self.process_action.is_some();
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW: Review the marked host call and its wake.
+        // A standalone thread marks the call it enters, so a signal
+        // another guest sends can end the host call inside it. The
+        // counter keeps a later call from looking like this one, and
+        // the mark goes when the call returns, whatever it answered.
+        // Only a call that can sleep in the host needs a mark, plus
+        // the sends (whose sender is the first taker for its own
+        // process) and the exits (which settle the last mark). An
+        // ordinary call like getpid or stat pays one match.
+        // rt_sigsuspend and rt_sigtimedwait aren't here: they wait on
+        // the registry condvar, which sends and publications notify.
+        // pause isn't dispatched at all.
+        let can_sleep = matches!(
+            request.number() as libc::c_long,
+            libc::SYS_read | libc::SYS_write | libc::SYS_readv | libc::SYS_writev
+                | libc::SYS_preadv | libc::SYS_pwritev | libc::SYS_preadv2 | libc::SYS_pwritev2
+                | libc::SYS_open | libc::SYS_openat | libc::SYS_openat2
+                | libc::SYS_poll | libc::SYS_ppoll | libc::SYS_select | libc::SYS_pselect6
+                | libc::SYS_epoll_wait | libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2
+                | libc::SYS_futex | libc::SYS_futex_waitv | libc::SYS_nanosleep
+                | libc::SYS_clock_nanosleep | libc::SYS_wait4 | libc::SYS_waitid
+                | libc::SYS_accept | libc::SYS_accept4 | libc::SYS_connect
+                | libc::SYS_recvfrom | libc::SYS_recvmsg | libc::SYS_recvmmsg
+                | libc::SYS_sendto | libc::SYS_sendmsg | libc::SYS_sendmmsg
+                | libc::SYS_flock | libc::SYS_fcntl | libc::SYS_msgrcv | libc::SYS_msgsnd
+                | libc::SYS_semop | libc::SYS_semtimedop | libc::SYS_io_getevents
+                | libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice | libc::SYS_sendfile | libc::SYS_copy_file_range
+                | libc::SYS_getrandom | libc::SYS_ioctl | libc::SYS_fsync | libc::SYS_fdatasync
+                | libc::SYS_syncfs | libc::SYS_creat | libc::SYS_pread64 | libc::SYS_pwrite64
+                | libc::SYS_kill | libc::SYS_tkill | libc::SYS_tgkill
+                | libc::SYS_rt_tgsigqueueinfo | libc::SYS_rt_sigqueueinfo
+                | libc::SYS_pidfd_send_signal | libc::SYS_exit | libc::SYS_exit_group
+        );
+        let host_wait = (can_sleep
+            && self.state.extension_table.mode()
+            == crate::extension::CompositionMode::Standalone)
+            .then(|| self.state.children.registry())
+            .flatten()
+            .map(|registry| {
+                let process = self.state.process_signals.clone();
+                let thread = self.state.thread_signals.clone();
+                let own = (process.clone(), thread.clone());
+                let mark = Arc::new(process_signal_publication::HostWaitMark {
+                    host_tid: crate::r#unsafe::arm_host_wait_wake(),
+                    pid: self.state.pid,
+                    counter: registry
+                        .host_wait_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    process_eligible: Arc::new(move || {
+                        let process = process.lock().unwrap_or_else(|p| p.into_inner());
+                        let blocked = thread.lock().blocked;
+                        process
+                            .shared_pending
+                            .any_eligible(blocked, &process.pending_generations)
+                    }),
+                    own_eligible: Arc::new(move || {
+                        let process = own.0.lock().unwrap_or_else(|p| p.into_inner());
+                        let thread = own.1.lock();
+                        thread
+                            .pending
+                            .any_eligible(thread.blocked, &process.pending_generations)
+                    }),
+                    interrupted: std::sync::atomic::AtomicBool::new(false),
+                    settled: std::sync::atomic::AtomicBool::new(false),
+                });
+                // The call before this one is over for good.
+                self.host_wait_settles =
+                    Some(process_signal_publication::HostWaitSettles(mark.clone()));
+                registry
+                    .host_waits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(self.state.tid, mark.clone());
+                // A signal queued before the mark was there woke nobody. The
+                // sender queues first and then looks for marks, and this
+                // thread marks first and then looks at its queues, so one of
+                // the two sees the other.
+                if (mark.own_eligible)() {
+                    registry.keep_waking(vec![(self.state.tid, mark.clone())]);
+                }
+                if (mark.process_eligible)() {
+                    registry.wake_process(self.state.pid, None);
+                }
+                #[cfg(test)]
+                {
+                    let delay = registry
+                        .host_wait_delay_ms
+                        .swap(0, std::sync::atomic::Ordering::SeqCst);
+                    if delay > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                }
+                (registry, mark)
+            });
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
             .map_err(|error| {
@@ -1362,6 +1457,71 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             self.state
                 .peak_rss
                 .fetch_max(memory.mapped_bytes(), std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some((registry, mark)) = &host_wait {
+            let mut waits = registry
+                .host_waits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if waits
+                .get(&self.state.tid)
+                .is_some_and(|known| known.counter == mark.counter)
+            {
+                waits.remove(&self.state.tid);
+            }
+            drop(waits);
+            if matches!(
+                request.number() as libc::c_long,
+                libc::SYS_exit | libc::SYS_exit_group
+            ) {
+                // The thread ended, whatever its executor does next.
+                self.host_wait_settles = None;
+            }
+            crate::r#unsafe::disarm_host_wait_wake();
+            // A signal this call queued may belong to a thread that's
+            // waiting in a host call. Wake every marked thread whose
+            // own queues now hold a signal it doesn't block, and keep
+            // at it from another thread until its mark changes or the
+            // signal is taken, since the first wake can land between
+            // the mark and the host call itself.
+            if result.as_ref().is_ok_and(|value| *value >= 0)
+                && matches!(
+                    request.number() as libc::c_long,
+                    libc::SYS_kill
+                        | libc::SYS_tkill
+                        | libc::SYS_tgkill
+                        | libc::SYS_rt_tgsigqueueinfo
+                        | libc::SYS_rt_sigqueueinfo
+                        | libc::SYS_pidfd_send_signal
+                )
+            {
+                let targets: Vec<_> = registry
+                    .host_waits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|(tid, _)| **tid != self.state.tid)
+                    .map(|(tid, mark)| (*tid, mark.clone()))
+                    .collect();
+                // One thread is enough for a signal to the process, but nobody
+                // else can take one from a thread's own queue.
+                let processes: std::collections::BTreeSet<_> = targets
+                    .iter()
+                    .filter(|(_, mark)| (mark.process_eligible)())
+                    .map(|(_, mark)| mark.pid)
+                    .collect();
+                for pid in processes {
+                    let first = (pid == self.state.pid).then(|| (self.state.tid, mark.clone()));
+                    registry.wake_process(pid, first);
+                }
+                let targets: Vec<_> = targets
+                    .into_iter()
+                    .filter(|(_, mark)| (mark.own_eligible)())
+                    .collect();
+                if !targets.is_empty() {
+                    registry.keep_waking(targets);
+                }
+            }
         }
         let ended = call.end(self.state.tid);
         // The call has published any pidfd it opened: its table holds the

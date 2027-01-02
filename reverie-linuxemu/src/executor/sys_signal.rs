@@ -2004,6 +2004,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     ) -> Result<Option<PendingSignal>, reverie::syscalls::Errno> {
         self.reserve_signal_effects(1)?;
         let pending = take_signal_event_locked(&mut self.state, SignalSelection::Delivery)?;
+        self.host_wait_settles = None;
         refresh_signalfd_readiness_from_carriers_locked(&self.state, None).map_err(|raw| {
             reverie::syscalls::Errno::new(i32::try_from(-raw).unwrap_or(libc::EIO))
         })?;

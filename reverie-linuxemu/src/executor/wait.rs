@@ -162,6 +162,7 @@ pub(super) fn wait4_result<
             ChildWaitSelection::NoChild => return Ok(negative_errno(libc::ECHILD)),
             ChildWaitSelection::Pending if nonblocking => return Ok(0),
             ChildWaitSelection::ParentTerminated => return parent_terminated_wait(state),
+            ChildWaitSelection::Interrupted => return Ok(negative_errno(libc::EINTR)),
             ChildWaitSelection::Pending | ChildWaitSelection::Ready(_) => {}
         }
     }
@@ -175,6 +176,7 @@ pub(super) fn wait4_result<
             ChildWaitSelection::ParentTerminated => return parent_terminated_wait(state),
             ChildWaitSelection::Pending => return Ok(0),
             ChildWaitSelection::NoChild => return Ok(negative_errno(libc::ECHILD)),
+            ChildWaitSelection::Interrupted => return Ok(negative_errno(libc::EINTR)),
         };
     let child_pid = selected.child.tgid.as_raw();
     let status = selected.status.into_raw();
@@ -396,6 +398,14 @@ pub(super) fn waitid_result<
         }
         ChildWaitSelection::Pending => {
             return Ok(finish_waitid(memory, args, None, 0));
+        }
+        ChildWaitSelection::Interrupted => {
+            return Ok(finish_waitid(
+                memory,
+                args,
+                None,
+                negative_errno(libc::EINTR),
+            ));
         }
         ChildWaitSelection::NoChild => {
             return Ok(finish_waitid(

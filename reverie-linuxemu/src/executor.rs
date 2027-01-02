@@ -664,6 +664,8 @@ pub struct ElfExecutor<
     /// Whoever the backend tells when a lifecycle record opens or closes.
     /// Only tests install one today, and children inherit it.
     lifecycle_observer: Option<LifecycleObserver>,
+    /// Settles this thread's last marked host call; see `HostWaitMark`.
+    host_wait_settles: Option<process_signal_publication::HostWaitSettles>,
     /// This task's next lifecycle-call number. Other syscalls don't count.
     lifecycle_calls: u64,
     /// The staged action's call record, held beside the action so neither

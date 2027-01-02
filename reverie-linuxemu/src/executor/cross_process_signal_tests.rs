@@ -866,3 +866,102 @@ fn a_standalone_signal_to_another_process_names_the_stored_uid() {
         .expect("SIGUSR1");
     assert_eq!(xsig_sender(&pending), (libc::SI_USER, pid, 4321));
 }
+
+fn wake_mark(
+    registry: &crate::executor::process_signal_publication::ProcessSignalRegistry,
+    counter: u64,
+    eligible: Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<crate::executor::process_signal_publication::HostWaitMark> {
+    let mark = Arc::new(crate::executor::process_signal_publication::HostWaitMark {
+        host_tid: crate::r#unsafe::arm_host_wait_wake(),
+        pid: 7,
+        counter,
+        process_eligible: Arc::new(|| false),
+        own_eligible: Arc::new(move || eligible.load(std::sync::atomic::Ordering::SeqCst)),
+        interrupted: std::sync::atomic::AtomicBool::new(false),
+        settled: std::sync::atomic::AtomicBool::new(false),
+    });
+    registry
+        .host_waits
+        .lock()
+        .unwrap()
+        .insert(7, mark.clone());
+    mark
+}
+
+fn wake_arrives(mark: &crate::executor::process_signal_publication::HostWaitMark) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        if mark.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn an_own_queue_signal_between_the_last_look_and_removal_still_wakes() {
+    let registry = Arc::new(crate::executor::process_signal_publication::ProcessSignalRegistry::default());
+    let eligible = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = wake_mark(&registry, 1, eligible.clone());
+    let (hook_registry, hook_mark) = (registry.clone(), mark.clone());
+    *registry.own_wake_before_removal.lock().unwrap() = Some(Arc::new(move || {
+        eligible.store(true, std::sync::atomic::Ordering::SeqCst);
+        hook_registry.keep_waking(vec![(7, hook_mark.clone())]);
+    }));
+    registry.keep_waking(vec![(7, mark.clone())]);
+    assert!(wake_arrives(&mark), "the second signal lost its wake");
+}
+
+#[test]
+fn an_own_queue_signal_for_the_next_call_wakes_that_call() {
+    let registry = Arc::new(crate::executor::process_signal_publication::ProcessSignalRegistry::default());
+    let first = wake_mark(
+        &registry,
+        1,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let second = Arc::new(std::sync::Mutex::new(None));
+    let (hook_registry, hook_second) = (registry.clone(), second.clone());
+    *registry.own_wake_before_removal.lock().unwrap() = Some(Arc::new(move || {
+        let mark = wake_mark(
+            &hook_registry,
+            2,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        *hook_second.lock().unwrap() = Some(mark.clone());
+        hook_registry.keep_waking(vec![(7, mark)]);
+    }));
+    registry.keep_waking(vec![(7, first)]);
+    let start = std::time::Instant::now();
+    let mark = loop {
+        if let Some(mark) = second.lock().unwrap().clone() {
+            break mark;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(wake_arrives(&mark), "the next call lost its wake");
+}
+
+
+#[test]
+fn a_wake_loop_retries_when_its_thread_cannot_start() {
+    let registry = Arc::new(crate::executor::process_signal_publication::ProcessSignalRegistry::default());
+    let eligible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mark = wake_mark(&registry, 1, eligible);
+    registry.wake_spawn_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    registry.keep_waking(vec![(7, mark.clone())]);
+    assert!(wake_arrives(&mark), "the retried thread woke the call");
+}
+
+#[test]
+fn a_process_wake_does_not_wait_for_its_sender() {
+    let registry = Arc::new(crate::executor::process_signal_publication::ProcessSignalRegistry::default());
+    let eligible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sender = wake_mark(&registry, 1, eligible);
+    registry.host_waits.lock().unwrap().remove(&7);
+    registry.wake_spawn_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    registry.wake_process(7, Some((7, sender)));
+}

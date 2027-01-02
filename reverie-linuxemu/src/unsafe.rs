@@ -633,6 +633,54 @@ pub(crate) fn host_wait_readable(
     }
 }
 
+/// The signal that ends a marked host call. Its own number: SIGURG stops the KVM
+/// backend's workers, 64 and SIGSTKFLT are its entry and timer signals.
+const HOST_WAIT_WAKE: libc::c_int = 63;
+
+extern "C" fn wake_guest_waiter(_signal: libc::c_int) {}
+
+/// Installs the empty handler for [`HOST_WAIT_WAKE`], which ends another guest
+/// thread's host call, and unblocks the signal here. No SA_RESTART, since
+/// ending the call is the whole point.
+pub(crate) fn arm_host_wait_wake() -> i32 {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: action is initialized before sigaction reads it, and
+        // the handler does nothing.
+        unsafe {
+            let mut action = std::mem::zeroed::<libc::sigaction>();
+            action.sa_sigaction = wake_guest_waiter as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(HOST_WAIT_WAKE, &action, std::ptr::null_mut());
+        }
+    });
+    // SAFETY: set is initialized before pthread_sigmask reads it.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, HOST_WAIT_WAKE);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::syscall(libc::SYS_gettid) as i32
+    }
+}
+
+/// Sends the wake signal to one host thread of this process.
+pub(crate) fn wake_host_thread(tid: i32) {
+    // SAFETY: tgkill takes no pointers, and a thread that's gone is ESRCH.
+    unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, HOST_WAIT_WAKE) };
+}
+
+/// Blocks the wake signal again, once a marked call has returned.
+pub(crate) fn disarm_host_wait_wake() {
+    // SAFETY: set is initialized before pthread_sigmask reads it.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, HOST_WAIT_WAKE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;
