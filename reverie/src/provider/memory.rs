@@ -872,6 +872,45 @@ pub trait Arena: Mappings {
     );
 }
 
+/// One address space's identity in a run. A copy or an exec gets a fresh
+/// number, and numbers aren't reused, so an observer can tell whether the
+/// space it recorded is still the space it read.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SpaceId(u64);
+
+impl SpaceId {
+    /// The identity a memory implementation assigned.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    /// Its number, for records and diagnostics.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// The owner of an address space. Handlers borrow its view inside their
+/// layout transaction; observers hold only the weak handle, which never
+/// keeps the space alive.
+pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
+    /// What this memory reports when it refuses or fails.
+    type Error;
+    /// The borrowed arena view handlers use.
+    type View<'a>: Arena + Mappings<Error = Self::Error> + GuestMemoryAccess<Error = Self::Error> + AddressSpace
+    where
+        Self: 'a;
+    /// A handle that doesn't keep the space alive.
+    type Weak: Clone + Send + Sync;
+    /// Borrows the arena view.
+    fn view(&self) -> Self::View<'_>;
+    /// This space's current identity.
+    fn space_id(&self) -> SpaceId;
+    /// Makes a weak observer handle.
+    fn downgrade(&self) -> Self::Weak;
+    /// Recovers the owner while something holds it.
+    fn upgrade(weak: &Self::Weak) -> Option<Self>;
+}
+
 /// What a loader reserves backing for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reserved {

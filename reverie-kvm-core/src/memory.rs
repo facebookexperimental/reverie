@@ -314,6 +314,11 @@ impl BackingSlice {
     }
 }
 
+fn next_space_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 struct Mapping {
     transport_slots: Mutex<Vec<transport::Slot>>,
@@ -354,6 +359,7 @@ struct Mapping {
     /// How many times this memory's image has been replaced by an exec
     /// ([`GuestMemory::retire_shared_files_for_exec`]).
     exec_count: std::sync::atomic::AtomicU64,
+    space_id: std::sync::atomic::AtomicU64,
     /// The vfork windows open over this memory, as the exec count of the
     /// image each is open over, one entry per window: from before a copy for
     /// a vfork child reads the image
@@ -1886,6 +1892,7 @@ impl GuestMemory {
                 shares_parent_address_space: std::sync::atomic::AtomicBool::new(false),
                 vfork_parent: Mutex::new(None),
                 exec_count: std::sync::atomic::AtomicU64::new(0),
+                space_id: std::sync::atomic::AtomicU64::new(next_space_id()),
                 open_vfork_windows: Mutex::new(Vec::new()),
             }),
             failure_context: None,

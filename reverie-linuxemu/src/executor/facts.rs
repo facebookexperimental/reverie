@@ -96,6 +96,7 @@ pub(crate) struct AddressSpaces(
         (i32, u64),
         (
             crate::memory::WeakGuestMemory,
+            reverie::provider::SpaceId,
             super::mapping_list::ImageMapFacts,
         ),
     >,
@@ -656,11 +657,15 @@ impl ElfExecutor {
             // A live thread of another process: its process's address space,
             // as the run recorded it, while that process's threads hold it.
             Err(reverie::FactError::NotProvided) => {
-                let (other, image) = self.other_process_address_space(tid)?;
-                super::mapping_list::list_mappings(
+                let (other, space, image) = self.other_process_address_space(tid)?;
+                let answer = super::mapping_list::list_mappings(
                     &crate::provider_memory::ProviderMemory(&other),
                     &image,
-                )
+                );
+                if other.space_id() != space {
+                    return Err(reverie::FactError::NotProvided);
+                }
+                answer
             }
             Err(error) => Err(error),
         }
@@ -690,13 +695,17 @@ impl ElfExecutor {
                 end,
             ),
             Err(reverie::FactError::NotProvided) => {
-                let (other, image) = self.other_process_address_space(tid)?;
-                super::mapping_list::lists_a_mapping_in(
+                let (other, space, image) = self.other_process_address_space(tid)?;
+                let answer = super::mapping_list::lists_a_mapping_in(
                     &crate::provider_memory::ProviderMemory(&other),
                     &image,
                     start,
                     end,
-                )
+                );
+                if other.space_id() != space {
+                    return Err(reverie::FactError::NotProvided);
+                }
+                answer
             }
             Err(error) => Err(error),
         }
@@ -710,8 +719,14 @@ impl ElfExecutor {
     fn other_process_address_space(
         &self,
         tid: libc::pid_t,
-    ) -> std::result::Result<(GuestMemory, super::mapping_list::ImageMapFacts), reverie::FactError>
-    {
+    ) -> std::result::Result<
+        (
+            GuestMemory,
+            reverie::provider::SpaceId,
+            super::mapping_list::ImageMapFacts,
+        ),
+        reverie::FactError,
+    > {
         let lifecycle = self
             .state
             .task_lifecycle
@@ -727,8 +742,8 @@ impl ElfExecutor {
             .address_spaces
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (memory, image) = spaces.0.get(&key).ok_or(reverie::FactError::NotProvided)?;
-        let image = *image;
+        let (memory, space, image) = spaces.0.get(&key).ok_or(reverie::FactError::NotProvided)?;
+        let (space, image) = (*space, *image);
         let Some(memory) = memory.upgrade() else {
             spaces.0.remove(&key);
             return Err(reverie::FactError::NotProvided);
@@ -742,7 +757,7 @@ impl ElfExecutor {
             return Err(reverie::FactError::Errno(reverie::Errno::ESRCH));
         }
         drop(lifecycle);
-        Ok((memory, image))
+        Ok((memory, space, image))
     }
 
     /// Records this process's address space, and what its image fixed, as
@@ -754,11 +769,12 @@ impl ElfExecutor {
             return;
         };
         let mut spaces = self.state.address_spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        spaces.0.retain(|_, (memory, _)| memory.upgrade().is_some());
+        spaces.0.retain(|_, (memory, _, _)| memory.upgrade().is_some());
         spaces.0.insert(
                 (self.state.pid, self.process_generation),
                 (
                     memory.downgrade(),
+                    memory.space_id(),
                     super::mapping_list::ImageMapFacts::of(&self.state),
                 ),
             );
@@ -4673,6 +4689,7 @@ mod memory_map_tests {
             (executor.state.pid, executor.process_generation),
             (
                 dead.downgrade(),
+                dead.space_id(),
                 super::super::mapping_list::ImageMapFacts::of(&executor.state),
             ),
         );
@@ -4686,5 +4703,17 @@ mod memory_map_tests {
         );
         assert!(executor.state.address_spaces.lock().unwrap().0.is_empty());
         drop(memory);
+    }
+    #[test]
+    fn a_stale_space_id_refuses_another_processs_map() {
+        let directory = Directory::new();
+        let (executor, memory) = loaded(&directory);
+        let mut child = executor.fork_child(executor.state.pid + 40, false, false).unwrap();
+        let child_memory = forked(&memory);
+        child.address_space = Some(child_memory.clone());
+        child.record_address_space();
+        assert!(executor.memory_map(&memory, child.state.tid).is_ok());
+        child_memory.retire_shared_files_for_exec().unwrap();
+        assert_eq!(executor.memory_map(&memory, child.state.tid), Err(reverie::FactError::NotProvided));
     }
 }

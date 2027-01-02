@@ -1901,6 +1901,13 @@ impl WeakGuestMemory {
 
 impl GuestMemory {
     /// A handle on this address space that does not keep it alive.
+    pub fn space_id(&self) -> reverie::provider::SpaceId {
+        reverie::provider::SpaceId::new(
+            self.mapping
+                .space_id
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
     pub fn downgrade(&self) -> WeakGuestMemory {
         WeakGuestMemory(Arc::downgrade(&self.mapping))
     }

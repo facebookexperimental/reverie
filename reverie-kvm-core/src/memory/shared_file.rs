@@ -1399,6 +1399,9 @@ impl GuestMemory {
         self.mark_shares_parent_address_space(false);
         self.mapping.vfork_parent.lock().unwrap().take();
         self.mapping
+            .space_id
+            .store(super::next_space_id(), std::sync::atomic::Ordering::Release);
+        self.mapping
             .exec_count
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         loop {

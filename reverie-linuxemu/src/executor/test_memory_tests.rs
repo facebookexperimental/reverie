@@ -19,6 +19,8 @@
 use std::os::fd::OwnedFd;
 use std::sync::MutexGuard;
 
+use reverie::provider::AddressSpaceOwner as _;
+use reverie::provider::Arena as _;
 use reverie::provider::ProtectError;
 use reverie::provider::UserLayout;
 

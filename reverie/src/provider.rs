@@ -91,6 +91,7 @@ mod request;
 
 pub use memory::Access;
 pub use memory::AddressSpace;
+pub use memory::AddressSpaceOwner;
 pub use memory::Arena;
 pub use memory::Cursors;
 pub use memory::DeclaredMapping;
@@ -111,6 +112,7 @@ pub use memory::Provenance;
 pub use memory::RangeState;
 pub use memory::Reserved;
 pub use memory::SharedFilePlan;
+pub use memory::SpaceId;
 pub use memory::StackWindowRuns;
 pub use memory::UserAddress;
 pub use memory::UserLayout;

@@ -1,0 +1,1 @@
+- Reverie publishes `SpaceId` and `AddressSpaceOwner`. Reading another process's map during its exec now answers "not provided" rather than mixing old image facts with new mappings.

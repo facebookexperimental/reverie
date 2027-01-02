@@ -63,6 +63,24 @@ impl LentOperandMut for UserWriteAlias<'_> {
 #[derive(Clone, Copy)]
 pub struct ProviderMemory<'a>(pub &'a GuestMemory);
 
+impl reverie::provider::AddressSpaceOwner for GuestMemory {
+    type Error = crate::Error;
+    type View<'a> = ProviderMemory<'a>;
+    type Weak = crate::memory::WeakGuestMemory;
+    fn view(&self) -> ProviderMemory<'_> {
+        ProviderMemory(self)
+    }
+    fn space_id(&self) -> reverie::provider::SpaceId {
+        GuestMemory::space_id(self)
+    }
+    fn downgrade(&self) -> Self::Weak {
+        GuestMemory::downgrade(self)
+    }
+    fn upgrade(weak: &Self::Weak) -> Option<Self> {
+        weak.upgrade()
+    }
+}
+
 /// Today's implementation over the KVM guest arena. Each method delegates to
 /// the existing `UserMemory` operation, which admits the copy through the
 /// arena's entry gate; a gate failure poisons the gate, is returned as `Err`
@@ -809,7 +827,7 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
         &'a self,
         edit: Self::Edit<'a>,
         plan: reverie::provider::SharedFilePlan,
-    ) -> std::result::Result<(), crate::Error> {
+    ) -> Result<()> {
         let address = self
             .physical(plan.address, plan.length as u64)
             .ok_or_else(|| {
@@ -835,7 +853,7 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
         &'a self,
         edit: Self::Edit<'a>,
         plan: reverie::provider::PrivatePlan<'_>,
-    ) -> std::result::Result<(), crate::Error> {
+    ) -> Result<()> {
         let address = self
             .physical(plan.address, plan.length as u64)
             .ok_or_else(|| {
@@ -870,7 +888,7 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
         a: reverie::provider::UserAddress,
         l: usize,
         flags: i32,
-    ) -> std::result::Result<i64, crate::Error> {
+    ) -> Result<i64> {
         let p = self.physical(a, l as u64).ok_or_else(|| {
             crate::Error::HostIo(std::io::Error::other(
                 "the address is not a user address of this space",
@@ -893,7 +911,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
         backing_end: u64,
         user_start: reverie::provider::UserAddress,
         user_end: reverie::provider::UserAddress,
-    ) -> std::result::Result<(), crate::Error> {
+    ) -> Result<()> {
         self.0.establish_user_window(crate::memory::UserWindow {
             physical_start: backing_start,
             physical_end: backing_end,
@@ -907,7 +925,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
     fn map_stack_window(
         &self,
         length: u64,
-    ) -> std::result::Result<reverie::provider::UserAddress, crate::Error> {
+    ) -> Result<reverie::provider::UserAddress> {
         // The arena is shared, and installing windows writes through it.
         let mut memory = self.0.clone();
         crate::bootstrap::map_user_stack_window(&mut memory, length)
@@ -930,7 +948,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
         start: u64,
         length: u64,
         what: reverie::provider::Reserved,
-    ) -> std::result::Result<(), crate::Error> {
+    ) -> Result<()> {
         use reverie::provider::Reserved;
         let kind = match what {
             Reserved::Bootstrap => crate::memory::RegionKind::Bootstrap,
@@ -943,10 +961,10 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
         self.0.reserve_region(start, length, kind)?.commit();
         Ok(())
     }
-    fn write_storage(&self, s: u64, b: &[u8]) -> std::result::Result<(), crate::Error> {
+    fn write_storage(&self, s: u64, b: &[u8]) -> Result<()> {
         self.0.write_raw(s, b)
     }
-    fn zero_storage(&self, s: u64, l: usize) -> std::result::Result<(), crate::Error> {
+    fn zero_storage(&self, s: u64, l: usize) -> Result<()> {
         self.0.zero_raw(s, l)
     }
     fn map_storage(
@@ -954,7 +972,7 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
         s: u64,
         l: u64,
         p: reverie::provider::Permissions,
-    ) -> std::result::Result<(), crate::Error> {
+    ) -> Result<()> {
         self.0.map_user_permissions(s, l, p.readable, p.writable)
     }
     fn record_storage_file(&self, s: u64, l: u64, o: Option<u64>) {
