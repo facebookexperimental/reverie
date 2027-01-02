@@ -1213,7 +1213,7 @@ pub enum ScriptFailure<E> {
 /// there are. `open` opens the interpreter that a line names, as an exec
 /// opens a program: a file that isn't regular, or that the caller may not
 /// execute, is EACCES. It runs once per line, in order, so a backend that
-/// rewrites the argument vector does that there.
+/// passes the arguments itself changes them there ([`interpreter_arguments`]).
 pub fn follow_script_lines<F, E>(
     mut file: F,
     mut read_head: impl FnMut(&F, &mut [u8; BINPRM_BUF_SIZE]) -> std::result::Result<usize, E>,
@@ -1234,6 +1234,25 @@ pub fn follow_script_lines<F, E>(
             return Err(ScriptFailure::Rule(Errno::ELOOP));
         }
     }
+}
+
+/// The arguments of a script's interpreter, made from the script's own `argv`.
+/// Linux (`load_script`) puts these in the place of the first one: the
+/// interpreter and its `argument`, as the script's line has them, and `script`,
+/// the name that the script was run by. An exec without arguments gets them too.
+pub fn interpreter_arguments<T>(
+    argv: Vec<T>,
+    interpreter: T,
+    argument: Option<T>,
+    script: T,
+) -> std::result::Result<Vec<T>, std::collections::TryReserveError> {
+    let mut arguments = Vec::new();
+    arguments.try_reserve_exact(argv.len().max(1) + 2)?;
+    arguments.push(interpreter);
+    arguments.extend(argument);
+    arguments.push(script);
+    arguments.extend(argv.into_iter().skip(1));
+    Ok(arguments)
 }
 
 /// The room that Linux leaves for the strings of an exec: the file name, the
@@ -1500,6 +1519,22 @@ mod tests {
         put64(image, base + 40, memsz);
         put64(image, base + 48, 0x1000);
         put16(image, 56, (index + 1) as u16);
+    }
+
+    /// A script's arguments become its interpreter's. Only the first one goes.
+    #[test]
+    fn an_interpreter_gets_the_scripts_name_in_place_of_its_first_argument() {
+        let arguments = |argv: &[&'static str], argument| {
+            interpreter_arguments(argv.to_vec(), "/bin/sh", argument, "./script").unwrap()
+        };
+        let all = ["/bin/sh", "-e -u", "./script"];
+        assert_eq!(arguments(&[], Some("-e -u")), all);
+        assert_eq!(arguments(&["name"], Some("-e -u")), all);
+        assert_eq!(arguments(&["name"], None), ["/bin/sh", "./script"]);
+        assert_eq!(
+            arguments(&["name", "one", "two"], Some("-e -u")),
+            ["/bin/sh", "-e -u", "./script", "one", "two"]
+        );
     }
 
     /// A position-independent image naming an interpreter, with a `PT_PHDR`

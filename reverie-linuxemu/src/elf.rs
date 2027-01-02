@@ -65,6 +65,7 @@ use reverie::provider::exec::checked_program_headers;
 use reverie::provider::exec::finish_exec_layout;
 use reverie::provider::exec::follow_script_lines;
 use reverie::provider::exec::interpreted_pie_start;
+use reverie::provider::exec::interpreter_arguments;
 use reverie::provider::exec::plan_image;
 use reverie::provider::exec::plan_initial_stack;
 use reverie::provider::exec::plan_main_image;
@@ -3302,15 +3303,19 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         // A run started from bytes still has no file of its own.
         executable_file = executable_file.take().map(|_| file.clone());
         script_interpreter = Some(file);
-        // This level replaces argv[0]. Linux passes both names as they were
-        // given: a shell goes by the name it is run as.
-        argv.splice(
-            ..1,
-            [interpreter]
-                .into_iter()
-                .chain(optional_argument)
-                .chain([name]),
-        );
+        // Linux passes both names as they were given: a shell goes by the name
+        // it is run as.
+        let bytes = (argv.len().max(1) + 2) * size_of::<String>();
+        argv = interpreter_arguments(
+            std::mem::take(&mut argv),
+            interpreter,
+            optional_argument,
+            name,
+        )
+        .map_err(|_| Error::HostAllocation {
+            what: "the arguments of a script's interpreter",
+            bytes,
+        })?;
         Ok(Cow::Owned(image))
     })
     .map_err(|failure| match failure {

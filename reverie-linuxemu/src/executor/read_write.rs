@@ -12,6 +12,7 @@ use reverie::provider::exec::BINPRM_BUF_SIZE;
 use reverie::provider::exec::ScriptFailure;
 use reverie::provider::exec::StringRoom;
 use reverie::provider::exec::follow_script_lines;
+use reverie::provider::exec::interpreter_arguments;
 
 use super::*;
 
@@ -708,22 +709,15 @@ pub(super) fn resolve_exec_shebang(
         // (`read_exec_strings`), and this level stays within them.
         // Allocated fallibly all the same: one this process
         // cannot allocate is ENOMEM, which an exec refuses as this backend's
-        // own (`exec_host_memory_refusal`). An empty argv still gets all three.
-        let mut rewritten = Vec::new();
-        rewritten
-            .try_reserve_exact(argv.len().max(1) + 2)
-            .map_err(exec_out_of_memory)?;
-        rewritten.push(
-            try_lossy_string(interpreter.as_os_str().as_bytes()).map_err(exec_out_of_memory)?,
-        );
-        if let Some(argument) = line.argument {
-            rewritten.push(try_lossy_string(&argument).map_err(exec_out_of_memory)?);
-        }
-        rewritten.push(try_lossy_string(path.as_os_str().as_bytes()).map_err(exec_out_of_memory)?);
-        if argv.len() > 1 {
-            rewritten.extend(argv.drain(1..));
-        }
-        argv = rewritten;
+        // own (`exec_host_memory_refusal`).
+        let text = |bytes: &[u8]| try_lossy_string(bytes).map_err(exec_out_of_memory);
+        argv = interpreter_arguments(
+            std::mem::take(&mut argv),
+            text(interpreter.as_os_str().as_bytes())?,
+            line.argument.as_deref().map(text).transpose()?,
+            text(path.as_os_str().as_bytes())?,
+        )
+        .map_err(exec_out_of_memory)?;
         path = interpreter;
         read_interpreter(&path)
     })
