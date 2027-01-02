@@ -117,3 +117,36 @@ const UPPER_YMM5: usize = (576 + 5 * 16) / 4;
 fn xstate_bv(xsave: &kvm_xsave) -> u64 {
     u64::from(xsave.region[128]) | u64::from(xsave.region[129]) << 32
 }
+
+#[test]
+fn an_exec_starts_with_fresh_mxcsr_and_ymm() {
+    let mut backend = KvmBackend::new(16 * 1024 * 1024).expect("exec FPU test requires /dev/kvm");
+    backend
+        .install_static_elf(&minimal_test_elf(&[0xf4]), "/before")
+        .unwrap();
+    let mut executor = ElfExecutor::<GuestMemory>::new(backend.static_elf.take().unwrap(), true);
+    let mut dirty = kvm_xsave::default();
+    dirty.region[6] = 0x7f80;
+    dirty.region[XMM5] = 0x1111_1111;
+    dirty.region[UPPER_YMM5] = 0x3333_3333;
+    dirty.region[128] = crate::signal::FIXED_XFEATURES as u32;
+    // SAFETY: the fixed CPUID policy limits XSAVE to the image this holds.
+    unsafe { backend.vcpu.set_xsave(&dirty).unwrap() };
+    backend
+        .exec_process(
+            &mut executor,
+            ExecImage {
+                executable: (std::path::Path::new("/after"), None),
+                interpreter: None,
+                execfn: None,
+                image: &minimal_test_elf(&[0xf4]),
+                argv: &["/after".to_owned()],
+                envp: &[],
+            },
+        )
+        .unwrap();
+    let state = backend.vcpu.get_xsave().unwrap();
+    assert_eq!(state.region[6], 0x1f80);
+    assert!(state.region[40..104].iter().all(|w| *w == 0));
+    assert!(state.region[144..208].iter().all(|w| *w == 0));
+}

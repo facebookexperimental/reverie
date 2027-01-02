@@ -3525,6 +3525,9 @@ impl KvmBackend {
         // refusal; any other failure ends it as a backend fault.
         self.replace_process_image(executor, image)
             .map_err(exec_after_point_of_no_return_error)?;
+        // The new program starts in Linux's initial extended state, never
+        // the old program's MXCSR or upper YMM halves.
+        self.reset_extended_state()?;
         // The new image's mm is used only by this process's threads (Linux's
         // exec_mmap gives the process a new mm, and the other threads have
         // exited): the process holds the certificate from here on, a vfork
@@ -6617,14 +6620,20 @@ impl KvmBackend {
         // does with fpu__clear_user_states, the handler then starts in the
         // initial state; rt_sigreturn restores the frame's. A frame built on
         // top of this one saves that initial state.
-        // SAFETY: the fixed KVM CPUID policy limits the vCPU's XSAVE state to
-        // the x87, SSE and YMM components, which kvm_xsave holds.
-        unsafe { self.vcpu.set_xsave(&XsaveImage::initialized_kvm())? };
+        self.reset_extended_state()?;
         // The mask the handler runs under, which the next selection at this
         // return sees, and the disarm of an SS_AUTODISARM stack after every
         // delivery, which a frame on top sees.
         executor.enter_signal_handler(pending, action);
         Ok(Some(handler))
+    }
+
+    /// Linux's initial extended state.
+    fn reset_extended_state(&self) -> Result<()> {
+        // SAFETY: the fixed KVM CPUID policy limits the vCPU's XSAVE state to
+        // the x87, SSE and YMM components, which kvm_xsave holds.
+        unsafe { self.vcpu.set_xsave(&XsaveImage::initialized_kvm())? };
+        Ok(())
     }
 
     /// A process killed by a signal drops its clear_child_tid registration
