@@ -3231,3 +3231,141 @@ pub(super) fn sendfile<
     }
     written
 }
+
+/// `splice(2)` between two guest descriptors. Real host descriptors go
+/// to the host kernel, which already gives Linux's answers for blocking,
+/// `SPLICE_F_NONBLOCK`, pipe offsets, partial counts and files without
+/// splice support. That last answer matters: a program that gets
+/// EINVAL falls back to read, while ENOSYS tells configure the kernel
+/// lacks the call and it quietly chooses something else. Procfs and
+/// fdinfo get EINVAL here too, since forwarding them would bypass the
+/// deterministic snapshot. Captured output is a pipe in the guest model
+/// without a host descriptor, so the bytes splice into a temporary pipe
+/// and land in the capture; the kernel still decides whether the call
+/// itself is legal.
+pub(super) fn splice<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &mut M,
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+    output: Option<&mut CapturedOutput>,
+) -> i64 {
+    if args[4] == 0 {
+        return 0;
+    }
+    if args[5] as libc::c_uint & !0x0f != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    let in_fd = args[0] as libc::c_int;
+    let out_fd = args[2] as libc::c_int;
+    // An unreadable guest offset becomes an unreadable host address, so
+    // the kernel keeps Linux's error order instead of this guessing it.
+    let mut offsets = [None, None];
+    let mut unreadable = [false, false];
+    for ((slot, bad), pointer) in offsets
+        .iter_mut()
+        .zip(&mut unreadable)
+        .zip([args[1], args[3]])
+    {
+        if pointer != 0 {
+            match read_sendfile_offset(memory, pointer) {
+                Ok(offset) => *slot = Some(offset),
+                Err(_) => *bad = true,
+            }
+        }
+    }
+    let synthetic = |fd: libc::c_int| {
+        state.proc_inode(fd).is_some()
+            || state.fdinfo(fd).is_some()
+            || state
+                .files
+                .get(&fd)
+                .is_some_and(|file| ensure_fd_not_procfs(file.as_raw_fd()).is_err())
+    };
+    if synthetic(in_fd) || synthetic(out_fd) {
+        return negative_errno(libc::EINVAL);
+    }
+    if output_alias(state, in_fd).is_some() {
+        return negative_errno(libc::EBADF);
+    }
+    let Some(in_host) = host_fd(state, in_fd) else {
+        return negative_errno(libc::EBADF);
+    };
+    // A socket input would discard descriptors in flight without the
+    // accounting reads do, so it falls back through EINVAL.
+    if fd_mode(in_host).is_ok_and(|mode| mode & libc::S_IFMT == libc::S_IFSOCK) {
+        return negative_errno(libc::EINVAL);
+    }
+    let captured = output_alias(state, out_fd).filter(|_| output.is_some());
+    let mut temporary = None;
+    let out_host = if captured.is_some() {
+        match std::io::pipe() {
+            Ok(pipe) => {
+                let host = pipe.1.as_raw_fd();
+                temporary = Some(pipe);
+                host
+            }
+            Err(error) => return io_error(error),
+        }
+    } else {
+        let Some(host) = host_fd(state, out_fd) else {
+            return negative_errno(libc::EBADF);
+        };
+        host
+    };
+    let (first, second) = offsets.split_at_mut(1);
+    let length = match (captured, output.as_deref()) {
+        (Some(alias), Some(output)) => output.reserve(
+            matches!(alias, OutputAlias::Stderr),
+            (args[4] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host)),
+        ),
+        _ => args[4] as usize,
+    };
+    if length == 0 && args[4] != 0 && captured.is_some() {
+        return negative_errno(libc::EFBIG);
+    }
+    let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
+        crate::r#unsafe::host_splice(
+            in_host,
+            crate::r#unsafe::host_offset(&mut first[0], unreadable[0]),
+            out_host,
+            crate::r#unsafe::host_offset(&mut second[0], unreadable[1]),
+            length,
+            args[5] as libc::c_uint,
+        )
+    });
+    let result = if moved < 0 {
+        if let (Some(alias), Some(output)) = (captured, output.as_deref()) {
+            output.release(matches!(alias, OutputAlias::Stderr), length);
+        }
+        moved
+    } else if let (Some((mut reader, _writer)), Some(alias), Some(output)) =
+        (temporary, captured, output)
+    {
+        let mut bytes = vec![0u8; moved as usize];
+        // read_exact retries on EINTR; the bytes already left the guest.
+        if std::io::Read::read_exact(&mut reader, &mut bytes).is_err() {
+            output.release(matches!(alias, OutputAlias::Stderr), length);
+            return negative_errno(libc::EIO);
+        }
+        if output.append_reserved(matches!(alias, OutputAlias::Stderr), length, &bytes) {
+            bytes.len() as i64
+        } else {
+            negative_errno(libc::EFBIG)
+        }
+    } else {
+        moved
+    };
+    if result >= 0 {
+        for (offset, pointer) in offsets.iter().zip([args[1], args[3]]) {
+            if let Some(offset) = offset
+                && memory.write_exact(pointer, &offset.to_ne_bytes()).is_err()
+            {
+                return negative_errno(libc::EFAULT);
+            }
+        }
+    }
+    with_guest_sigpipe(state, result, sigpipe)
+}

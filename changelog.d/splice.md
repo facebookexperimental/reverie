@@ -1,0 +1,1 @@
+- LinuxEmu implements splice between pipes, files and /dev/null, with EINVAL rather than ENOSYS for files without splice support, and a socket as input is refused with EINVAL so descriptors in flight keep their accounting.

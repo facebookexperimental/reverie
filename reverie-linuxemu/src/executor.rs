@@ -234,6 +234,7 @@ struct CapturedOutputInner {
     /// with the sink rather than with a descriptor.
     stdout_flags: libc::c_int,
     stderr_flags: libc::c_int,
+    reserved: [usize; 2],
 }
 
 impl Default for CapturedOutputInner {
@@ -243,6 +244,7 @@ impl Default for CapturedOutputInner {
             stderr: Vec::new(),
             stdout_flags: libc::O_WRONLY,
             stderr_flags: libc::O_WRONLY,
+            reserved: [0; 2],
         }
     }
 }
@@ -337,8 +339,41 @@ impl CapturedOutput {
         }
     }
 
+    /// Reserves capture room for a call that drains its input first, so
+    /// a sibling can't fill the capture and strand those bytes.
+    fn reserve(&self, stderr: bool, wanted: usize) -> usize {
+        let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        let used = if stderr {
+            inner.stderr.len()
+        } else {
+            inner.stdout.len()
+        } + inner.reserved[usize::from(stderr)];
+        let room = wanted.min(MAX_CAPTURED_OUTPUT.saturating_sub(used));
+        inner.reserved[usize::from(stderr)] += room;
+        room
+    }
+
+    fn release(&self, stderr: bool, reserved: usize) {
+        let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        inner.reserved[usize::from(stderr)] -= reserved;
+    }
+
+    /// Ends a reservation and appends its bytes under one lock.
+    fn append_reserved(&self, stderr: bool, reserved: usize, bytes: &[u8]) -> bool {
+        let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        inner.reserved[usize::from(stderr)] -= reserved;
+        let destination = if stderr {
+            &mut inner.stderr
+        } else {
+            &mut inner.stdout
+        };
+        destination.extend_from_slice(bytes);
+        true
+    }
+
     fn append(&self, stderr: bool, bytes: &[u8]) -> bool {
         let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        let reserved = inner.reserved[usize::from(stderr)];
         let destination = if stderr {
             &mut inner.stderr
         } else {
@@ -346,7 +381,7 @@ impl CapturedOutput {
         };
         if destination
             .len()
-            .checked_add(bytes.len())
+            .checked_add(reserved + bytes.len())
             .is_none_or(|length| length > MAX_CAPTURED_OUTPUT)
         {
             return false;
@@ -6075,6 +6110,170 @@ mod tests {
                 [99, libc::F_GETPIPE_SZ as u64, 0, 0, 0, 0],
             ),
             negative_errno(libc::EBADF)
+        );
+    }
+
+    #[test]
+    fn splice_moves_bytes_between_pipes_files_and_dev_null() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let pipe = |memory: &mut GuestMemory, state: &mut LoadedStaticElf, at: u64| {
+            assert_eq!(
+                syscall_result(memory, state, libc::SYS_pipe2, [at, 0, 0, 0, 0, 0]),
+                0
+            );
+            read_struct::<[libc::c_int; 2]>(memory, at)
+        };
+        let p = pipe(&mut memory, &mut state, 0x100);
+        let q = pipe(&mut memory, &mut state, 0x108);
+        let path = root.0.join("splice");
+        std::fs::write(&path, b"hello world").unwrap();
+        state.files.insert(
+            10,
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap(),
+        );
+        state.files.insert(
+            11,
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap(),
+        );
+        let splice = |memory: &mut GuestMemory,
+                      state: &mut LoadedStaticElf,
+                      fd_in: i32,
+                      off_in: u64,
+                      fd_out: i32,
+                      off_out: u64,
+                      len: u64,
+                      flags: u64| {
+            syscall_result(
+                memory,
+                state,
+                libc::SYS_splice,
+                [fd_in as u64, off_in, fd_out as u64, off_out, len, flags],
+            )
+        };
+        // File to pipe advances the file position; an explicit offset
+        // advances only the guest's offset.
+        assert_eq!(splice(&mut memory, &mut state, 10, 0, p[1], 0, 5, 0), 5);
+        write_struct(&ProviderMemory(&memory), 0x200, &6i64);
+        assert_eq!(splice(&mut memory, &mut state, 10, 0x200, p[1], 0, 5, 0), 5);
+        assert_eq!(read_struct::<i64>(&memory, 0x200), 11);
+        // Pipe to /dev/null, the shape GNU grep uses to empty a pipe.
+        assert_eq!(splice(&mut memory, &mut state, p[0], 0, 11, 0, 100, 0), 10);
+        // Pipe to file at an explicit offset, then pipe to pipe.
+        memory.write(0x300, b"abcxy").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_write,
+                [p[1] as u64, 0x300, 5, 0, 0, 0]
+            ),
+            5
+        );
+        write_struct(&ProviderMemory(&memory), 0x208, &2i64);
+        assert_eq!(splice(&mut memory, &mut state, p[0], 0, 10, 0x208, 3, 0), 3);
+        assert_eq!(read_struct::<i64>(&memory, 0x208), 5);
+        assert_eq!(std::fs::read(&path).unwrap(), b"heabc world");
+        assert_eq!(splice(&mut memory, &mut state, p[0], 0, q[1], 0, 10, 0), 2);
+        // Linux's refusals, never ENOSYS.
+        assert_eq!(
+            splice(
+                &mut memory,
+                &mut state,
+                p[0],
+                0,
+                q[1],
+                0,
+                10,
+                libc::SPLICE_F_NONBLOCK as u64
+            ),
+            negative_errno(libc::EAGAIN)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, 10, 0, 11, 0, 10, 0),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, 99, 0, p[1], 0, 10, 0),
+            negative_errno(libc::EBADF)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, p[0], 0x200, q[1], 0, 10, 0),
+            negative_errno(libc::ESPIPE)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, p[0], 0, q[1], 0, 10, 0x8000),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, p[1], 0, q[1], 0, 10, 0),
+            negative_errno(libc::EBADF)
+        );
+        assert_eq!(splice(&mut memory, &mut state, p[0], 0, q[1], 0, 0, 0), 0);
+        assert_eq!(splice(&mut memory, &mut state, 99, 0, q[1], 0, 0, 0x8000), 0);
+        assert_eq!(
+            splice(&mut memory, &mut state, 99, 0, q[1], 0, 10, 0x8000),
+            negative_errno(libc::EINVAL)
+        );
+        // An unreadable offset keeps Linux's order.
+        assert_eq!(
+            splice(&mut memory, &mut state, p[0], 0x9000, q[1], 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, 99, 0x9000, q[1], 0, 10, 0),
+            negative_errno(libc::EBADF)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, p[0], 0x9000, q[1], 0, 10, 0x8000),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, p[0], 0x9000, q[1], 0, 10, 0),
+            negative_errno(libc::ESPIPE)
+        );
+        // Captured stdout and stderr, through the output the dispatch holds.
+        let mut output = CapturedOutput::default();
+        memory.write(0x300, b"capture!").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_write,
+                [p[1] as u64, 0x300, 8, 0, 0, 0]
+            ),
+            8
+        );
+        let action = execute_basic_syscall_with_output(
+            &mut memory,
+            &mut state,
+            &SyscallRequest::new(libc::SYS_splice as u64, [p[0] as u64, 0, 1, 0, 8, 0]),
+            None,
+            Some(&mut output),
+        );
+        assert!(matches!(action, SyscallAction::Continue { result: 8, .. }));
+        assert_eq!(output.take().0, b"capture!");
+        // A closed reader gives the guest EPIPE and its SIGPIPE; the host lives.
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_close,
+                [q[0] as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            splice(&mut memory, &mut state, 10, 0, q[1], 0, 5, 0),
+            negative_errno(libc::EPIPE)
         );
     }
 

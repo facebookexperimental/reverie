@@ -449,6 +449,61 @@ pub(crate) fn raise_host_nofile(soft: u64) -> u64 {
     wanted
 }
 
+/// An offset a guest named: none, a writable value, or deliberately
+/// unreadable so the kernel gives EFAULT in Linux's own order.
+pub(crate) enum HostOffset<'a> {
+    None,
+    Value(&'a mut libc::loff_t),
+    Unreadable,
+}
+
+fn offset_pointer(offset: HostOffset<'_>) -> *mut libc::loff_t {
+    match offset {
+        HostOffset::None => std::ptr::null_mut(),
+        HostOffset::Value(value) => value,
+        HostOffset::Unreadable => std::ptr::dangling_mut(),
+    }
+}
+
+/// `splice(2)` as the kernel's result. The kernel validates both
+/// descriptors and each offset itself, and an unreadable offset is
+/// exactly the fault it should report.
+pub(crate) fn host_splice(
+    in_fd: RawFd,
+    in_offset: HostOffset<'_>,
+    out_fd: RawFd,
+    out_offset: HostOffset<'_>,
+    length: usize,
+    flags: libc::c_uint,
+) -> i64 {
+    // SAFETY: offsets are null, writable, or deliberately unreadable.
+    unsafe {
+        libc::splice(
+            in_fd,
+            offset_pointer(in_offset),
+            out_fd,
+            offset_pointer(out_offset),
+            length,
+            flags,
+        ) as i64
+    }
+}
+
+pub(crate) fn host_offset(offset: &mut Option<libc::loff_t>, unreadable: bool) -> HostOffset<'_> {
+    if unreadable {
+        HostOffset::Unreadable
+    } else if let Some(value) = offset {
+        HostOffset::Value(value)
+    } else {
+        HostOffset::None
+    }
+}
+
+pub(crate) fn host_pipe_capacity(fd: RawFd) -> usize {
+    // SAFETY: F_GETPIPE_SZ takes no argument.
+    unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) }.max(0) as usize
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;

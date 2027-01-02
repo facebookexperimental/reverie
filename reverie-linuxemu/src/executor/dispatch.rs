@@ -417,6 +417,9 @@ fn execute_basic_syscall_inner<
             // AUTONOMOUS-BOT-IMPLEMENTED
             sendfile(&mut view, state, args, output)
         }
+        _ if number == libc::SYS_splice as u64 => {
+            splice(&mut view, state, args, output)
+        }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {
@@ -2084,6 +2087,7 @@ mod routing_tests {
         "SYS_signalfd4",
         "SYS_socket",
         "SYS_socketpair",
+        "SYS_splice",
         "SYS_stat",
         "SYS_statfs",
         "SYS_statx",
