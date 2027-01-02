@@ -2796,6 +2796,16 @@ fn a_standalone_parent_puts_its_child_in_its_own_group() {
     assert_eq!(child.execute(&SyscallRequest::new(libc::SYS_getpgrp as u64, [0; 6]), &memory), child_pid as i64);
     assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_setpgid as u64, [9999, 9999, 0, 0, 0, 0]), &memory), negative_errno(libc::ESRCH));
     assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_setpgid as u64, [0, u64::MAX, 0, 0, 0, 0]), &memory), negative_errno(libc::EINVAL));
+    assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_getpgid as u64, [child_pid as u64, 0, 0, 0, 0, 0]), &memory), child_pid as i64);
+    assert_eq!(parent.execute(&SyscallRequest::new(libc::SYS_getpgid as u64, [9999, 0, 0, 0, 0, 0]), &memory), negative_errno(libc::ESRCH));
+    // A group leader can't start a session. A fresh child can, and
+    // its group and session both take its name.
+    assert_eq!(child.execute(&SyscallRequest::new(libc::SYS_setsid as u64, [0; 6]), &memory), negative_errno(libc::EPERM));
+    let mut other = parent.fork_child(child_pid + 1, false, false).unwrap();
+    let other_pid = other.state.pid;
+    assert_eq!(other.execute(&SyscallRequest::new(libc::SYS_setsid as u64, [0; 6]), &memory), other_pid as i64);
+    assert_eq!(other.execute(&SyscallRequest::new(libc::SYS_getsid as u64, [0; 6]), &memory), other_pid as i64);
+    assert_eq!(other.execute(&SyscallRequest::new(libc::SYS_getpgrp as u64, [0; 6]), &memory), other_pid as i64);
 }
 
 #[test]
@@ -2862,4 +2872,51 @@ fn setpgid_refuses_what_linux_refuses() {
         negative_errno(libc::EACCES)
     );
     assert_eq!(call!(&mut child, 0, 0), 0);
+}
+
+#[test]
+fn setsid_refuses_a_group_name_a_child_still_uses() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let child_pid = child.state.pid;
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_setpgid as u64,
+                [child_pid as u64, child_pid as u64, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        0
+    );
+    // The child's next call syncs its group, as its clone would.
+    assert_eq!(
+        child.execute(&SyscallRequest::new(libc::SYS_getpgrp as u64, [0; 6]), &memory),
+        child_pid as i64
+    );
+    // The grandchild stays in the child's group when the child
+    // regroups itself with its parent.
+    let _grandchild = child.fork_child(child_pid + 1, false, false).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(
+                libc::SYS_setpgid as u64,
+                [0, parent.state.pgid as u64, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        child.execute(&SyscallRequest::new(libc::SYS_setsid as u64, [0; 6]), &memory),
+        negative_errno(libc::EPERM)
+    );
 }

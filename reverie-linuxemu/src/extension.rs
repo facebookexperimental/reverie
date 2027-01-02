@@ -1412,10 +1412,6 @@ mod tests {
                 Some(UnsupportedOperation::Seccomp),
             ),
             (
-                libc::SYS_setsid as u64,
-                Some(UnsupportedOperation::ProcessGroups),
-            ),
-            (
                 libc::SYS_userfaultfd as u64,
                 Some(UnsupportedOperation::Userfaultfd),
             ),
@@ -1489,10 +1485,6 @@ mod tests {
             // The specific refusals earlier in the chain keep their
             // names; the general one must not overwrite them.
             (
-                libc::SYS_setsid as u64,
-                Some(UnsupportedOperation::ProcessGroups),
-            ),
-            (
                 libc::SYS_userfaultfd as u64,
                 Some(UnsupportedOperation::Userfaultfd),
             ),
@@ -1526,8 +1518,8 @@ mod tests {
             .register_syscall(slot, TEST_SYSCALL, refusing_handler)
             .expect("refusing handler registers");
         builder
-            .register_syscall(slot, libc::SYS_setsid as u64, enosys_handler)
-            .expect("setsid is an extension's to answer");
+            .register_syscall(slot, libc::SYS_acct as u64, enosys_handler)
+            .expect("acct is an extension's to answer");
         // Registration does not second-guess dispatch: a number the
         // core answers registers, and the core arm still wins.
         builder
@@ -1550,7 +1542,7 @@ mod tests {
             "the extension's own refusal is the recorded one"
         );
         assert_eq!(
-            call_with(table.clone(), libc::SYS_setsid as u64),
+            call_with(table.clone(), libc::SYS_acct as u64),
             (-i64::from(libc::ENOSYS), None),
             "an answered ENOSYS carries no refusal the chain invents"
         );

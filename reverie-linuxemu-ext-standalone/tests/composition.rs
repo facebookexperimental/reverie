@@ -230,7 +230,6 @@ fn unanswered_standalone_calls_keep_their_typed_names() {
     let mut executor = executor_for_pid_2();
     for (number, expected) in [
         (libc::SYS_seccomp, Some(UnsupportedOperation::Seccomp)),
-        (libc::SYS_setsid, Some(UnsupportedOperation::ProcessGroups)),
         // A known call nobody answers, now that getrusage has a handler.
         (
             libc::SYS_acct,
@@ -1425,7 +1424,7 @@ fn refusals_gather_across_a_fork_and_fold_by_call() {
     call(&mut executor, &memory, libc::SYS_acct, [0; 6]);
     let mut child = executor.fork_child(7, false, false).expect("fork child");
     call(&mut child, &memory, libc::SYS_seccomp, [0; 6]);
-    call(&mut child, &memory, libc::SYS_setsid, [0; 6]);
+    call(&mut child, &memory, libc::SYS_acct, [0; 6]);
     let rows = executor.recorded_refusals();
     assert_eq!(
         rows.iter()
@@ -1436,12 +1435,7 @@ fn refusals_gather_across_a_fork_and_fold_by_call() {
             (
                 libc::SYS_acct as u64,
                 UnsupportedOperation::UnimplementedSyscall,
-                1
-            ),
-            (
-                libc::SYS_setsid as u64,
-                UnsupportedOperation::ProcessGroups,
-                1
+                2
             ),
         ],
         "{rows:?}"

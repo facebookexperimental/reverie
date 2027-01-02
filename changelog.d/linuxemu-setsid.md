@@ -1,0 +1,1 @@
+- LinuxEmu: a standalone guest can start a session with `setsid`, and `getpgid` and `getsid` answer from the task table.

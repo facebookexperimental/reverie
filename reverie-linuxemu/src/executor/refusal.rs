@@ -315,6 +315,7 @@ pub(super) fn process_state_refusal(
             reverie::Errno::ENOSYS,
             "this process state isn't modeled for a standalone run",
         )
+        .with_request(request.args()[0])
     })
 }
 

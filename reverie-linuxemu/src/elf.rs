@@ -1108,6 +1108,23 @@ impl TaskLifecycleTable {
         }
     }
 
+    pub(crate) fn session_of(&self, pid: i32) -> Option<(i32, i32)> {
+        self.tasks.get(&pid).or_else(|| self.tasks.values().find(|t| t.tgid == pid)).map(|t| (t.pgid, t.sid))
+    }
+    /// False where a group with the caller's name still exists,
+    /// even if the caller moved elsewhere and left a child behind
+    /// in the old group. Linux gives EPERM there rather than
+    /// merging two groups by name.
+    pub(crate) fn make_session(&mut self, tgid: i32) -> bool {
+        if self.tasks.values().any(|t| t.pgid == tgid) {
+            return false;
+        }
+        for task in self.tasks.values_mut().filter(|t| t.tgid == tgid) {
+            task.pgid = tgid;
+            task.sid = tgid;
+        }
+        true
+    }
     pub(crate) fn set_pgid(&mut self, caller: i32, tgid: i32, pgid: i32) -> std::result::Result<(), i32> {
         let Some(target) = self.tasks.values().find(|t| t.tgid == tgid).copied() else {
             return Err(libc::ESRCH);

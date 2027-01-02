@@ -1109,6 +1109,32 @@ fn execute_basic_syscall_inner<
                 }
             }
         }
+        _ if (number == libc::SYS_getpgid as u64 || number == libc::SYS_getsid as u64)
+            && state.extension_table.mode() == crate::extension::CompositionMode::Standalone =>
+        {
+            let pid = if args[0] == 0 { state.pid } else { args[0] as i32 };
+            match state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner()).session_of(pid) {
+                Some((pgid, sid)) => if number == libc::SYS_getsid as u64 { sid as i64 } else { pgid as i64 },
+                None => negative_errno(libc::ESRCH),
+            }
+        }
+        // A process group leader can't start a session; anyone else
+        // gets a new session and group named for itself.
+        _ if number == libc::SYS_setsid as u64
+            && state.extension_table.mode() == crate::extension::CompositionMode::Standalone =>
+        {
+            if state
+                .task_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .make_session(state.pid)
+            {
+                state.pgid = state.pid;
+                state.pid as i64
+            } else {
+                negative_errno(libc::EPERM)
+            }
+        }
         _ if number == libc::SYS_getpgrp as u64
             && state.extension_table.mode() == crate::extension::CompositionMode::Standalone =>
         {
